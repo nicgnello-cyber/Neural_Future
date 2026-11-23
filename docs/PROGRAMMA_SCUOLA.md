@@ -16,13 +16,105 @@
 6. **Non si passa al gradino dopo finché il precedente non è capito** (soglia d'esame, sezione 4).
 7. **Ripasso.** Ogni lezione contiene una quota di esercizi dei gradini precedenti (il ripasso mescolato alla veglia, che è ciò che ha funzionato contro la dimenticanza in tutto il progetto). Si misura quanto si dimentica di ogni gradino.
 
-## 2. Il quaderno (rappresentazione comune a tutti i gradini)
+## 2. Il quaderno: il formato comune a tutti i gradini
 
-- **Foglio a quadretti in due dimensioni.** Ogni simbolo ha una **colonna** (unità = 1, decine = 2, …) e, dove serve, una **riga** (le righe dei prodotti parziali, i passi della divisione). Le colonne vengono spostate a caso durante le lezioni, perché anche quelle alte siano esercitate.
-- **Caselle etichettate.** Ogni posizione sa che casella viene dopo (ruolo e colonna). In un gradino avanzato la rete dovrà prevederla da sola.
-- **Righello.** Alcune teste di attenzione guardano solo dove serve: la stessa colonna, quella precedente (il riporto), la stessa riga, oppure la casella che il procedimento indica (il moltiplicatore, il divisore). Si scorre **da destra** per addizione, sottrazione e moltiplicazione, **da sinistra** per confronto e divisione.
-- **Oggetti.** Una fila di simboli `●`; per i rettangoli, righe di `●`; per la retta, una fila con lo zero marcato.
-- **Base.** Un simbolo all'inizio di ogni esercizio dice la grandezza della mazzetta (2…16).
+### 2.1 La casella
+
+Il quaderno è una sequenza di **caselle**. Ogni casella ha:
+
+| campo | cosa dice | esempio |
+|---|---|---|
+| simbolo | cosa c'è scritto | `7`, `+`, `●`, `[`, `NO` |
+| ruolo | che casella è nel modulo prestampato | cifra di a, riporto, quoziente, azione |
+| colonna | il valore posizionale | unità = 1, decine = 2, decimi = −1 |
+| riga | in quale riga del foglio si trova | 1, 2, 3, … |
+| indirizzo | da quale casella legge (riga, colonna) | il riporto legge la colonna precedente |
+
+Più, come oggi, ruolo e colonna della casella **successiva** (il modulo prestampato). Le colonne si spostano a caso durante le lezioni; le righe si contano **relative** (riga sopra, due righe sopra), così che più righe di quelle allenate non siano un problema.
+
+### 2.2 Le tre regole
+
+1. **Il quaderno non suggerisce.** Ruolo, colonna, riga e indirizzo della casella successiva si calcolano **solo da ciò che è già scritto**, come fa un bambino che sa dove scrivere. Oggi questo vale perché la forma del foglio dipende solo dagli operandi; nei fogli nuovi, che dipendono da risultati intermedi, va garantito per costruzione. Conseguenza: l'esame "ogni casella giusta" equivale esattamente alla risposta generata dalla rete da sola, e il modulo non tradisce mai la risposta (per esempio la sua lunghezza).
+2. **Ogni passo è locale.** Tutto ciò che serve a una casella sta al suo **indirizzo** o vicino (colonna accanto, riga sopra). Se serve qualcosa di lontano, il metodo scritto lo **ricopia** vicino (come il bambino ricopia il numero sulla riga nuova). Il **dito** (le teste del righello rigido) vede solo l'indirizzo e i suoi vicini: |Δcolonna| ≤ 1, riga uguale o fino a due sopra. È la generalizzazione di "stessa colonna e colonna precedente", che ha dato il 100% fino a 20 cifre.
+3. **Il nuovo si scrive col vecchio.** Ogni foglio nuovo è fatto di righe dei fogli precedenti: non esistono "caselle magiche" che fanno in un colpo un calcolo mai insegnato.
+
+L'indirizzo risolve anche il difetto noto della moltiplicazione per una cifra: oggi il moltiplicatore sta lontano dalle colonne alte e il righello non lo vede (crollo oltre 11 cifre). Con l'indirizzo, ogni colonna legge il moltiplicatore dall'intestazione della riga.
+
+### 2.3 I tre fogli
+
+**Foglio A: in colonna** (gradini 1–4, moltiplicazione per una cifra, confronto). Quello che esiste già: per ogni colonna, cifra di a, cifra di b, riporto entrante, cifra scritta, riporto uscente. Si scorre da destra; il **confronto** scorre da sinistra (per ogni colonna: cifra di a, cifra di b, verdetto finora `= < >`). Ci sono due operazioni di servizio:
+- **×10**: ricopia il numero spostato di una colonna e scrive 0 nelle unità. È il valore posizionale del gradino 2.
+- **ricopia**: riscrive un numero su una riga nuova.
+
+**Foglio B: a righe** (moltiplicazione lunga, divisione, MCD, fattorizzazione, operazioni con la virgola). Ogni riga è un foglio A, e ogni riga legge le righe sopra di sé alla stessa colonna. Moltiplicazione lunga, 437 × 25:
+
+```
+437×25=
+r1  ×5    437 → 2185          (foglio A, moltiplicatore letto dall'intestazione)
+r2  ×10   437 → 4370          (sposta di una colonna)
+r3  ×2    4370 → 8740
+r4  +     2185 + 8740 → 10925 (foglio A, legge r1 e r3)
+```
+
+Per ogni cifra del moltiplicatore ci sono tre righe (×10, ×cifra, +). Le righe usano solo colonna uguale, colonna accanto e righe sopra, quindi un moltiplicatore più lungo vuol dire solo più righe dello stesso tipo.
+
+Divisione lunga, 9137 : 23, con stima e correzione come fa una persona:
+
+```
+r1  abbasso 9,1 → 91    stimo 9:2 → 4    4×23 = 92    91−92 → prestito: NO
+r2  correggo → 3        3×23 = 69        91−69 = 22
+r3  abbasso 3 → 223     stimo 22:2 → 9   9×23 = 207   223−207 = 16
+r4  abbasso 7 → 167     stimo 16:2 → 8   8×23 = 184   167−184 → prestito: NO
+r5  correggo → 7        7×23 = 161       167−161 = 6
+    quoziente 397 resto 6      prova: 397×23 + 6 = 9137  OK
+```
+
+La stima con la prima cifra del divisore sbaglia solo per eccesso, e mai sopra 9. Se il divisore ha la prima cifra piccola (19 stimato con 1) può sbagliare di molto. Per questo, se serve, il divisore si **normalizza** prima: si moltiplicano dividendo e divisore finché la prima cifra è ≥ 5, come nell'algoritmo classico di Knuth. Così la stima sbaglia al massimo di 2 e le correzioni sono poche. Nei dati ci sono di proposito: **la rete impara a sbagliare, accorgersene e rifare**. Nello stesso modo:
+- l'MCD è una catena di divisioni con resto (Euclide);
+- la fattorizzazione è una sequenza di prove "n : d = q resto r" con d = 2, 3, 4, … I divisori composti non dividono mai, perché i loro fattori primi sono già stati tolti, quindi non serve la lista dei primi. Ci si ferma quando d × d > n.
+
+**Foglio C: riscrittura** (espressioni, potenze, frazioni, percentuali, equazioni). Ogni riga è l'espressione della riga sopra con **una sola** operazione fatta. Il passo ha tre momenti:
+1. **ricopio sottolineando**: riscrivo la riga mettendo `[ ]` attorno all'operazione da fare adesso. È qui che vive il concetto (l'ordine delle operazioni, quale mossa fare sulla bilancia);
+2. **a margine**: faccio quell'operazione con il foglio A o B;
+3. **riscrivo**: ricopio la parte sinistra, scrivo il risultato del margine, ricopio la parte destra.
+
+Ogni casella ricopiata ha come indirizzo la casella sorgente nella riga sopra, calcolato da ciò che è scritto (regola 1). Per questo il dito ricopia righe lunghe quanto si vuole.
+
+```
+2+3×(4+5)=
+r1  2+3×[4+5]     margine: 4+5 = 9
+r2  2+[3×9]       margine: 3×9 = 27
+r3  [2+27]        margine: 2+27 = 29
+r4  29
+```
+
+Tutti i gradini alti diventano questo foglio:
+- **potenze**: 2^5 → `2×2×2×2×2`, poi riduzione;
+- **frazioni**: 3/4 + 1/6 → MCD(4, 6) a margine con Euclide → mcm 12 → `9/12 + 2/12` → `11/12` → semplifica (MCD 1);
+- **percentuali**: "25% di 80" → `25/100×80`. Le domande inverse ("che percentuale di 80 è 20?") diventano equazioni;
+- **equazioni**: la mossa sottolineata vale per **entrambi i piatti**, poi si semplifica:
+
+```
+5x−3=2x+9
+r1  mossa [−2x]  →  5x−3−2x=2x+9−2x  →  3x−3=9
+r2  mossa [+3]   →  3x=12
+r3  mossa [:3]   →  x=4
+prova: 5×4−3 = 17,  2×4+9 = 17  OK   (foglio C sui due piatti)
+```
+
+### 2.4 Oggetti, base, virgola
+
+- **Oggetti.** File di `●`; per i rettangoli, righe di `●`; per la retta, una fila con lo zero marcato.
+  - Contare = sotto ogni pallino si scrive il successivo (un "+1" nel foglio A).
+  - Le mazzette = ogni b pallini si sostituiscono con un simbolo di mazzetta.
+  - Confrontare due file = appaiare i pallini uno a uno.
+- **Base.** Un simbolo in testa a ogni esercizio dice la grandezza della mazzetta (2…16). Le cifre vanno da 0 a 15, e i fogli A e B sono gli stessi in ogni base.
+- **Virgola.** Le colonne a destra della virgola sono −1, −2, …: addizione e sottrazione allineano la virgola gratis. La moltiplicazione è una riga "tolgo la virgola", poi il foglio B, poi "rimetto la virgola contando le cifre decimali".
+- **Segno.** Il segno è una casella a sé davanti al numero. Le operazioni con i negativi sono tre righe: confronto dei valori assoluti, scelta dell'operazione e del segno, foglio A.
+
+### 2.5 Alfabeto
+
+Cifre 0–15, `●`, mazzetta, `+ − × : / ^ %`, `( ) [ ]`, `=`, `,`, `x`, segno meno, `< >`, `SEP`, `END`, `NO` (cancello e rifaccio), `OK` (la prova torna), più i simboli dei ruoli. Circa 45 simboli: tutti i gradini usano lo stesso alfabeto e lo stesso studente.
 
 ## 3. I gradini
 
@@ -213,7 +305,8 @@ Per ogni gradino: cosa deve capire, come lo si insegna, il metodo scritto, gli e
 ## 6. Cosa può andare storto
 
 - **File di oggetti lunghe**: centinaia di simboli; si parte con quantità fino a 100–200.
-- **Fogli che crescono come n²** (moltiplicazione lunga) o di più (fattorizzazione): contesto e tempo di calcolo; servono righelli in due dimensioni.
+- **Fogli lunghi.** Una moltiplicazione 10 × 10 cifre col foglio B sono 30 righe e circa 2.000 caselle; la fattorizzazione cresce con √n, quindi agli esami solo numeri fino a 6–7 cifre o con fattori piccoli. Per accorciare c'è la **scrittura breve**: con l'indirizzo, la rete non ha più bisogno di ricopiare x e y in ogni colonna (li legge dove sono) e scrive solo cifra e riporto, cioè 2 caselle invece di 6. È un confronto da fare, perché la ricopiatura è parte di ciò che ha funzionato.
+- **L'indirizzo calcolato da ciò che è scritto** (regola 1) va programmato con cura per ogni foglio: un errore lì farebbe trapelare la risposta. Ogni foglio ha un test: la forma calcolata casella per casella deve essere uguale a quella del foglio completo.
 - **La base come parametro** richiede che la rete confronti una cifra con la base: non sappiamo quanto le venga naturale.
 - **Comporre procedure** (sotto-calcoli a margine) è più difficile che eseguirne una sola.
 - **Il quaderno lo prepariamo noi**: la rete sa riempire le caselle che le diamo, non ancora organizzare il foglio da sola. È un gradino futuro: togliere le etichette delle caselle e poi i passaggi scritti ("a mente").
@@ -225,7 +318,8 @@ Per ogni gradino: cosa deve capire, come lo si insegna, il metodo scritto, gli e
 | 3 — addizione | fatto: 100% fino a 20 cifre, lunghezze miste e catene di riporti (seme 1) |
 | 3 — sottrazione con prestito | fatto: 95–100% fino a 20 cifre, 100% su lunghezze miste e catene di prestiti |
 | 5 — × una cifra (passaggio intermedio) | in parte: 100% fino a 11 cifre, ~55% a 18–20 (il righello non porta il moltiplicatore in ogni colonna) |
-| 5 — moltiplicazione tra numeri di più cifre | da costruire (foglio a due dimensioni) |
+| 5 — moltiplicazione tra numeri di più cifre | da costruire (foglio B, sezione 2.3) |
+| formato del quaderno (casella con indirizzo, fogli A, B, C) | progettato (sezione 2), da costruire |
 | tutti gli altri (1, 2, 4, 6–13) | da costruire |
 
 Codice: `experiments/school.py` (gradini 3 e 5 parziale), `tests/test_school.py`.
