@@ -87,23 +87,31 @@ Nel codice, con numeri di 20 cifre, nessun foglio supera 170 caselle:
 | divisione 20 cifre : 5 cifre | 132 | 116 caselle |
 | MCD 20 e 17 cifre | 858 | 163 caselle |
 
-**Foglio C: riscrittura** (espressioni, potenze, frazioni, percentuali, equazioni). Ogni riga è l'espressione della riga sopra con **una sola** operazione fatta. Il passo ha tre momenti:
-1. **ricopio sottolineando**: riscrivo la riga mettendo `[ ]` attorno all'operazione da fare adesso. È qui che vive il concetto (l'ordine delle operazioni, quale mossa fare sulla bilancia);
-2. **a margine**: **chiamo** quell'operazione (sezione 2.4): un foglio nuovo la risolve e restituisce il risultato;
-3. **riscrivo**: ricopio la parte sinistra, scrivo il risultato restituito, ricopio la parte destra.
+**Numeri con segno.** Un numero con segno è una cifra di segno (1 = negativo) davanti alle cifre. Le operazioni si riducono a chiamate sui naturali:
+- **somma**: con segni uguali si sommano i valori assoluti. Con segni diversi si calcola |a| − |b|: se il prestito finale dice che è andata sotto zero, si chiama |b| − |a|, e il risultato prende il segno del più grande;
+- **differenza**: a − b = a + (−b), cioè una chiamata con il segno di b girato;
+- **prodotto**: i valori assoluti si moltiplicano; il segno è negativo se lo è esattamente un fattore. Lo zero non è mai negativo.
 
-Ogni casella ricopiata ha come indirizzo la casella sorgente nella riga sopra, calcolato da ciò che è scritto (regola 1). Per questo il dito ricopia righe lunghe quanto si vuole.
+**Espressioni: per scomposizione, non per riscrittura.** Il metodo della scuola riscrive tutta l'espressione a ogni passo, quindi il foglio cresce come il quadrato della sua lunghezza. Qui l'espressione si **spezza** sull'operazione principale:
+- una somma (`e`) si divide nei suoi termini, sui + e − fuori da ogni parentesi;
+- un termine (`x`) si divide nei suoi fattori, sui ×;
+- un fattore (`a`) è un numero oppure un'espressione tra parentesi, cioè una nuova chiamata a `e`.
+
+Ogni pezzo è una chiamata, e i valori si combinano da sinistra a destra con le operazioni con segno. Per sapere dove spezzare, il foglio scrive prima una riga con la **profondità** di ogni simbolo, cioè quante parentesi sono aperte prima di lui. Ogni profondità è quella a sinistra, +1 dopo "(" e −1 dopo ")": un passo locale. Poi copia i simboli del pezzo e scrive "=" dove trova un separatore a profondità 0. **L'ordine delle operazioni sta tutto in questa scelta**: le somme si spezzano prima dei prodotti, quindi i prodotti si fanno dentro i termini.
 
 ```
 2+3×(4+5)=
-r1  2+3×[4+5]     margine: 4+5 = 9
-r2  2+[3×9]       margine: 3×9 = 27
-r3  [2+27]        margine: 2+27 = 29
-r4  29
+r1  2 3 + 3 × ( 4 + 5 ) =        con le profondità 0 0 0 0 0 0 1 1 1 1 0
+r2  CHIAMA x 2=                  TORNA 2
+r3  CHIAMA x 3×(4+5)=            TORNA 27   (lì: CHIAMA a 3, CHIAMA a (4+5), CHIAMA 3 t 9)
+r4  CHIAMA 2 p 27=               TORNA 29
+r5  29
 ```
 
-Tutti i gradini alti diventano questo foglio:
-- **potenze**: 2^5 → `2×2×2×2×2`, poi riduzione;
+Il foglio di un'espressione cresce con la lunghezza della **sua** espressione, non con quella dei numeri né delle parti annidate. Un'espressione di 858 simboli dà però un foglio di circa 3.800 caselle; agli esami servono espressioni di qualche decina di simboli.
+
+Per le **equazioni** la riscrittura resta il metodo naturale. Ogni riga è la riga sopra con **una sola** mossa fatta su entrambi i piatti, e i calcoli sono chiamate. Tutti i gradini alti diventano espressioni o equazioni:
+- **potenze**: 2^5 → `2×2×2×2×2`, poi come un'espressione (o meglio, per ricorsione: 2^5 = 2^4 × 2);
 - **frazioni**: 3/4 + 1/6 → MCD(4, 6) a margine con Euclide → mcm 12 → `9/12 + 2/12` → `11/12` → semplifica (MCD 1);
 - **percentuali**: "25% di 80" → `25/100×80`. Le domande inverse ("che percentuale di 80 è 20?") diventano equazioni;
 - **equazioni**: la mossa sottolineata vale per **entrambi i piatti**, poi si semplifica:
@@ -424,7 +432,8 @@ Per ogni metodo c'è un controllo (sezione 6): la stessa scuola **senza** quel m
 | 3 — sottrazione con prestito | fatto: 95–100% fino a 20 cifre, 100% su lunghezze miste e catene di prestiti |
 | 5 — × una cifra (passaggio intermedio) | in parte: 100% fino a 11 cifre, ~55% a 18–20 (il righello non porta il moltiplicatore in ogni colonna) |
 | 5 — moltiplicazione tra numeri di più cifre | quaderno pronto (foglio B ricorsivo), studente non ancora allenato |
-| formato del quaderno | costruito in `experiments/quaderno.py`: casella con indirizzo, dito, chiamate, foglio A (+, −, × una cifra, basi 2–16), moltiplicazione lunga ricorsiva, sottrazione con segno (confronto), divisione per sottrazioni ripetute, MCD, generazione libera per gli esami. Da costruire: fattorizzazione, negativi, espressioni |
+| formato del quaderno | costruito in `experiments/quaderno.py`: casella con indirizzo, dito, chiamate, foglio A (+, −, × una cifra, basi 2–16), moltiplicazione lunga ricorsiva, sottrazione con segno (confronto), divisione per sottrazioni ripetute, MCD, numeri con segno (+, −, ×), espressioni con + − × e parentesi per scomposizione, generazione libera per gli esami. Da costruire: fattorizzazione, divisione nelle espressioni, potenze, frazioni, virgola, equazioni |
+| togliere l'impalcatura | da costruire: (1) la rete prevede da sola ruolo, colonna e indirizzo della casella dopo; (2) testo semplice con le colonne scritte dalla rete; (3) passaggi interiorizzati ("a mente") |
 | metodi di allenamento (sezione 4) | in uso: esempi svolti, casi limite, colonne spostate, ripasso e sonno; il resto da costruire |
 | tutti gli altri (1, 2, 4, 6–13) | da costruire |
 

@@ -77,12 +77,46 @@ class QuadernoTest(unittest.TestCase):
         # 437x2 written as 875: shifted to 8750, the answer is 10 too much: the notebook reads what was written
         self.assertEqual(q.value(ans[0], 10), 437 * 25 + 10)
 
+    def test_signed_numbers(self):
+        rng = random.Random(2)
+        for base in (2, 7, 10, 16):
+            for _ in range(80):
+                a, b = rng.randrange(-base ** 5, base ** 5), rng.randrange(-base ** 4, base ** 4)
+                sa, sb = (int(a < 0), q.to_digits(abs(a), base)), (int(b < 0), q.to_digits(abs(b), base))
+                for op, want in (("p", a + b), ("m", a - b), ("t", a * b)):
+                    res = q.solve(sa, op, sb, base, q.teacher, [])
+                    self.assertEqual(q.signed_value(res, base), want, (base, a, op, b))
+                    self.assertFalse(want == 0 and res[1][0])  # zero is never negative
+
+    def test_expressions_follow_the_order_of_operations(self):
+        for t, want in (("2+3*(4+5)", 29), ("2-5*3", -13), ("(1-8)*(2-9)", 49), ("7", 7), ("((4))", 4),
+                        ("10-2-3", 5), ("2*3*4-1", 23)):
+            res = q.solve(q.tokens(t), "e", None, 10, q.teacher, [])
+            self.assertEqual(q.signed_value(res, 10), want, t)
+        rng = random.Random(3)
+        for base in (10, 7, 16):
+            for _ in range(100):
+                toks = q.random_expression(rng, base)
+                res = q.solve(toks, "e", None, base, q.teacher, [])
+                self.assertEqual(q.signed_value(res, base), q.reference(toks, base), (base, q.text(toks)))
+
+    def test_long_expressions_keep_sheets_short(self):
+        rng = random.Random(4)
+        toks = q.random_expression(rng, 10, terms=8, nest=3)
+        sheets = []
+        res = q.solve(toks, "e", None, 10, q.teacher, sheets)
+        self.assertEqual(q.signed_value(res, 10), q.reference(toks, 10))
+        longest = max(len(s.boxes) for s in sheets)
+        self.assertLess(longest, 6 * len(toks) + 100, q.text(toks))  # a sheet grows with its own expression only
+
     def test_untrained_student_fills_a_sheet(self):
         torch.manual_seed(0)
         model = q.Student(width=32, depth=1, heads=2).eval()
         for op in ("*", ":", "g"):
             ans = q.answer(model, 37, op, 24)
             self.assertTrue(ans is None or all(isinstance(v, int) for v in ans))
+        ans = q.evaluate(model, q.tokens("2+3*(4-5)"))
+        self.assertTrue(ans is None or isinstance(ans, int))
         x, y = q.tensors([s.boxes for s in q.lesson_sheets(37, "*", 24, 10)], [0, 1, 2, 3], "cpu")
         self.assertEqual(model(**x).shape, (*y.shape, q.VOCAB))
 
