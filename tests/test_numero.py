@@ -26,6 +26,12 @@ class NumeroTest(unittest.TestCase):
                          ([nu.COUNT, 9, 8, nu.SEP, nu.OBJ, nu.OBJ, nu.EQ], [nu.OBJ, 9, 9, nu.OBJ, 1, 0, 0, nu.END]))
         self.assertEqual(nu.example("count_on", 98, 2)[1], [1, 0, 0, nu.END])
         self.assertEqual(nu.example("count_on", 7, 0, aloud=True)[1], [7, nu.END])
+        # show from 98 up to 100, and the questions that first count a row aloud
+        self.assertEqual(nu.example("show_on", 98, 100, aloud=True)[1], [nu.OBJ, 9, 9, nu.OBJ, 1, 0, 0, nu.END])
+        self.assertEqual(nu.example("show_on", 98, 100)[1], [nu.OBJ, nu.OBJ, nu.END])
+        self.assertEqual(nu.example("match", 2, 2, aloud=True)[1], [nu.OBJ, 1, nu.OBJ, 2, nu.SEP, nu.YES, nu.END])
+        self.assertEqual(nu.example("next_objects", 1, aloud=True)[1], [nu.OBJ, 1, nu.SEP, 2, nu.END])
+        self.assertEqual(nu.verdict_of(nu.example("cmp_mixed", 2, 3, aloud=True)[1]), nu.LT)
         self.assertEqual(nu.example("next", 399)[1], [4, 0, 0, nu.END])
         self.assertEqual(nu.example("prev", 1000)[1], [9, 9, 9, nu.END])
         self.assertEqual(nu.example("cmp_digits", 1003, 998)[1], [nu.GT, nu.END])
@@ -38,6 +44,8 @@ class NumeroTest(unittest.TestCase):
             a, b = nu.draw(task, rng, (21, 40), (4, 6))
             if task == "count_on":
                 self.assertTrue(1000 <= a < 10 ** 6 and 21 <= b <= 40)
+            elif task == "show_on":
+                self.assertTrue(1000 <= a < 10 ** 6 and 21 <= b - a <= 40)
             elif task == "match":
                 self.assertTrue(21 <= a <= 40 and abs(a - b) <= 2)  # a near miss may step just outside
             elif task in nu.OBJECT_TASKS:

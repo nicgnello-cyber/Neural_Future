@@ -37,7 +37,7 @@ from neurosleep.model import Block
 OBJ, SEP, EQ, END, PAD, LT, SAME, GT, COUNT, SHOW, NEXT, PREV, CMP, MATCH, YES, NO = range(10, 26)
 VOCAB = 26
 TASKS = ("count", "show", "next", "prev", "cmp_objects", "cmp_digits", "cmp_mixed", "cmp_both", "next_objects",
-         "match", "count_on")
+         "match", "count_on", "show_on")
 OBJECT_TASKS = {"count", "show", "cmp_objects", "cmp_mixed", "cmp_both", "next_objects", "match"}
 
 
@@ -53,30 +53,41 @@ def touch_and_say(n, start=0):
 
 def example(task, a, b=0, aloud=False):
     """(question, answer) token lists; the question ends with "=", the answer with END. With aloud, count and
-    show answer the same way (touch and say): count stops when the objects run out, show when n is said."""
+    show answer the same way (touch and say): count stops when the objects run out, show when n is said; and a
+    question that needs the name of a row first counts the row aloud (as a person would), then answers."""
+    first = (lambda n: touch_and_say(n) + [SEP]) if aloud else (lambda n: [])  # count the row, then answer
     if task == "count":
         return [COUNT] + [OBJ] * a + [EQ], (touch_and_say(a) if aloud else digits(a)) + [END]
     if task == "count_on":  # count on from a: the start changes every time, so no rhyme can be learned by heart
         return [COUNT] + digits(a) + [SEP] + [OBJ] * b + [EQ], (touch_and_say(b, a) if aloud else digits(a + b)) + [END]
     if task == "show":
         return [SHOW] + digits(a) + [EQ], (touch_and_say(a) if aloud and a else [OBJ] * a) + [END]
+    if task == "show_on":  # show from a up to b: stop when b is said, whatever the start
+        return [SHOW] + digits(a) + [SEP] + digits(b) + [EQ], (
+            touch_and_say(b - a, a) if aloud and b > a else [OBJ] * (b - a)) + [END]
     if task == "next":
         return [NEXT] + digits(a) + [EQ], digits(a + 1) + [END]
     if task == "next_objects":  # the number after a row: the quantity and the names must meet
-        return [NEXT] + [OBJ] * a + [EQ], digits(a + 1) + [END]
+        return [NEXT] + [OBJ] * a + [EQ], first(a) + digits(a + 1) + [END]
     if task == "prev":
         return [PREV] + digits(a) + [EQ], digits(a - 1) + [END]
     if task == "match":  # does the name say the quantity? It cannot be answered without binding the two
-        return [MATCH] + digits(a) + [OBJ] * b + [EQ], [YES if a == b else NO, END]
+        return [MATCH] + digits(a) + [OBJ] * b + [EQ], first(b) + [YES if a == b else NO, END]
     verdict = [LT if a < b else SAME if a == b else GT, END]
     if task == "cmp_both":  # both ways of saying each number, side by side: 7 ●●●●●●● , 3 ●●●
         return [CMP] + digits(a) + [OBJ] * a + [SEP] + digits(b) + [OBJ] * b + [EQ], verdict
     if task == "cmp_objects":
         return [CMP] + [OBJ] * a + [SEP] + [OBJ] * b + [EQ], verdict
     if task == "cmp_mixed":  # a row against a written number; which side is which alternates
-        left, right = ([OBJ] * a, digits(b)) if (a + b) % 2 == 0 else (digits(a), [OBJ] * b)
-        return [CMP] + left + [SEP] + right + [EQ], verdict
+        row_first = (a + b) % 2 == 0
+        left, right = ([OBJ] * a, digits(b)) if row_first else (digits(a), [OBJ] * b)
+        return [CMP] + left + [SEP] + right + [EQ], first(a if row_first else b) + verdict
     return [CMP] + digits(a) + [SEP] + digits(b) + [EQ], verdict
+
+
+def verdict_of(answer):
+    """The final verdict of an answer (after any counting aloud)."""
+    return answer[-2] if len(answer) >= 2 and answer[-1] == END else None
 
 
 def number(rng, lo, hi):
@@ -90,6 +101,9 @@ def draw(task, rng, counts, sizes):
     digits. A quarter of next/prev cross a carry (399 -> 400), a third of comparisons are equal."""
     if task == "count_on":  # a written start, a row of objects
         return number(rng, *sizes), rng.randint(*counts)
+    if task == "show_on":  # a written start, and an end a row away
+        a = number(rng, *sizes)
+        return a, a + rng.randint(*counts)
     pick = (lambda: rng.randint(*counts)) if task in OBJECT_TASKS else (lambda: number(rng, *sizes))
     a = pick()
     if task in ("next", "prev") and rng.random() < 0.25:
@@ -152,8 +166,9 @@ class Net(torch.nn.Module):
     """A plain causal transformer. pos="none": no position code (NoPE); "rope": rotary relative positions;
     "learned": the usual learned absolute positions."""
 
-    def __init__(self, width=128, depth=4, heads=4, pos="none", max_len=512):
+    def __init__(self, width=128, depth=4, heads=4, pos="none", max_len=512, loops=1):
         super().__init__()
+        self.loops = loops  # the same blocks applied loops times (a looped transformer: same weights, more steps)
         self.tok = torch.nn.Embedding(VOCAB, width)
         self.pos = torch.nn.Embedding(max_len, width) if pos == "learned" else None
         self.blocks = torch.nn.ModuleList([(RopeBlock if pos == "rope" else Block)(width, heads)
@@ -166,9 +181,10 @@ class Net(torch.nn.Module):
         if self.pos is not None:
             h = h + self.pos(torch.arange(x.shape[1], device=x.device))[None]
         inside = []
-        for block in self.blocks:
-            h = block(h)
-            inside.append(h)
+        for _ in range(self.loops):
+            for block in self.blocks:
+                h = block(h)
+                inside.append(h)
         out = self.head(self.norm(h))
         return (out, inside) if states else out
 
@@ -245,9 +261,10 @@ def coherence(model, args, rng, device):
     out = {}
     for name, (lo, hi) in (("seen", (0, args.count)), ("longer", (args.count + 1, 2 * args.count))):
         ab = [(rng.randint(lo, hi), rng.randint(lo, hi)) for _ in range(args.exam_size)]
-        verdicts = [generate(model, [example(task, a, b)[0] for a, b in ab], device, 3)
+        verdicts = [[verdict_of(v) for v in generate(model, [example(task, a, b)[0] for a, b in ab], device,
+                                                     3 * hi + 5)]
                     for task in ("cmp_objects", "cmp_digits", "cmp_mixed")]
-        out[f"{name} compare agree"] = sum(o == w == m for o, w, m in zip(*verdicts)) / len(ab)
+        out[f"{name} compare agree"] = sum(o == w == m is not None for o, w, m in zip(*verdicts)) / len(ab)
         ns = [rng.randint(lo, hi) for _ in range(args.exam_size)]
         shown = generate(model, [example("show", n)[0] for n in ns], device, 3 * hi + 3)
         rows = [objects(s) for s in shown]
@@ -313,6 +330,7 @@ def main():
     p.add_argument("--pos", choices=["none", "rope", "learned"], default="none")
     p.add_argument("--aloud", action="store_true", help="count aloud: the answer of count is 1 , 2 , ... , n")
     for key, default in (("seed", 1), ("steps", 4000), ("batch", 256), ("width", 128), ("depth", 4), ("heads", 4),
+                         ("loops", 1),
                          ("count", 20), ("digits", 3), ("exam-size", 200), ("warmup", 200)):
         p.add_argument("--" + key, type=int, default=default)
     p.add_argument("--lr", type=float, default=5e-4)
@@ -321,7 +339,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(args.seed)
     rng = random.Random(args.seed)
-    model = Net(args.width, args.depth, args.heads, args.pos).to(args.device)
+    model = Net(args.width, args.depth, args.heads, args.pos, loops=args.loops).to(args.device)
     log = dict(args=vars(args), parameters=sum(p.numel() for p in model.parameters()), curve=[])
     print(f"{log['parameters']} parameters", flush=True)
     log["untrained"] = report(model, args, random.Random(99), args.device)  # the control: no learning at all
