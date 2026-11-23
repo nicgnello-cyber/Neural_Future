@@ -132,4 +132,5 @@ Si lanciano dalla cartella del progetto con `python -m experiments.NOME`, perch√
 | Sogni verificati | `dream100`, `dream100_controls`, `dream100_reward` | `runs/dream100` |
 | Sogni: budget, training lungo, cinque abilit√†, ibridi | `dream100_budget`, `dream100_long`, `dream100_sequence`, `dream100_hybrid` | `runs/dream100/{budget,long,sequence}` |
 | Report dei sogni | `dream100_report` | `runs/dream100/NeuroSleep_Sogni_Verificati.md` |
+| Aritmetica continua a scala mini (17,9M): 9 varianti, sogni alla "Language Models Need Sleep" | `math_mini` (`--curve` per le curve di apprendimento, `--report` per la tabella) | `runs/math-mini/REPORT.md` |
 
