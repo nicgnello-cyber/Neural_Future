@@ -195,11 +195,12 @@ class Net(torch.nn.Module):
         return (out, inside) if states else out
 
 
-def by_length(questions):
+def by_length(questions, chunk=50):
+    """Indices of questions of equal length, at most `chunk` together (a small GPU runs out of memory otherwise)."""
     groups = {}
     for i, q in enumerate(questions):
         groups.setdefault(len(q), []).append(i)
-    return groups.items()
+    return [(n, idx[k:k + chunk]) for n, idx in groups.items() for k in range(0, len(idx), chunk)]
 
 
 @torch.no_grad()
@@ -350,7 +351,9 @@ def main():
         args.device)
     log = dict(args=vars(args), parameters=sum(p.numel() for p in model.parameters()), curve=[])
     print(f"{log['parameters']} parameters", flush=True)
-    log["untrained"] = report(model, args, random.Random(99), args.device)  # the control: no learning at all
+    # The control is the same network before learning anything: only its probes say something (its exams are 0,
+    # and an untrained network never says END, so examining it is slow).
+    log["untrained"] = dict(probes=probes(model, args, args.device))
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
     start = time.perf_counter()
     for step in range(1, args.steps + 1):
