@@ -13,7 +13,7 @@
 3. **Ogni procedura nuova è fatta di procedure già capite.** I sotto-calcoli si scrivono a margine del foglio, come fa un bambino.
 4. **La prova.** Ogni risultato si verifica con l'operazione inversa; la rete impara l'abitudine di controllarsi e di rifare se la prova non torna.
 5. **Generalità per costruzione.** La base del sistema di numerazione è un parametro dell'esercizio: la rete non può memorizzare "dopo 9 viene 10", deve capire "quando un gruppo è pieno diventa un'unità del gruppo più grande".
-6. **Non si passa al gradino dopo finché il precedente non è capito** (soglia d'esame, sezione 4).
+6. **Non si passa al gradino dopo finché il precedente non è capito** (soglia d'esame, sezione 5).
 7. **Ripasso.** Ogni lezione contiene una quota di esercizi dei gradini precedenti (il ripasso mescolato alla veglia, che è ciò che ha funzionato contro la dimenticanza in tutto il progetto). Si misura quanto si dimentica di ogni gradino.
 
 ## 2. Il quaderno: il formato comune a tutti i gradini
@@ -75,8 +75,8 @@ La stima con la prima cifra del divisore sbaglia solo per eccesso, e mai sopra 9
 
 **Foglio C: riscrittura** (espressioni, potenze, frazioni, percentuali, equazioni). Ogni riga è l'espressione della riga sopra con **una sola** operazione fatta. Il passo ha tre momenti:
 1. **ricopio sottolineando**: riscrivo la riga mettendo `[ ]` attorno all'operazione da fare adesso. È qui che vive il concetto (l'ordine delle operazioni, quale mossa fare sulla bilancia);
-2. **a margine**: faccio quell'operazione con il foglio A o B;
-3. **riscrivo**: ricopio la parte sinistra, scrivo il risultato del margine, ricopio la parte destra.
+2. **a margine**: **chiamo** quell'operazione (sezione 2.4): un foglio nuovo la risolve e restituisce il risultato;
+3. **riscrivo**: ricopio la parte sinistra, scrivo il risultato restituito, ricopio la parte destra.
 
 Ogni casella ricopiata ha come indirizzo la casella sorgente nella riga sopra, calcolato da ciò che è scritto (regola 1). Per questo il dito ricopia righe lunghe quanto si vuole.
 
@@ -102,7 +102,27 @@ r3  mossa [:3]   →  x=4
 prova: 5×4−3 = 17,  2×4+9 = 17  OK   (foglio C sui due piatti)
 ```
 
-### 2.4 Oggetti, base, virgola
+### 2.4 La chiamata: il margine è un foglio nuovo
+
+Quando un passo dei fogli B o C ha bisogno di un sotto-calcolo, la rete non lo svolge sullo stesso foglio. Funziona così:
+1. scrive `CHIAMA` seguito dal sotto-problema (per esempio `CHIAMA 4370×2=`);
+2. il quaderno apre un **foglio nuovo e pulito**;
+3. la stessa rete lo risolve con il foglio del gradino che lo sa fare, e quel foglio può a sua volta chiamare;
+4. il risultato torna sul foglio di partenza dopo `TORNA`, scritto nelle colonne giuste.
+
+Il quaderno tiene una pila di fogli aperti. Per esempio: espressione → prodotto lungo → ×cifra e somma, cioè tre livelli. Nei fogli B dell'esempio, ogni riga `×5`, `×2`, `+` diventa una chiamata a un foglio A. I fogli A non chiamano: sono già corti e sono quelli che funzionano.
+
+Perché è meglio di un foglio unico:
+- **Fogli corti.** Ogni foglio è al massimo poche centinaia di caselle. La moltiplicazione 10 × 10 cifre diventa circa 30 righe brevi più i loro fogli figli, invece di un foglio da circa 2.000 caselle.
+- **Generalizza per costruzione.** Più cifre vuol dire più chiamate dello stesso tipo, non un foglio più lungo. Le reti che imparano programmi con la ricorsione generalizzano in modo dimostrabile, quelle senza no (Cai, Shin, Song, ICLR 2017). *Recursion of Thought* (Lee e Kim, 2023) applica questa idea ai transformer: con i simboli di chiamata, modelli minuscoli fanno moltiplicazioni e divisioni di decine di cifre.
+- **Ogni chiamata è verificabile da sola.** Il verificatore controlla ogni risultato restituito, e le chiamate a un gradino sono anche esercizi ed esami di quel gradino.
+- **La regola 1 vale anche qui.** Il quaderno sa dove scrivere il risultato da ciò che è già scritto.
+
+**Come si allena e come si esamina.**
+- *Allenamento*: ogni foglio è un esercizio a sé. Nel foglio padre i risultati delle chiamate sono quelli giusti, scritti dall'insegnante; i fogli figli sono esercizi del loro gradino.
+- *Esame*: la rete fa tutto da sola, chiamate comprese, e un errore in un foglio figlio si propaga al padre. È l'esame vero.
+
+### 2.5 Oggetti, base, virgola
 
 - **Oggetti.** File di `●`; per i rettangoli, righe di `●`; per la retta, una fila con lo zero marcato.
   - Contare = sotto ogni pallino si scrive il successivo (un "+1" nel foglio A).
@@ -112,9 +132,9 @@ prova: 5×4−3 = 17,  2×4+9 = 17  OK   (foglio C sui due piatti)
 - **Virgola.** Le colonne a destra della virgola sono −1, −2, …: addizione e sottrazione allineano la virgola gratis. La moltiplicazione è una riga "tolgo la virgola", poi il foglio B, poi "rimetto la virgola contando le cifre decimali".
 - **Segno.** Il segno è una casella a sé davanti al numero. Le operazioni con i negativi sono tre righe: confronto dei valori assoluti, scelta dell'operazione e del segno, foglio A.
 
-### 2.5 Alfabeto
+### 2.6 Alfabeto
 
-Cifre 0–15, `●`, mazzetta, `+ − × : / ^ %`, `( ) [ ]`, `=`, `,`, `x`, segno meno, `< >`, `SEP`, `END`, `NO` (cancello e rifaccio), `OK` (la prova torna), più i simboli dei ruoli. Circa 45 simboli: tutti i gradini usano lo stesso alfabeto e lo stesso studente.
+Cifre 0–15, `●`, mazzetta, `+ − × : / ^ %`, `( ) [ ]`, `=`, `,`, `x`, `□`, segno meno, `< >`, `SEP`, `END`, `NO` (cancello e rifaccio), `OK` (la prova torna), `CHIAMA`, `TORNA`, `V`/`F` (vero/falso), più i simboli dei ruoli. Circa 50 simboli: tutti i gradini usano lo stesso alfabeto e lo stesso studente.
 
 ## 3. I gradini
 
@@ -154,6 +174,9 @@ Per ogni gradino: cosa deve capire, come lo si insegna, il metodo scritto, gli e
 - Significato con gli oggetti: unire due file; togliere da una fila; mettere due file affiancate e contare l'eccedenza; contare quanto manca.
 - Metodo in colonna (già costruito): addizione con riporto, sottrazione con prestito, in qualunque base.
 - La prova: (a − b) + b = a; (a + b) − b = a.
+- *Che cosa vuol dire "="* (prepara le equazioni, vedi il gradino 13). Fin da subito "=" vuol dire "pesano uguale", non "adesso scrivi il risultato":
+  - uguaglianze vere o false (`7 = 3+4` V, `5+2 = 4+3` V, `5+2 = 8` F);
+  - la casella vuota in ogni posizione (`3+□ = 8`, `□ = 8−3`, `3+5 = □+2`).
 
 **Esami.** Fino a 20 cifre, lunghezze miste, catene di riporti e prestiti (oggi: 100%); **in basi mai viste**; **operazione inversa mai insegnata**: allenata solo "8 − 5", risolve "quanto manca da 5 a 8"? Velocità di apprendimento rispetto alla rete che non ha fatto i gradini 1–2.
 
@@ -237,16 +260,37 @@ Per ogni gradino: cosa deve capire, come lo si insegna, il metodo scritto, gli e
 
 ### Gradino 10 — Le frazioni
 
-**Deve capire.** Una frazione è una parte di un tutto diviso in parti uguali (3/4 di una pizza), ma anche una divisione (3/4 = 3 : 4) e un punto sulla retta tra 0 e 1. Frazioni diverse possono indicare la stessa quantità (1/2 = 2/4 = 50/100).
+**Deve capire.** Una frazione è un **conteggio di una nuova unità**: 3/4 sono "tre quarti" come 30 sono "tre decine". È il gradino 2 al contrario: là si raggruppa in unità più grandi, qui si spezza in unità più piccole.
+- L'unità 1/4 nasce dividendo l'intero in 4 parti **uguali**.
+- La frazione è anche una **divisione**: 3 pizze tra 4 bambini fanno 3/4 a testa.
+- È anche un **punto sulla retta**.
+- Frazioni diverse possono indicare la stessa quantità.
 
-**Lezioni.**
-- Con gli oggetti: dividere una fila o un rettangolo in parti uguali e prenderne alcune.
-- Frazioni equivalenti e semplificazione (usa il massimo comune divisore del gradino 7).
-- Confronto tra frazioni; frazioni sulla retta; frazioni più grandi di 1.
-- Operazioni: addizione e sottrazione con lo stesso denominatore, poi con il minimo comune multiplo (gradino 7); moltiplicazione come "una parte di una parte"; divisione come "quante volte ci sta".
-- La prova: riportare il risultato alla stessa unità e confrontare.
+**Lezioni**, in quest'ordine:
 
-**Esami.** Denominatori più grandi di quelli allenati; frazioni equivalenti mai viste; operazioni combinate in espressioni.
+| Passo | Con gli oggetti | Cosa capisce |
+|---|---|---|
+| 1. Spartire | 12 `●` in 4 gruppi uguali; 3 pizze tra 4 bambini | la frazione nasce da parti **uguali**; è una divisione |
+| 2. Frazioni unitarie | uno dei 4 gruppi = 1/4; 1/2, 1/3, 1/4, … della stessa fila | 1/d è un'unità, **più piccola se d cresce** |
+| 3. Contare in quarti | 1 quarto, 2 quarti, … 4 quarti = 1 intero, 5 quarti = 1 intero e 1 quarto | 3/4 = tre volte 1/4; superato l'intero si "riporta", come al gradino 2 |
+| 4. La retta | il segmento 0–1 diviso in d parti | ogni frazione è un punto; frazioni più grandi di 1 |
+| 5. Equivalenza | spezzo ogni quarto in 2: 3/4 = 6/8; il contrario è semplificare | stessa quantità, pezzi diversi |
+| 6. Confronto | stesso denominatore; stesso numeratore; quanto manca a 1 | ragionare, non fare sempre il conto |
+| 7. Somma e differenza | 3/4 + 2/4 = 5 quarti, come 3 decine + 2 decine | si sommano solo unità uguali |
+| 8. Denominatori diversi | 1/4 + 1/6: spezzo entrambi in dodicesimi | il denominatore comune è **cambiare mazzetta**; mcm e MCD sono chiamate al gradino 7 |
+| 9. Prodotto | rettangolo di pallini: 3/4 delle righe e 2/3 delle colonne | "una parte di una parte"; l'area |
+| 10. Divisione | quanti 1/4 stanno in 3? | divisione come misura: "quante volte ci sta" |
+
+**Metodo scritto.** Foglio C; MCD, mcm e i prodotti sono chiamate. La prova si fa con l'aritmetica esatta delle frazioni: il verificatore è perfetto.
+
+**Esami.**
+- Denominatori più grandi di quelli allenati; frazioni equivalenti mai viste; frazioni dentro espressioni; problemi a parole.
+- **Gli errori tipici dei bambini come trappole**: sono quelli di chi applica una regola dei numeri interi senza capire.
+  - "1/8 > 1/6 perché 8 > 6";
+  - "1/2 + 1/3 = 2/5";
+  - "3/4 di 8 è più di 8";
+  - "moltiplicare rende sempre più grande".
+- Confronti mai visti che si risolvono ragionando: 7/8 o 8/9? A entrambe manca un pezzo per arrivare a 1, e 1/9 è più piccolo di 1/8.
 
 ### Gradino 11 — I numeri con la virgola
 
@@ -274,19 +318,60 @@ Per ogni gradino: cosa deve capire, come lo si insegna, il metodo scritto, gli e
 
 ### Gradino 13 — Le equazioni
 
-**Deve capire.** Un'equazione è una domanda: "quale numero sta nella scatola?" (□ + 3 = 8). È una **bilancia** in equilibrio: se si fa la stessa cosa sui due piatti, resta in equilibrio. Risolvere vuol dire trasformare la bilancia finché la scatola resta da sola su un piatto.
+**Deve capire.** Un'equazione è una domanda: "quale numero sta nella scatola?" (□ + 3 = 8). Si fonda su un'idea preparata dal gradino 3: **"=" vuol dire "pesano uguale"**. Il principale ostacolo all'algebra, nella ricerca didattica, è leggere "=" come "scrivi il risultato". L'equazione è una **bilancia** in equilibrio: se si fa la stessa cosa sui due piatti resta in equilibrio. Risolvere vuol dire trasformare la bilancia finché la scatola resta da sola su un piatto.
 
-**Lezioni.**
-- Con gli oggetti: una bilancia con scatole e pallini sui due piatti.
-- Equazioni in un passo (x + 3 = 8, 3x = 12), poi in due passi (3x + 2 = 14), poi con x da entrambe le parti (5x − 3 = 2x + 9), con parentesi, con soluzioni negative, frazionarie e con la virgola.
-- Metodo scritto: a ogni passo la rete scrive l'operazione fatta su entrambi i piatti e la nuova equazione.
-- La prova: sostituire la soluzione e controllare che i due piatti siano uguali (il verificatore è l'equazione stessa).
-- Problemi a parole tradotti in equazione ("pensa un numero, triplicalo, aggiungi 5: fa 23").
-- Casi speciali: nessuna soluzione (x + 1 = x + 2), infinite soluzioni (2x = x + x).
+**Lezioni**, in quest'ordine (ogni metodo nasce quando il precedente non basta più):
+1. **Tentativi e prova.** `□ + 3 = 8`: provo un numero, sostituisco, controllo. Il verificatore è l'equazione stessa; la rete conosce già la prova.
+2. **Tornare indietro.** "Penso un numero, lo triplico, aggiungo 5: fa 23". Si disfano le mosse in ordine inverso, con le operazioni inverse: −5, poi :3. Funziona finché la scatola compare una volta sola.
+3. **La bilancia con gli oggetti.** Scatole e pallini sui due piatti: `2 scatole + 3● = 11●`. Tolgo 3● da entrambi, poi divido in due. È l'unico metodo che regge anche le scatole su tutti e due i piatti (`5 scatole + … = 2 scatole + …`: tolgo 2 scatole da entrambi).
+4. **Dalla bilancia ai simboli.** Stesse mosse, scritte col foglio C (sezione 2.3): la mossa sottolineata vale per entrambi i piatti, poi si semplifica.
+5. **Forme via via più difficili.** In un passo (x + 3 = 8, 3x = 12), in due passi (3x + 2 = 14), con x da entrambe le parti (5x − 3 = 2x + 9), con parentesi, con soluzioni negative, frazionarie e con la virgola.
+6. **Problemi a parole** tradotti in equazione.
+7. **Casi speciali**: nessuna soluzione (x + 1 = x + 2, la bilancia non sta mai in equilibrio) e infinite soluzioni (2x = x + x, sta sempre in equilibrio).
+
+**Generare gli esercizi al contrario.** Creare un'equazione è il contrario di risolverla. Si parte dalla soluzione (`x = 4`) e si applicano mosse a caso su entrambi i piatti (×3, +2, +2x, …). Si ottengono equazioni infinite con soluzione nota, e il percorso di soluzione è quello all'indietro. Vale per le lezioni e per i sogni.
+
+**Cosa NON si insegna.** La regola "porto dall'altra parte e cambio segno" è una scorciatoia mnemonica. Se la rete ha capito la bilancia deve poterla usare bene da sola, e un esame controlla che non sbagli i segni sui casi mai visti.
 
 **Esami.** Equazioni più lunghe e con più passaggi di quelle allenate; coefficienti e soluzioni più grandi; soluzioni negative o con la virgola mai viste in quella forma; riconoscere i casi impossibili e indeterminati; problemi a parole nuovi.
 
-## 4. Come si valuta
+## 4. Come si allena: tutti i metodi, ognuno con la sua prova
+
+### 4.1 Le sei fasi di ogni gradino
+
+Come in classe, ogni gradino passa per sei fasi:
+1. **Concreto.** Gli oggetti: pallini, mazzette, rettangoli, retta, bilancia.
+2. **Esempi svolti.** Fogli completi scritti dall'insegnante; la rete impara a riempire ogni casella (ciò che facciamo oggi).
+3. **Esempi che sbiadiscono.** La rete scrive da sola parti sempre più grandi del foglio: prima l'ultima colonna, poi metà, poi tutto. Il verificatore corregge le caselle sbagliate, e la correzione è la lezione. Serve perché una rete allenata solo su fogli perfetti non ha mai visto i propri errori e non sa riprendersi (in letteratura è lo *scheduled sampling*, Bengio et al. 2015).
+4. **Esercizio libero e correzione del compito.** La rete risolve da sola e il verificatore controlla.
+   - I fogli giusti diventano esercizi.
+   - I fogli sbagliati diventano esercizi di **"trova l'errore"**: la riga sbagliata, poi `NO`, poi la riga rifatta.
+   - È così che la rete impara l'abitudine della prova.
+5. **Sonno.** Di notte la rete sogna esercizi dei gradini già fatti e il verificatore li corregge. Si usa ciò che ha funzionato nel progetto: il ripasso verificato mescolato alla veglia e l'ottimizzatore condiviso tra veglia e sonno.
+6. **Esame.** Si passa al gradino dopo solo superando la soglia (sezione 5).
+
+### 4.2 I metodi lungo tutto il corso
+
+| Metodo | Cosa si fa | Perché |
+|---|---|---|
+| **Difficoltà adattiva** | gli esercizi si scelgono dove la rete sbaglia ancora, con il successo tra 70% e 85%; la lunghezza massima sale quando quella attuale è superata | si impara al bordo di ciò che si sa (la "zona di sviluppo prossimale") |
+| **Casi limite in quota fissa** | catene di riporti e prestiti, zeri interni, resto zero, denominatore 1 | sono i casi che chi memorizza sbaglia; con le catene di riporti funziona già |
+| **Pratica mescolata** | dopo che un'operazione è introdotta, esercizi di tipo diverso mescolati nella stessa lezione | la rete impara a **scegliere** il metodo, non solo a eseguirlo; in matematica è uno degli effetti più solidi della ricerca didattica |
+| **Ripasso distanziato** | il ripasso si concentra sui gradini che si stanno dimenticando, misurati con mini-esami frequenti | contro la dimenticanza, al costo minimo |
+| **Casi a confronto** | esercizi a coppie che differiscono in una cosa sola: 2+3×4 e (2+3)×4; 3/4 e 4/3; x+3=8 e 3x=8 | la differenza mostra che cosa conta |
+| **Più rappresentazioni** | traduzioni oggetti ↔ colonne ↔ simboli ↔ retta, in tutte le direzioni | un concetto capito sopravvive al cambio di rappresentazione |
+| **Domande inverse e prova** | in ogni gradino la domanda al contrario, e la verifica con l'operazione inversa | chi ha capito un'operazione sa anche disfarla |
+| **Variazione che smaschera la memoria** | basi diverse, colonne e righe spostate a caso, lettere diverse per l'incognita | ciò che non cambia è il concetto, ciò che cambia non si può memorizzare |
+| **Errori tipici da trovare** | fogli con l'errore tipico dei bambini da trovare e correggere | allena la verifica e mette in guardia dalle regole superficiali |
+| **Chiamate** | i sotto-calcoli si fanno chiamando un foglio nuovo (sezione 2.4) | fogli corti; generalizzazione per costruzione |
+| **Allenare oltre l'adattamento** | weight decay; si continua ad allenare dopo che l'errore di allenamento è zero, guardando l'esame e non la loss | la soluzione che generalizza può arrivare molto dopo quella che memorizza (il *grokking*, Power et al. 2022) |
+| **Regola di apprendimento evoluta** | la regola trovata da cristallo + scuola sostituisce AdamW | da usare solo se batte AdamW su un gradino che non ha mai visto durante l'evoluzione |
+
+### 4.3 Ogni metodo deve guadagnarsi il posto
+
+Per ogni metodo c'è un controllo (sezione 6): la stessa scuola **senza** quel metodo. Se toglierlo non costa nulla sugli esami di comprensione, lo si toglie. Alla fine resta il minimo che fa capire tutto, ed è anche il risultato scientifico: **quali** ingredienti servono per capire invece di memorizzare.
+
+## 5. Come si valuta
 
 - **Esame di gradino**: per passare serve il ≥ 99% sugli esami di generalizzazione del gradino (lunghezze fino a 4 volte quelle studiate, lunghezze miste, casi limite) e almeno il 95% sulle basi mai viste.
 - **Prova del nove della comprensione**: per ogni gradino almeno un esame che la memoria non può superare (base nuova, operazione inversa mai insegnata, regola ricavata da uno schema).
@@ -295,23 +380,29 @@ Per ogni gradino: cosa deve capire, come lo si insegna, il metodo scritto, gli e
 - **Guardare dentro**: sonde lineari sulle attivazioni per vedere se la rete rappresenta il valore dei numeri (il "15" interno vicino al "14" e al "16").
 - **Semi**: ogni risultato su almeno 3 semi.
 
-## 5. I controlli (per sapere che è la scuola a funzionare)
+## 6. I controlli (per sapere che è la scuola a funzionare)
+
+- **Un metodo alla volta**: per ogni metodo della sezione 4, la stessa scuola senza quel metodo.
 
 - **Senza scuola**: stessa rete, stessi dati, solo domanda e risposta (come prima della scuola).
 - **Senza gradini**: la rete che impara direttamente la procedura finale, senza i gradini precedenti.
 - **Senza ripasso**: per misurare quanto la scuola dimentica.
 - **Senza oggetti**: solo simboli, per vedere se il passaggio concreto → simbolo serve davvero.
 
-## 6. Cosa può andare storto
+## 7. Cosa può andare storto
 
 - **File di oggetti lunghe**: centinaia di simboli; si parte con quantità fino a 100–200.
-- **Fogli lunghi.** Una moltiplicazione 10 × 10 cifre col foglio B sono 30 righe e circa 2.000 caselle; la fattorizzazione cresce con √n, quindi agli esami solo numeri fino a 6–7 cifre o con fattori piccoli. Per accorciare c'è la **scrittura breve**: con l'indirizzo, la rete non ha più bisogno di ricopiare x e y in ogni colonna (li legge dove sono) e scrive solo cifra e riporto, cioè 2 caselle invece di 6. È un confronto da fare, perché la ricopiatura è parte di ciò che ha funzionato.
+- **Fogli lunghi.** Le chiamate (sezione 2.4) li evitano. Restano due cose:
+  - la fattorizzazione cresce con √n, quindi agli esami solo numeri fino a 6–7 cifre o con fattori piccoli;
+  - la **scrittura breve** resta un confronto da fare: con l'indirizzo la rete legge x e y dove sono e scrive solo cifra e riporto. Va provata perché la ricopiatura è parte di ciò che ha funzionato.
+- **Errori che si propagano tra le chiamate.** Uno sbaglio in un foglio figlio rovina il padre. Per questo c'è la prova in ogni foglio e il `NO` che permette di rifare.
+- **Le fasi 3–4 (la rete che scrive da sola) costano**: generare costa più che correggere un foglio dato. Si usano su una quota delle lezioni.
 - **L'indirizzo calcolato da ciò che è scritto** (regola 1) va programmato con cura per ogni foglio: un errore lì farebbe trapelare la risposta. Ogni foglio ha un test: la forma calcolata casella per casella deve essere uguale a quella del foglio completo.
 - **La base come parametro** richiede che la rete confronti una cifra con la base: non sappiamo quanto le venga naturale.
 - **Comporre procedure** (sotto-calcoli a margine) è più difficile che eseguirne una sola.
 - **Il quaderno lo prepariamo noi**: la rete sa riempire le caselle che le diamo, non ancora organizzare il foglio da sola. È un gradino futuro: togliere le etichette delle caselle e poi i passaggi scritti ("a mente").
 
-## 7. Stato
+## 8. Stato
 
 | Gradino | Stato |
 |---|---|
@@ -319,7 +410,8 @@ Per ogni gradino: cosa deve capire, come lo si insegna, il metodo scritto, gli e
 | 3 — sottrazione con prestito | fatto: 95–100% fino a 20 cifre, 100% su lunghezze miste e catene di prestiti |
 | 5 — × una cifra (passaggio intermedio) | in parte: 100% fino a 11 cifre, ~55% a 18–20 (il righello non porta il moltiplicatore in ogni colonna) |
 | 5 — moltiplicazione tra numeri di più cifre | da costruire (foglio B, sezione 2.3) |
-| formato del quaderno (casella con indirizzo, fogli A, B, C) | progettato (sezione 2), da costruire |
+| formato del quaderno (casella con indirizzo, fogli A, B, C, chiamate) | progettato (sezione 2), da costruire |
+| metodi di allenamento (sezione 4) | in uso: esempi svolti, casi limite, colonne spostate, ripasso e sonno; il resto da costruire |
 | tutti gli altri (1, 2, 4, 6–13) | da costruire |
 
 Codice: `experiments/school.py` (gradini 3 e 5 parziale), `tests/test_school.py`.
