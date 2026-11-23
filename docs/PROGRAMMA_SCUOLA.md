@@ -48,15 +48,17 @@ L'indirizzo risolve anche il difetto noto della moltiplicazione per una cifra: o
 
 **Foglio B: a righe** (moltiplicazione lunga, divisione, MCD, fattorizzazione, operazioni con la virgola). Ogni riga è un foglio A, e ogni riga legge le righe sopra di sé alla stessa colonna. Moltiplicazione lunga, 437 × 25:
 
+La moltiplicazione lunga è **ricorsiva**: a × b = (a × b senza le unità) × 10 + a × unità. Esempio, 437 × 25:
+
 ```
 437×25=
-r1  ×5    437 → 2185          (foglio A, moltiplicatore letto dall'intestazione)
-r2  ×10   437 → 4370          (sposta di una colonna)
-r3  ×2    4370 → 8740
-r4  +     2185 + 8740 → 10925 (foglio A, legge r1 e r3)
+r1  CHIAMA 437×2=         TORNA 874     (b senza le unità: ogni cifra scende di una colonna)
+r2  CHIAMA 437×5=         TORNA 2185    (foglio A)
+r3  CHIAMA 2185+8740=     TORNA 10925   (874 ricopiato una colonna più a sinistra, con lo zero: ×10)
+r4  10925
 ```
 
-Per ogni cifra del moltiplicatore ci sono tre righe (×10, ×cifra, +). Le righe usano solo colonna uguale, colonna accanto e righe sopra, quindi un moltiplicatore più lungo vuol dire solo più righe dello stesso tipo.
+Sono sempre tre chiamate, qualunque sia la lunghezza di b. Un moltiplicatore più lungo vuol dire una chiamata più profonda, non un foglio più lungo. Nel codice, per 10 × 10 cifre: 28 fogli, il più lungo di 168 caselle; con le righe in un foglio unico il padre ne aveva 754.
 
 Divisione lunga, 9137 : 23, con stima e correzione come fa una persona:
 
@@ -409,9 +411,9 @@ Per ogni metodo c'è un controllo (sezione 6): la stessa scuola **senza** quel m
 | 3 — addizione | fatto: 100% fino a 20 cifre, lunghezze miste e catene di riporti (seme 1) |
 | 3 — sottrazione con prestito | fatto: 95–100% fino a 20 cifre, 100% su lunghezze miste e catene di prestiti |
 | 5 — × una cifra (passaggio intermedio) | in parte: 100% fino a 11 cifre, ~55% a 18–20 (il righello non porta il moltiplicatore in ogni colonna) |
-| 5 — moltiplicazione tra numeri di più cifre | da costruire (foglio B, sezione 2.3) |
-| formato del quaderno (casella con indirizzo, fogli A, B, C, chiamate) | progettato (sezione 2), da costruire |
+| 5 — moltiplicazione tra numeri di più cifre | quaderno pronto (foglio B ricorsivo), studente non ancora allenato |
+| formato del quaderno | costruito in `experiments/quaderno.py`: casella con indirizzo, dito, chiamate, foglio A (+, −, × una cifra, basi 2–16), foglio B (moltiplicazione lunga), generazione libera per gli esami. Da costruire: confronto, divisione, foglio C |
 | metodi di allenamento (sezione 4) | in uso: esempi svolti, casi limite, colonne spostate, ripasso e sonno; il resto da costruire |
 | tutti gli altri (1, 2, 4, 6–13) | da costruire |
 
-Codice: `experiments/school.py` (gradini 3 e 5 parziale), `tests/test_school.py`.
+Codice: `experiments/school.py` (gradini 3 e 5 parziale, con i risultati), `experiments/quaderno.py` (il quaderno nuovo), `tests/test_school.py`, `tests/test_quaderno.py`.
