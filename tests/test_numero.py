@@ -64,8 +64,8 @@ class NumeroTest(unittest.TestCase):
     def test_exam_runs_on_an_untrained_net(self):
         torch.manual_seed(0)
         args = argparse.Namespace(count=4, digits=2, exam_size=8, aloud=False)
-        for pos in ("none", "rope"):
-            model = nu.Net(width=32, depth=2, heads=2, pos=pos)
+        for pos, recurrent in (("none", False), ("rope", False), ("none", True)):
+            model = nu.Net(width=32, depth=2, heads=2, pos=pos, recurrent=recurrent)
             rep = nu.report(model, args, random.Random(1), "cpu")
             self.assertEqual(len(rep["exam"]), 2 * len(nu.TASKS))
             self.assertTrue(all(0 <= v <= 1 for v in rep["exam"].values()))

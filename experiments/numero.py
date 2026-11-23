@@ -166,9 +166,12 @@ class Net(torch.nn.Module):
     """A plain causal transformer. pos="none": no position code (NoPE); "rope": rotary relative positions;
     "learned": the usual learned absolute positions."""
 
-    def __init__(self, width=128, depth=4, heads=4, pos="none", max_len=512, loops=1):
+    def __init__(self, width=128, depth=4, heads=4, pos="none", max_len=512, loops=1, recurrent=False):
         super().__init__()
         self.loops = loops  # the same blocks applied loops times (a looped transformer: same weights, more steps)
+        # A recurrent layer under the attention: a running state updated at every symbol, which can keep exact
+        # counts over any length (attention can only estimate them by how thinly it is spread).
+        self.rnn = torch.nn.LSTM(width, width, batch_first=True) if recurrent else None
         self.tok = torch.nn.Embedding(VOCAB, width)
         self.pos = torch.nn.Embedding(max_len, width) if pos == "learned" else None
         self.blocks = torch.nn.ModuleList([(RopeBlock if pos == "rope" else Block)(width, heads)
@@ -180,6 +183,9 @@ class Net(torch.nn.Module):
         h = self.tok(x)
         if self.pos is not None:
             h = h + self.pos(torch.arange(x.shape[1], device=x.device))[None]
+        if self.rnn is not None:
+            with torch.autocast("cuda", enabled=False):  # the LSTM runs in full precision
+                h = h + self.rnn(h.float())[0].to(h.dtype)
         inside = []
         for _ in range(self.loops):
             for block in self.blocks:
@@ -328,7 +334,8 @@ def main():
     p.add_argument("--output", required=True)
     p.add_argument("--device", choices=["cpu", "cuda"], default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--pos", choices=["none", "rope", "learned"], default="none")
-    p.add_argument("--aloud", action="store_true", help="count aloud: the answer of count is 1 , 2 , ... , n")
+    p.add_argument("--aloud", action="store_true", help="count aloud: touch and say, ● 1 ● 2 ... ● n")
+    p.add_argument("--recurrent", action="store_true", help="a recurrent (LSTM) layer under the attention")
     for key, default in (("seed", 1), ("steps", 4000), ("batch", 256), ("width", 128), ("depth", 4), ("heads", 4),
                          ("loops", 1),
                          ("count", 20), ("digits", 3), ("exam-size", 200), ("warmup", 200)):
@@ -339,7 +346,8 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(args.seed)
     rng = random.Random(args.seed)
-    model = Net(args.width, args.depth, args.heads, args.pos, loops=args.loops).to(args.device)
+    model = Net(args.width, args.depth, args.heads, args.pos, loops=args.loops, recurrent=args.recurrent).to(
+        args.device)
     log = dict(args=vars(args), parameters=sum(p.numel() for p in model.parameters()), curve=[])
     print(f"{log['parameters']} parameters", flush=True)
     log["untrained"] = report(model, args, random.Random(99), args.device)  # the control: no learning at all
