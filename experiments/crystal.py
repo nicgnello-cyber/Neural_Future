@@ -1,9 +1,14 @@
-"""Weights that grow like a crystal: no gradient, no optimizer. Every weight of a small network changes by the same
-tiny learned local rule, which sees only the activity of the two neurons it connects, the verifier's verdict on the
-answer (right or wrong, never the right answer), its own value and the mean of its neighbouring weights (neurons
-sit on a line, inputs are ordered by digit value, so neighbours mean something). The rule is evolved (OpenAI-ES):
-the fitness of a rule is how well networks grown by it from random weights solve max, min and (a+b) mod 10 on
-digit pairs. The real question is transfer: does the evolved rule also grow networks for tasks it never saw?
+"""Weights that grow like a crystal: no backpropagation, no optimizer. Every weight of a small network changes by the
+same tiny local rule, which sees only the activity of the two neurons it connects, the error of the neuron it feeds,
+its own value and the mean of its neighbouring weights (neurons sit on a line, inputs are ordered by digit value, so
+neighbours mean something). Output neurons get their error from the teacher (the right answer); hidden neurons get
+it through fixed random backward connections (feedback alignment), never through the true gradient. The rule starts
+as the known local rule "activity x error" and evolution (OpenAI-ES) learns a correction to it; the fitness of a rule
+is how well networks grown by it from random weights solve max, min and (a+b) mod 10 on digit pairs. The real
+question is transfer: does the evolved rule also grow networks for tasks it never saw?
+
+v1 (reward only: right or wrong) never learned: evolved rules ended at 18% on max/min (chance 10%), neighbours or
+not; its code is in runs/crystal/crystal_v1.py.txt and its results in runs/crystal/crystal.json.
 
 Run from the project root:  python -m experiments.crystal --output runs/crystal
 """
@@ -38,9 +43,10 @@ def neighbours(w):
     return s / n
 
 
-def rule_delta(theta, pre, post, reward, w, use_neighbours):
-    """theta: (N, D) rules; pre: (N, B, I); post: (N, B, O); reward: (N, B); w: (N, O, I) -> dW (N, O, I)."""
-    n, b = reward.shape
+def rule_delta(theta, pre, post, err, w, use_neighbours):
+    """theta: (N, D) rules; pre: (N, B, I); post, err: (N, B, O); w: (N, O, I) -> dW (N, O, I).
+    The known rule pre x err plus an evolved correction (zero when theta is zero)."""
+    n, b = pre.shape[:2]
     w1 = theta[:, :FEATURES * HIDDEN_RULE].view(n, FEATURES, HIDDEN_RULE)
     b1 = theta[:, FEATURES * HIDDEN_RULE:FEATURES * HIDDEN_RULE + HIDDEN_RULE]
     w2 = theta[:, FEATURES * HIDDEN_RULE + HIDDEN_RULE:-1]
@@ -49,10 +55,10 @@ def rule_delta(theta, pre, post, reward, w, use_neighbours):
     o, i = w.shape[1:]
     p = pre[:, :, None, :].expand(n, b, o, i)
     q = post[:, :, :, None].expand(n, b, o, i)
-    f = torch.stack([p, q, p * q, reward[:, :, None, None].expand(n, b, o, i),
-                     w[:, None].expand(n, b, o, i), nb[:, None].expand(n, b, o, i)], -1)
+    e = err[:, :, :, None].expand(n, b, o, i)
+    f = torch.stack([p, q, p * e, e, w[:, None].expand(n, b, o, i), nb[:, None].expand(n, b, o, i)], -1)
     h = torch.tanh(torch.einsum("nboif,nfh->nboih", f, w1) + b1[:, None, None, None])
-    return (torch.einsum("nboih,nh->nboi", h, w2) + b2[:, None, None, None]).mean(1)
+    return (p * e + torch.einsum("nboih,nh->nboi", h, w2) + b2[:, None, None, None]).mean(1)
 
 
 def life(theta, task, args, gen, use_neighbours, rule="evolved"):
@@ -62,28 +68,42 @@ def life(theta, task, args, gen, use_neighbours, rule="evolved"):
     n = theta.shape[0] if theta is not None else args.lives
     w1 = torch.randn(n, args.hidden, 20, device=args.device, generator=gen) * 0.3
     w2 = torch.randn(n, 10, args.hidden, device=args.device, generator=gen) * 0.3
-    for _ in range(args.steps):
+    feedback = torch.randn(n, 10, args.hidden, device=args.device, generator=gen) / math.sqrt(10)  # fixed, random
+    moments = [torch.zeros_like(w) for w in (w1, w1, w2, w2)]  # Adam state, used only by rule "adam"
+    for step in range(1, args.steps + 1):
         idx = torch.randint(0, 100, (n, args.batch), device=args.device, generator=gen)
         xb, yb = x[idx], y[idx]
         h = torch.tanh(torch.einsum("noi,nbi->nbo", w1, xb))
-        logits = torch.einsum("noi,nbi->nbo", w2, h)
-        act = torch.multinomial(torch.softmax(logits, -1).view(-1, 10), 1, generator=gen).view(n, -1)
-        reward = (act == yb).float() * 2 - 1  # the verifier: right or wrong, never the answer
-        fired = torch.nn.functional.one_hot(act, 10).float()
+        prob = torch.softmax(torch.einsum("noi,nbi->nbo", w2, h), -1)
+        err_out = torch.nn.functional.one_hot(yb, 10).float() - prob  # the teacher says the right answer
+        err_h = torch.einsum("nbk,nkh->nbh", err_out, feedback) * (1 - h ** 2)  # not the true gradient
         if rule == "backprop":  # reference: ordinary supervised gradient step with the true labels
             w1.requires_grad_(True); w2.requires_grad_(True)
             hh = torch.tanh(torch.einsum("noi,nbi->nbo", w1, xb))
             loss = torch.nn.functional.cross_entropy(torch.einsum("noi,nbi->nbo", w2, hh).reshape(-1, 10),
                                                      yb.reshape(-1), reduction="sum") / args.batch
             g1, g2 = torch.autograd.grad(loss, [w1, w2])
-            w1, w2 = (w1 - args.eta * 10 * g1).detach(), (w2 - args.eta * 10 * g2).detach()
+            w1, w2 = (w1 - args.eta * g1).detach(), (w2 - args.eta * g2).detach()
             continue
-        if rule == "hebbian":  # reference: reward-modulated Hebbian rule, no learning of the rule
-            d2 = torch.einsum("nb,nbo,nbi->noi", reward, fired, h) / args.batch
-            d1 = torch.einsum("nb,nbo,nbi->noi", reward, h, xb) / args.batch
+        if rule == "adam":  # reference: Adam on the true gradient
+            w1.requires_grad_(True); w2.requires_grad_(True)
+            hh = torch.tanh(torch.einsum("noi,nbi->nbo", w1, xb))
+            loss = torch.nn.functional.cross_entropy(torch.einsum("noi,nbi->nbo", w2, hh).reshape(-1, 10),
+                                                     yb.reshape(-1), reduction="sum") / args.batch
+            new = []
+            for k, (w, g) in enumerate(zip((w1, w2), torch.autograd.grad(loss, [w1, w2]))):
+                m, v = moments[2 * k], moments[2 * k + 1]
+                m.mul_(0.9).add_(0.1 * g)
+                v.mul_(0.999).add_(0.001 * g * g)
+                new.append((w - args.eta * (m / (1 - 0.9 ** step)) / ((v / (1 - 0.999 ** step)).sqrt() + 1e-8)).detach())
+            w1, w2 = new
+            continue
+        if rule == "feedback_alignment":  # reference: the starting rule, not evolved
+            d2 = torch.einsum("nbo,nbi->noi", err_out, h) / args.batch
+            d1 = torch.einsum("nbo,nbi->noi", err_h, xb) / args.batch
         else:
-            d2 = rule_delta(theta[:, :theta.shape[1] // 2], h, fired, reward, w2, use_neighbours)
-            d1 = rule_delta(theta[:, theta.shape[1] // 2:], xb, h, reward, w1, use_neighbours)
+            d2 = rule_delta(theta[:, :theta.shape[1] // 2], h, prob, err_out, w2, use_neighbours)
+            d1 = rule_delta(theta[:, theta.shape[1] // 2:], xb, h, err_h, w1, use_neighbours)
         w2 = (w2 + args.eta * d2).clamp(-3, 3)
         w1 = (w1 + args.eta * d1).clamp(-3, 3)
     with torch.no_grad():
@@ -128,26 +148,55 @@ def transfer(theta, args, use_neighbours, rule):
     return out
 
 
+def control(args, out):
+    """Is the evolved rule's edge just a better step size? Tune plain gradient descent and Adam on the training
+    tasks only (as evolution did), then compare everyone on all tasks."""
+    results = {}
+    for name, nb in (("crystal", True), ("local", False)):
+        theta = torch.load(out / f"{name}_rule.pt").to(args.device)
+        results[name] = transfer(theta, args, nb, "evolved")
+    eta = args.eta
+    for rule, grid in (("backprop", (0.25, 0.5, 1.0, 2.0, 4.0, 8.0)), ("adam", (0.003, 0.01, 0.03, 0.1, 0.3))):
+        scored = []
+        for lr in grid:
+            args.eta = lr
+            r = transfer(None, args, False, rule)
+            scored.append((sum(r[t] for t in TRAIN_TASKS) / len(TRAIN_TASKS), lr, r))
+            print(f"{rule} lr {lr}: " + " ".join(f"{t} {v:.2f}" for t, v in r.items()), flush=True)
+        best = max(scored)
+        results[f"{rule} (best lr {best[1]})"] = best[2]
+    args.eta = eta
+    (out / "control.json").write_text(json.dumps(results, indent=2))
+    print()
+    print("Evolved rules against tuned gradient descent (learning rate chosen on the training tasks)")
+    for name, r in results.items():
+        print(f"{name:28s} " + " ".join(f"{t} {v:.2f}" for t, v in r.items()))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--output", required=True)
     p.add_argument("--device", choices=["cpu", "cuda"], default="cuda" if torch.cuda.is_available() else "cpu")
     # Sized so that one ES generation takes ~2 s on a 3050 (the first sizing took 20 s per generation).
-    for key, default in (("seed", 1), ("generations", 200), ("population", 64), ("steps", 100), ("batch", 16),
+    for key, default in (("seed", 1), ("generations", 120), ("population", 64), ("steps", 100), ("batch", 16),
                          ("hidden", 24), ("lives", 32)):
         p.add_argument("--" + key, type=int, default=default)
-    for key, default in (("sigma", 0.1), ("es-lr", 0.03), ("eta", 0.05)):
+    for key, default in (("sigma", 0.05), ("es-lr", 0.03), ("eta", 0.5)):
         p.add_argument("--" + key, type=float, default=default)
+    p.add_argument("--control", action="store_true",
+                   help="re-test the saved evolved rules against gradient descent and Adam with tuned learning rates")
     args = p.parse_args()
     out = Path(args.output)
     out.mkdir(parents=True, exist_ok=True)
+    if args.control:
+        return control(args, out)
     log, results = [], {}
     for use_neighbours in (True, False):  # the crystal, and the same rule blind to its neighbours
         theta = evolve(args, use_neighbours, log)
         name = "crystal" if use_neighbours else "local"
         results[name] = transfer(theta, args, use_neighbours, "evolved")
         torch.save(theta.cpu(), out / f"{name}_rule.pt")
-    results["hebbian"] = transfer(None, args, False, "hebbian")
+    results["feedback alignment (start rule)"] = transfer(None, args, False, "feedback_alignment")
     results["backprop (labels + gradient)"] = transfer(None, args, False, "backprop")
     chance = {n: 0.1 for n in {**TRAIN_TASKS, **HELD_OUT_TASKS}}
     results["chance"] = chance
