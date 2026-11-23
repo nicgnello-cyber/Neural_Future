@@ -1,0 +1,79 @@
+# NeuroSleep: insegnare la matematica a una rete piccola, davvero
+
+**Obiettivo.** Una rete piccola, non pre-allenata, che **capisce** i concetti della matematica, dal numero alle equazioni, invece di memorizzarli.
+
+## 1. La regola
+
+- **Impara solo la rete.** Python fa l'insegnante (scrive gli esempi) e l'esaminatore (controlla le risposte). Non costruisce mai il campo per la rete: niente posizioni, colonne o ruoli calcolati da noi, niente maschere di attenzione fatte a mano, niente procedure o chiamate guidate da Python.
+- **All'esame la rete riceve solo la domanda** e scrive da sola tutta la risposta.
+- **Architettura generica**, uguale per qualsiasi compito. Oggi è un transformer causale senza codifica di posizione (NoPE): la maschera causale basta per distinguere le posizioni, e in letteratura è la scelta che generalizza meglio sulle lunghezze. Cambiarla è lecito solo con un'altra scelta generica (per esempio una rete che ripete i suoi strati).
+- **La rete non è pre-allenata**: parte da pesi casuali.
+- **Esempi svolti.** Sono ammessi solo in allenamento e solo in testo semplice: sono un libro di scuola, non un aiuto all'esame. I concetti si esaminano sempre senza passaggi scritti. Ogni volta che si usano, c'è un controllo con solo domanda e risposta.
+
+La scuola con fogli, colonne, righello e chiamate (`school.py`, `quaderno.py`) violava questa regola ed è stata tolta. I suoi risultati, compreso il 100% fino a 20 cifre, **non contano** come prova di comprensione.
+
+## 2. Che cosa vuol dire "ha capito"
+
+Tre tipi di prova, che devono essere tutte d'accordo:
+1. **Domande che la memoria non può superare**: dimensioni più grandi di tutte quelle studiate, domande inverse mai allenate, proprietà (a + b = b + a), trovare l'errore.
+2. **Coerenza**: domande diverse sullo stesso numero devono dare risposte che si accordano tra loro.
+3. **Guardare dentro**: una sonda lineare legge il numero dallo stato interno della rete, ed è **la stessa** idea di numero sia quando il numero arriva come pallini sia quando arriva come cifre. In seguito, interventi causali: si cambia il numero dentro la rete e la risposta deve cambiare di conseguenza.
+
+Ogni prova ha un controllo: la rete non allenata (e, quando serve, una rete che memorizza). Se anche il controllo la supera, la prova non vale.
+
+## 3. Gradino 1 — Che cos'è un numero (`experiments/numero.py`)
+
+Sei domande, una sola rete: deve usare **una sola idea di numero** per rispondere a tutte.
+
+| Domanda | Esempio |
+|---|---|
+| contare | `●●●●●●● =` → `7` (con `--aloud`: `1 , 2 , … , 7`) |
+| mostrare | `13 =` → 13 `●` |
+| successivo | `399 =` → `400` |
+| precedente | `400 =` → `399` |
+| confrontare pallini | `●●●● , ●●●●●● =` → `<` |
+| confrontare cifre | `1003 , 998 =` → `>` |
+
+Si studiano file di 0–20 pallini e numeri fino a 3 cifre.
+
+**L'esame**, con soglie fissate prima di vedere i risultati:
+
+| Prova | Soglia |
+|---|---|
+| dimensioni studiate, ogni domanda | ≥ 99% |
+| più grande del mai visto (file di 21–40 pallini, numeri di 4–6 cifre) | ≥ 90% |
+| coerenza: confronto di pallini e di cifre danno lo stesso verdetto | ≥ 99% studiate, ≥ 95% più grandi |
+| coerenza: mostro n pallini e li riconto → n | ≥ 99% studiate, ≥ 95% più grandi |
+| sonda da pallini a cifre (R², almeno uno strato) | ≥ 0,9, con la rete non allenata sotto 0,5 |
+
+## 4. I gradini successivi
+
+Ognuno ha domande, esame di comprensione e controlli come il gradino 1:
+1. numero e contare;
+2. valore posizionale e raggruppare (decine, basi diverse);
+3. addizione e sottrazione;
+4. negativi;
+5. moltiplicazione (anche lunga);
+6. divisione;
+7. fattorizzazione;
+8. espressioni e ordine delle operazioni;
+9. potenze;
+10. frazioni;
+11. numeri con la virgola;
+12. percentuali;
+13. equazioni.
+
+## 5. Gli strumenti leciti per l'allenamento
+
+Python come insegnante può:
+- generare esempi, anche esempi svolti in testo semplice;
+- scegliere la difficoltà (difficoltà adattiva);
+- mescolare il ripasso dei gradini vecchi;
+- correggere i sogni della rete con il verificatore. Il ripasso verificato mescolato alla veglia e l'ottimizzatore condiviso tra veglia e sonno sono i risultati che restano validi del progetto.
+
+## 6. Stato
+
+| Gradino | Stato |
+|---|---|
+| 1 — numero e contare | prima prova (domanda e risposta, 4 strati × 128, 4.000 passi, 2 minuti): **non capito**. Dimensioni studiate ~100%, ma file più lunghe 0% (contare e mostrare), successivo e precedente a 4–6 cifre 13–27%. Coerenza del confronto pallini/cifre solo 91% anche sulle dimensioni studiate. La sonda da pallini a cifre è negativa: due idee separate, non un concetto. La grandezza delle file è però leggibile linearmente fino a 40 (R² 1,0), anche oltre le file studiate. Prossima prova: contare ad alta voce (`--aloud`) e domande che mescolano pallini e cifre |
+| tutti gli altri | da costruire |
