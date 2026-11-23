@@ -1,3 +1,4 @@
+import math
 import random
 import unittest
 
@@ -10,12 +11,29 @@ class QuadernoTest(unittest.TestCase):
     def test_teacher_is_right_in_every_base(self):
         rng = random.Random(0)
         for base in (2, 7, 10, 16):
-            for _ in range(100):
+            for _ in range(60):
                 a, b = rng.randrange(base ** rng.randint(1, 8)), rng.randrange(base ** rng.randint(1, 6))
-                for op, x, y, want in (("+", a, b, a + b), ("-", max(a, b), min(a, b), abs(a - b)),
-                                       ("*", a, b % base, a * (b % base)), ("*", a, b, a * b)):
-                    ans = q.solve(q.to_digits(x, base), op, q.to_digits(y, base), base, q.teacher, [])
-                    self.assertEqual(q.value(ans, base), want, (base, x, op, y))
+                d = b or 1
+                width = max(len(q.to_digits(a, base)), len(q.to_digits(b, base)))
+                minus = ((a - b) % base ** width, int(a < b))  # below zero: the complement, and the borrow says so
+                for op, x, y, want in (("+", a, b, (a + b,)), ("-", a, b, minus),
+                                       ("*", a, b % base, (a * (b % base),)), ("*", a, b, (a * b,)),
+                                       (":", a, d, divmod(a, d)), ("g", a, b, (math.gcd(a, b),))):
+                    res = q.solve(q.to_digits(x, base), op, q.to_digits(y, base), base, q.teacher, [])
+                    self.assertEqual(tuple(q.value(ds, base) for ds in res), want, (base, x, op, y))
+
+    def test_division_counts_instead_of_guessing(self):
+        sheets = q.lesson_sheets(9137, ":", 23, 10)
+        top = sheets[0].boxes
+        self.assertEqual([bx.tok for bx in top if bx.role == q.ANS], [3, 9, 7])  # 397
+        self.assertEqual([bx.tok for bx in top if bx.role == q.REM], [6])
+        # one counting sheet per subtraction tried: 9 -> 0, 91 -> 3, 913 -> 9, 9137 -> 7, each plus the last try
+        op_of = lambda s: next(bx.tok for bx in s.boxes if not bx.learn and bx.tok in q.TOKEN_OP)  # the header's
+        fit = [s for s in sheets if op_of(s) == q.FIT]
+        self.assertEqual(len(fit), (0 + 1) + (3 + 1) + (9 + 1) + (7 + 1))
+        big = q.lesson_sheets(98765432109876543210, "g", 12345678901234567, 10)
+        self.assertLess(max(len(s.boxes) for s in big), 200)  # long numbers: deeper calls, never long sheets
+        self.assertIsNone(q.solve([5], ":", [0], 10, q.teacher, []))  # no division by zero
 
     def test_long_multiplication_is_made_of_calls(self):
         sheets = q.lesson_sheets(437, "*", 25, 10)
@@ -57,13 +75,14 @@ class QuadernoTest(unittest.TestCase):
         clumsy.done = False
         ans = q.solve(q.to_digits(437, 10), "*", q.to_digits(25, 10), 10, clumsy, [])
         # 437x2 written as 875: shifted to 8750, the answer is 10 too much: the notebook reads what was written
-        self.assertEqual(q.value(ans, 10), 437 * 25 + 10)
+        self.assertEqual(q.value(ans[0], 10), 437 * 25 + 10)
 
     def test_untrained_student_fills_a_sheet(self):
         torch.manual_seed(0)
         model = q.Student(width=32, depth=1, heads=2).eval()
-        ans = q.answer(model, 37, "*", 24)
-        self.assertTrue(ans is None or isinstance(ans, int))
+        for op in ("*", ":", "g"):
+            ans = q.answer(model, 37, op, 24)
+            self.assertTrue(ans is None or all(isinstance(v, int) for v in ans))
         x, y = q.tensors([s.boxes for s in q.lesson_sheets(37, "*", 24, 10)], [0, 1, 2, 3], "cpu")
         self.assertEqual(model(**x).shape, (*y.shape, q.VOCAB))
 

@@ -15,6 +15,7 @@
 5. **Generalità per costruzione.** La base del sistema di numerazione è un parametro dell'esercizio: la rete non può memorizzare "dopo 9 viene 10", deve capire "quando un gruppo è pieno diventa un'unità del gruppo più grande".
 6. **Non si passa al gradino dopo finché il precedente non è capito** (soglia d'esame, sezione 5).
 7. **Ripasso.** Ogni lezione contiene una quota di esercizi dei gradini precedenti (il ripasso mescolato alla veglia, che è ciò che ha funzionato contro la dimenticanza in tutto il progetto). Si misura quanto si dimentica di ogni gradino.
+8. **La scuola è un'ispirazione, non un vincolo.** Dove un metodo umano è una scorciatoia che per la rete è difficile (stimare la cifra del quoziente, riscrivere tutta l'espressione a ogni passo), si usa il metodo migliore per la rete: più passi, ma facili e verificabili (sottrazioni ripetute, ricorsione).
 
 ## 2. Il quaderno: il formato comune a tutti i gradini
 
@@ -60,20 +61,31 @@ r4  10925
 
 Sono sempre tre chiamate, qualunque sia la lunghezza di b. Un moltiplicatore più lungo vuol dire una chiamata più profonda, non un foglio più lungo. Nel codice, per 10 × 10 cifre: 28 fogli, il più lungo di 168 caselle; con le righe in un foglio unico il padre ne aveva 754.
 
-Divisione lunga, 9137 : 23, con stima e correzione come fa una persona:
+La divisione **non** usa il metodo umano. Una persona stima la cifra del quoziente perché sottrarre molte volte è noioso. Per una rete invece la stima è il passo difficile e soggetto a errori, mentre il lavoro in più non costa nulla. La divisione è ricorsiva come la moltiplicazione, 9137 : 23:
 
 ```
-r1  abbasso 9,1 → 91    stimo 9:2 → 4    4×23 = 92    91−92 → prestito: NO
-r2  correggo → 3        3×23 = 69        91−69 = 22
-r3  abbasso 3 → 223     stimo 22:2 → 9   9×23 = 207   223−207 = 16
-r4  abbasso 7 → 167     stimo 16:2 → 8   8×23 = 184   167−184 → prestito: NO
-r5  correggo → 7        7×23 = 161       167−161 = 6
-    quoziente 397 resto 6      prova: 397×23 + 6 = 9137  OK
+r1  CHIAMA 913:23=       TORNA 39, resto 16    (a senza le unità)
+r2  CHIAMA 167 f 23=     TORNA 7, resto 6      (16 ricopiato una colonna a sinistra, più l'unità 7)
+r3  397                                        (39 spostato, più 7)
+r4  resto 6
 ```
 
-La stima con la prima cifra del divisore sbaglia solo per eccesso, e mai sopra 9. Se il divisore ha la prima cifra piccola (19 stimato con 1) può sbagliare di molto. Per questo, se serve, il divisore si **normalizza** prima: si moltiplicano dividendo e divisore finché la prima cifra è ≥ 5, come nell'algoritmo classico di Knuth. Così la stima sbaglia al massimo di 2 e le correzioni sono poche. Nei dati ci sono di proposito: **la rete impara a sbagliare, accorgersene e rifare**. Nello stesso modo:
-- l'MCD è una catena di divisioni con resto (Euclide);
-- la fattorizzazione è una sequenza di prove "n : d = q resto r" con d = 2, 3, 4, … I divisori composti non dividono mai, perché i loro fattori primi sono già stati tolti, quindi non serve la lista dei primi. Ci si ferma quando d × d > n.
+`f` vuol dire "quante volte 23 sta in 167", ed è a sua volta ricorsivo:
+- si calcola 167 − 23;
+- se la sottrazione va sotto zero, il prestito finale lo dice: la risposta è 0, con resto 167;
+- altrimenti è 1 + (quante volte 23 sta in 144).
+
+Non si indovina e non si corregge mai: ogni passo è una sottrazione già nota, che si verifica da sola. Lo stesso prestito finale fa da **confronto** (a < b se a − b va sotto zero) e sarà il **segno** dei numeri negativi.
+- L'**MCD** è Euclide: MCD(a, b) = MCD(b, a mod b), due chiamate per foglio.
+- La **fattorizzazione** è una sequenza di prove "n : d" con d = 2, 3, 4, … I divisori composti non dividono mai, perché i loro fattori primi sono già stati tolti, quindi non serve la lista dei primi. Ci si ferma quando d × d > n.
+
+Nel codice, con numeri di 20 cifre, nessun foglio supera 170 caselle:
+
+| Operazione | Fogli | Foglio più lungo |
+|---|---|---|
+| moltiplicazione 10 × 10 cifre | 28 | 168 caselle |
+| divisione 20 cifre : 5 cifre | 132 | 116 caselle |
+| MCD 20 e 17 cifre | 858 | 163 caselle |
 
 **Foglio C: riscrittura** (espressioni, potenze, frazioni, percentuali, equazioni). Ogni riga è l'espressione della riga sopra con **una sola** operazione fatta. Il passo ha tre momenti:
 1. **ricopio sottolineando**: riscrivo la riga mettendo `[ ]` attorno all'operazione da fare adesso. È qui che vive il concetto (l'ordine delle operazioni, quale mossa fare sulla bilancia);
@@ -412,7 +424,7 @@ Per ogni metodo c'è un controllo (sezione 6): la stessa scuola **senza** quel m
 | 3 — sottrazione con prestito | fatto: 95–100% fino a 20 cifre, 100% su lunghezze miste e catene di prestiti |
 | 5 — × una cifra (passaggio intermedio) | in parte: 100% fino a 11 cifre, ~55% a 18–20 (il righello non porta il moltiplicatore in ogni colonna) |
 | 5 — moltiplicazione tra numeri di più cifre | quaderno pronto (foglio B ricorsivo), studente non ancora allenato |
-| formato del quaderno | costruito in `experiments/quaderno.py`: casella con indirizzo, dito, chiamate, foglio A (+, −, × una cifra, basi 2–16), foglio B (moltiplicazione lunga), generazione libera per gli esami. Da costruire: confronto, divisione, foglio C |
+| formato del quaderno | costruito in `experiments/quaderno.py`: casella con indirizzo, dito, chiamate, foglio A (+, −, × una cifra, basi 2–16), moltiplicazione lunga ricorsiva, sottrazione con segno (confronto), divisione per sottrazioni ripetute, MCD, generazione libera per gli esami. Da costruire: fattorizzazione, negativi, espressioni |
 | metodi di allenamento (sezione 4) | in uso: esempi svolti, casi limite, colonne spostate, ripasso e sonno; il resto da costruire |
 | tutti gli altri (1, 2, 4, 6–13) | da costruire |
 
