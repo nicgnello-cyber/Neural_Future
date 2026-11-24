@@ -64,12 +64,23 @@ class NumeroTest(unittest.TestCase):
     def test_exam_runs_on_an_untrained_net(self):
         torch.manual_seed(0)
         args = argparse.Namespace(count=4, digits=2, exam_size=8, aloud=False)
-        for pos, recurrent in (("none", False), ("rope", False), ("none", True)):
-            model = nu.Net(width=32, depth=2, heads=2, pos=pos, recurrent=recurrent)
+        for pos, recurrent, window in (("none", False, 0), ("rope", False, 0), ("none", True, 0), ("none", True, 4)):
+            model = nu.Net(width=32, depth=2, heads=2, pos=pos, recurrent=recurrent, window=window)
             rep = nu.report(model, args, random.Random(1), "cpu")
             self.assertEqual(len(rep["exam"]), 2 * len(nu.TASKS))
             self.assertTrue(all(0 <= v <= 1 for v in rep["exam"].values()))
             self.assertEqual(len(rep["probes"]), 2)
+
+    def test_local_heads_do_not_see_far(self):
+        torch.manual_seed(0)
+        block = nu.WindowBlock(8, 2, window=3).eval()
+        x = torch.randn(1, 10, 8)
+        y = x.clone()
+        y[0, 0] += torch.randn(8)  # change the first symbol (not by a constant: the LayerNorm would remove it)
+        block.attn.out_proj.weight.data[:, 4:] = 0  # keep only the local head (the first half of the channels)
+        out_x, out_y = block(x), block(y)
+        self.assertTrue(torch.allclose(out_x[0, 3:], out_y[0, 3:], atol=1e-5))
+        self.assertFalse(torch.allclose(out_x[0, 1], out_y[0, 1], atol=1e-5))
 
     def test_rope_depends_only_on_distance(self):
         torch.manual_seed(0)

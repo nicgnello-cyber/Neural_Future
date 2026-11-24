@@ -162,11 +162,33 @@ class RopeBlock(torch.nn.Module):
         return x + self.fc2(self.act(self.fc1(self.n2(x))))
 
 
+class WindowBlock(Block):
+    """The same block, with half of the heads local: they see only the last `window` symbols. Every position then
+    looks at a neighbourhood of the same size, however long the sequence (as in sliding-window transformers); the
+    other heads still see everything (to find, say, the number asked for in the question)."""
+
+    def __init__(self, width, heads, window):
+        super().__init__(width, heads)
+        self.heads, self.window = heads, window
+
+    def forward(self, x):
+        h = self.n1(x)
+        n = h.shape[1]
+        i = torch.arange(n, device=x.device)
+        future = i[None, :] > i[:, None]
+        far = future | (i[:, None] - i[None, :] >= self.window)
+        local = self.heads // 2
+        mask = torch.stack([far] * local + [future] * (self.heads - local))  # (heads, n, n)
+        mask = mask[None].expand(x.shape[0], -1, -1, -1).reshape(-1, n, n)
+        x = x + self.attn(h, h, h, attn_mask=mask, need_weights=False)[0]
+        return x + self.fc2(self.act(self.fc1(self.n2(x))))
+
+
 class Net(torch.nn.Module):
     """A plain causal transformer. pos="none": no position code (NoPE); "rope": rotary relative positions;
     "learned": the usual learned absolute positions."""
 
-    def __init__(self, width=128, depth=4, heads=4, pos="none", max_len=512, loops=1, recurrent=False):
+    def __init__(self, width=128, depth=4, heads=4, pos="none", max_len=512, loops=1, recurrent=False, window=0):
         super().__init__()
         self.loops = loops  # the same blocks applied loops times (a looped transformer: same weights, more steps)
         # A recurrent layer under the attention: a running state updated at every symbol, which can keep exact
@@ -174,8 +196,9 @@ class Net(torch.nn.Module):
         self.rnn = torch.nn.LSTM(width, width, batch_first=True) if recurrent else None
         self.tok = torch.nn.Embedding(VOCAB, width)
         self.pos = torch.nn.Embedding(max_len, width) if pos == "learned" else None
-        self.blocks = torch.nn.ModuleList([(RopeBlock if pos == "rope" else Block)(width, heads)
-                                           for _ in range(depth)])
+        make = (lambda: WindowBlock(width, heads, window)) if window else (
+            lambda: (RopeBlock if pos == "rope" else Block)(width, heads))
+        self.blocks = torch.nn.ModuleList([make() for _ in range(depth)])
         self.norm = torch.nn.LayerNorm(width)
         self.head = torch.nn.Linear(width, VOCAB, bias=False)
 
@@ -338,7 +361,7 @@ def main():
     p.add_argument("--aloud", action="store_true", help="count aloud: touch and say, ● 1 ● 2 ... ● n")
     p.add_argument("--recurrent", action="store_true", help="a recurrent (LSTM) layer under the attention")
     for key, default in (("seed", 1), ("steps", 4000), ("batch", 256), ("width", 128), ("depth", 4), ("heads", 4),
-                         ("loops", 1),
+                         ("loops", 1), ("window", 0),
                          ("count", 20), ("digits", 3), ("exam-size", 200), ("warmup", 200)):
         p.add_argument("--" + key, type=int, default=default)
     p.add_argument("--lr", type=float, default=5e-4)
@@ -347,8 +370,8 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(args.seed)
     rng = random.Random(args.seed)
-    model = Net(args.width, args.depth, args.heads, args.pos, loops=args.loops, recurrent=args.recurrent).to(
-        args.device)
+    model = Net(args.width, args.depth, args.heads, args.pos, loops=args.loops, recurrent=args.recurrent,
+                window=args.window).to(args.device)
     log = dict(args=vars(args), parameters=sum(p.numel() for p in model.parameters()), curve=[])
     print(f"{log['parameters']} parameters", flush=True)
     # The control is the same network before learning anything: only its probes say something (its exams are 0,
