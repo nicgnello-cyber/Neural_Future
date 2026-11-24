@@ -32,8 +32,6 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-from neurosleep.model import Block
-
 OBJ, SEP, EQ, END, PAD, LT, SAME, GT, COUNT, SHOW, NEXT, PREV, CMP, MATCH, YES, NO = range(10, 26)
 VOCAB = 26
 TASKS = ("count", "show", "next", "prev", "cmp_objects", "cmp_digits", "cmp_mixed", "cmp_both", "next_objects",
@@ -131,6 +129,24 @@ def batch(pairs, device):
         x[i, :len(q) + len(a)] = torch.tensor(q + a)
         y[i, len(q) - 1:len(q) - 1 + len(a)] = torch.tensor(a)
     return x.to(device), y.to(device)
+
+
+class Block(torch.nn.Module):
+    """A pre-norm causal transformer block: attention, then a GELU MLP four times wider."""
+
+    def __init__(self, width, heads):
+        super().__init__()
+        self.n1, self.n2 = torch.nn.LayerNorm(width), torch.nn.LayerNorm(width)
+        self.attn = torch.nn.MultiheadAttention(width, heads, batch_first=True)
+        self.fc1, self.act, self.fc2 = torch.nn.Linear(width, 4 * width), torch.nn.GELU(), torch.nn.Linear(4 * width,
+                                                                                                         width)
+
+    def forward(self, x):
+        h = self.n1(x)
+        n = h.shape[1]
+        causal = torch.ones(n, n, dtype=torch.bool, device=x.device).triu(1)
+        x = x + self.attn(h, h, h, attn_mask=causal, need_weights=False)[0]
+        return x + self.fc2(self.act(self.fc1(self.n2(x))))
 
 
 def rope(t):
