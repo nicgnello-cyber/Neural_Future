@@ -2148,10 +2148,16 @@ def hidden_states_at_eq(model: MathNet, questions: list[list[int]],
 
 
 def _ridge(h: torch.Tensor, y: torch.Tensor, lam: float = 1e-1) -> torch.Tensor:
-    h_aug = torch.cat([h, torch.ones(len(h), 1, device=h.device)], dim=1)
-    eye = torch.eye(h_aug.shape[1], device=h.device)
-    eye[-1, -1] = 0.0  # don't regularize intercept
-    return torch.linalg.solve(h_aug.T @ h_aug + lam * eye, h_aug.T @ y)
+    h = torch.nan_to_num(h.float(), nan=0.0, posinf=0.0, neginf=0.0)
+    h_aug = torch.cat([h, torch.ones(len(h), 1, device=h.device, dtype=torch.float32)], dim=1)
+    eye = torch.eye(h_aug.shape[1], device=h.device, dtype=torch.float32)
+    eye[-1, -1] = 1e-4  # tiny intercept ridge prevents numerical singularity on collinear layers
+    A = h_aug.T @ h_aug + lam * eye
+    b = h_aug.T @ y.float()
+    try:
+        return torch.linalg.solve(A, b)
+    except RuntimeError:
+        return torch.linalg.lstsq(A, b.unsqueeze(-1)).solution.squeeze(-1)
 
 
 def _r2(w: torch.Tensor, h: torch.Tensor, y: torch.Tensor) -> float:
