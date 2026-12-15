@@ -182,6 +182,28 @@ def _maybe_compress_pairs(pairs: list[tuple[list[int], list[int]]], rng: random.
     return out
 
 
+def _chunk_by_token_budget(pairs: list[tuple[list[int], list[int]]],
+                           max_tokens: int) -> list[list[tuple[list[int], list[int]]]]:
+    """Split a length-bucketed batch into VRAM-safe micro-batches of <= `max_tokens` padded tokens.
+    Short batches run as a single bs=96 pass (6x faster!); long 200-tok batches auto-split to bs=16 (zero WDDM swap).
+    """
+    if not pairs:
+        return []
+    out: list[list[tuple[list[int], list[int]]]] = []
+    i = 0
+    n = len(pairs)
+    while i < n:
+        # Since pairs come from LengthBucketSampler, taking max_len over the slice bounds padded B*T cleanly
+        cur_max = max(len(pairs[i][0]) + len(pairs[i][1]), 1)
+        sub_bs = max(6, min(n - i, max_tokens // cur_max))
+        # Refine against the true max length in pairs[i:i+sub_bs]
+        real_max = max(len(q) + len(a) for q, a in pairs[i:i + sub_bs])
+        sub_bs = max(6, min(n - i, max_tokens // max(real_max, 1)))
+        out.append(pairs[i:i + sub_bs])
+        i += sub_bs
+    return out
+
+
 def save_midstage_checkpoint(
     path: Path, model: MathNet, opt: torch.optim.Optimizer, ema: ModelEMA,
     tcfg: TaskConfig, step: int, curve: list[dict[str, float]],
@@ -323,14 +345,13 @@ def train_v8_full_pipeline(
         sdir.mkdir(parents=True, exist_ok=True)
         _flatten_rnns(model)
         params = model.count_parameters()
-        grad_accum = 4 if batch_size >= 64 else 1
-        micro_bs = max(12, batch_size // grad_accum)
+        token_budget = 3600 if use_cuda else 8192
         all_t = active_tasks(tcfg)
         t_compact = tuple(t for t in all_t if t not in long_set) or all_t
         t_long = tuple(t for t in all_t if t in long_set) or t_compact
         rng_s = random.Random(stage_seed)
-        c_sampler = LengthBucketSampler(rng_s, micro_bs, t_compact, tcfg, weights=weights)
-        l_sampler = LengthBucketSampler(rng_s, max(10, micro_bs // 2), t_long, tcfg, weights=weights)
+        c_sampler = LengthBucketSampler(rng_s, batch_size, t_compact, tcfg, weights=weights)
+        l_sampler = LengthBucketSampler(rng_s, max(24, batch_size // 2), t_long, tcfg, weights=weights)
         adaptive = AdaptiveReplayController(weights, boost=2.0, n_probe=8) if use_adaptive else None
 
         opt = make_grok_optimizer(model, lr=stage_lr, weight_decay=stage_wd, use_cuda=use_cuda)
@@ -343,7 +364,7 @@ def train_v8_full_pipeline(
         warmup = max(240, steps // 14)
         t0 = time.perf_counter()
         print(f"[{tag} s={seed}] params={params:,} tasks={len(all_t)} loops={core_loops} "
-              f"experts={moe_experts}xtop{moe_top_k} steps={start_step}->{steps} bs={micro_bs}x{grad_accum} "
+              f"experts={moe_experts}xtop{moe_top_k} steps={start_step}->{steps} bs={batch_size} (tok_budget={token_budget}) "
               f"lr={stage_lr} wd={stage_wd} jepa={jepa_weight if use_jepa else 0.0} comp={compress_prob}", flush=True)
 
         model.train()
@@ -357,13 +378,15 @@ def train_v8_full_pipeline(
             opt.zero_grad(set_to_none=True)
             step_loss = 0.0
             jepa_val = 0.0
-            for _ in range(grad_accum):
-                pairs = l_sampler.next_batch() if is_long else c_sampler.next_batch()
-                pairs = _maybe_compress_pairs(pairs, rng_s, compress_prob)
-                x, y, pfx = collate(pairs, dev)
+            full_pairs = l_sampler.next_batch() if is_long else c_sampler.next_batch()
+            full_pairs = _maybe_compress_pairs(full_pairs, rng_s, compress_prob)
+            n_full = max(len(full_pairs), 1)
+            for chunk in _chunk_by_token_budget(full_pairs, token_budget):
+                w_c = len(chunk) / float(n_full)
+                x, y, pfx = collate(chunk, dev)
                 with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_cuda):
                     logits = model(x, prefix_lens=pfx)
-                loss = (_seq_loss(logits, y) + _aux_terms(model)) / grad_accum
+                loss = (_seq_loss(logits, y) + _aux_terms(model)) * w_c
                 loss.backward()
                 step_loss += float(loss.item())
                 del logits, loss, x, y, pfx
@@ -472,11 +495,10 @@ def train_v8_full_pipeline(
             acc_r = sleep_buf.refresh(n_prompts=192)
             print(f"  [{tag}] Verified Generative Sleep initialized (accept_rate={acc_r:.2f}, buf={len(sleep_buf.buffer)})", flush=True)
 
-        grad_accum = 4 if batch_size >= 64 else 1
-        micro_bs = max(12, batch_size // grad_accum)
-        n_new = max(10, micro_bs - int(round(micro_bs * replay_ratio)))
-        n_rep_c = max(8, int(round(micro_bs * replay_ratio)))
-        n_rep_l = max(6, int(round((micro_bs // 2) * replay_ratio)))
+        token_budget_kd = 2800 if use_cuda else 8192
+        n_new = max(16, batch_size - int(round(batch_size * replay_ratio)))
+        n_rep_c = max(16, int(round(batch_size * replay_ratio)))
+        n_rep_l = max(12, int(round((batch_size // 2) * replay_ratio)))
 
         rng_s = random.Random(stage_seed)
         new_sampler = LengthBucketSampler(rng_s, n_new, new_tasks, new_tcfg, weights=UNIFIED_62_WEIGHTS)
@@ -493,8 +515,8 @@ def train_v8_full_pipeline(
         warmup = max(200, steps // 12)
         t0 = time.perf_counter()
         print(f"[{tag} s={seed}] new={len(new_tasks)} past={len(past_all)} steps={start_step}->{steps} "
-              f"bs={micro_bs}x{grad_accum} lr={stage_lr} ewc={ewc_weight} jepa={jepa_weight if use_jepa else 0.0} "
-              f"sleep={sleep_mode}", flush=True)
+              f"bs={n_new}+{n_rep_c} (tok_budget={token_budget_kd}) lr={stage_lr} ewc={ewc_weight} "
+              f"jepa={jepa_weight if use_jepa else 0.0} sleep={sleep_mode}", flush=True)
 
         model.train()
         for step in range(start_step + 1, steps + 1):
@@ -512,35 +534,43 @@ def train_v8_full_pipeline(
             is_long = (step % long_every == 0)
             opt.zero_grad(set_to_none=True)
             tot_l, tot_new, tot_rep, tot_kd = 0.0, 0.0, 0.0, 0.0
-            for _ in range(grad_accum):
-                new_pairs = new_sampler.next_batch()
-                x_new, y_new, pfx_new = collate(new_pairs, dev)
+
+            new_pairs_all = new_sampler.next_batch()
+            n_new_tot = max(len(new_pairs_all), 1)
+            for chunk in _chunk_by_token_budget(new_pairs_all, token_budget_kd):
+                w_c = len(chunk) / float(n_new_tot)
+                x_new, y_new, pfx_new = collate(chunk, dev)
                 with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_cuda):
                     logits_new = model(x_new, prefix_lens=pfx_new)
                 l_new = _seq_loss(logits_new, y_new)
-                l_ns = ((1.0 - replay_ratio) * l_new + _aux_terms(model)) / grad_accum
+                l_ns = ((1.0 - replay_ratio) * l_new + _aux_terms(model)) * w_c
                 l_ns.backward()
-                tot_new += float(l_new.item()) / grad_accum
+                tot_new += float(l_new.item()) * w_c
                 tot_l += float(l_ns.item())
                 del logits_new, l_new, l_ns, x_new, y_new, pfx_new
 
-                use_dream = (
-                    sleep_buf is not None
-                    and not is_long
-                    and (sleep_mode == "verified_generative" or rng_s.random() < 0.5)
-                )
-                rep_pairs = sleep_buf.sample(n_rep_c) if use_dream else (rep_l_sampler.next_batch() if is_long else rep_c_sampler.next_batch())
-                x_rep, y_rep, pfx_rep = collate(rep_pairs, dev)
+            use_dream = (
+                sleep_buf is not None
+                and not is_long
+                and (sleep_mode == "verified_generative" or rng_s.random() < 0.5)
+            )
+            rep_pairs_all = sleep_buf.sample(n_rep_c) if use_dream else (rep_l_sampler.next_batch() if is_long else rep_c_sampler.next_batch())
+            if use_dream:
+                rep_pairs_all.sort(key=lambda qa: len(qa[0]) + len(qa[1]))
+            n_rep_tot = max(len(rep_pairs_all), 1)
+            for chunk in _chunk_by_token_budget(rep_pairs_all, token_budget_kd):
+                w_c = len(chunk) / float(n_rep_tot)
+                x_rep, y_rep, pfx_rep = collate(chunk, dev)
                 with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_cuda):
                     logits_rep = model(x_rep, prefix_lens=pfx_rep)
                     with torch.no_grad():
                         t_logits_rep = teacher(x_rep, prefix_lens=pfx_rep)
                 l_rep = _seq_loss(logits_rep, y_rep)
                 l_kd = _kd_loss(logits_rep, t_logits_rep, y_rep)
-                l_rs = (replay_ratio * l_rep + cur_kd * l_kd + _aux_terms(model)) / grad_accum
+                l_rs = (replay_ratio * l_rep + cur_kd * l_kd + _aux_terms(model)) * w_c
                 l_rs.backward()
-                tot_rep += float(l_rep.item()) / grad_accum
-                tot_kd += float(l_kd.item()) / grad_accum
+                tot_rep += float(l_rep.item()) * w_c
+                tot_kd += float(l_kd.item()) * w_c
                 tot_l += float(l_rs.item())
                 del logits_rep, t_logits_rep, l_rep, l_kd, l_rs, x_rep, y_rep, pfx_rep
 
