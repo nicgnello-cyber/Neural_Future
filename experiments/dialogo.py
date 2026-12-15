@@ -14,7 +14,7 @@ from neurosleep.train import load_checkpoint
 from neurosleep.vocab import OBJ, decode_tokens, encode_prompt, extract_final
 
 PROJECT = Path(__file__).resolve().parents[1]
-DEFAULT_CKPT = PROJECT / "runs" / "v6_generalized" / "seed-1" / "stage5b_ood_recovery" / "model.pt"
+DEFAULT_CKPT = PROJECT / "runs" / "v7_compositional" / "seed-1" / "stage5_unified_all62" / "model.pt"
 
 
 @dataclass

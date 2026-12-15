@@ -77,9 +77,12 @@ def evaluate_task_suite(model: MathNet, cfg: TaskConfig, device: str | torch.dev
                     "decimale", "frazione", "potenza", "radice", "modulo",
                     "calcola", "disequazione", "sistema", "deduci_neg", "soddisfa", "tautologia",
                     "quantifica", "filtra", "sillogismo",
+                    "espandi", "semplifica", "logica_smt", "minimo", "massimo", "mediana", "media",
+                    "mcm", "primo", "fattorizza", "sequenza",
                 ) else _dynamic_budget(qs, cfg.mode))
             )
         )
+        budget = max(budget, max(len(a) for _, a in pairs) + 24)
         preds = generate(model, qs, device, max_new=budget)
         correct = 0
         errors = []
@@ -1016,14 +1019,14 @@ def evaluate_length_generalization(model: MathNet, cfg: TaskConfig, device: str 
             v0, v1 = rng.sample(list(SAT_VAR_IDS), 2)
             pat = i % 3
             if pat == 0:
-                f_yes = ("implica", ("e", ("implica", v0, v1), v0), v1)
-                f_no = ("implica", ("e", ("implica", v0, v1), v0), ("not", v1))
+                f_yes = [LPAREN, LPAREN, v0, IMPLIES, v1, RPAREN, AND, v0, RPAREN, IMPLIES, v1]
+                f_no = [LPAREN, LPAREN, v0, IMPLIES, v1, RPAREN, AND, v0, RPAREN, IMPLIES, LPAREN, NOT, v1, RPAREN]
             elif pat == 1:
-                f_yes = ("implica", ("e", ("o", v0, v1), ("not", v0)), v1)
-                f_no = ("implica", ("e", ("o", v0, v1), ("not", v0)), v0)
+                f_yes = [LPAREN, LPAREN, v0, OR, v1, RPAREN, AND, LPAREN, NOT, v0, RPAREN, RPAREN, IMPLIES, v1]
+                f_no = [LPAREN, LPAREN, v0, OR, v1, RPAREN, AND, LPAREN, NOT, v0, RPAREN, RPAREN, IMPLIES, v0]
             else:
-                f_yes = ("implica", v0, ("implica", v1, v0))
-                f_no = ("implica", v0, ("implica", v1, ("not", v0)))
+                f_yes = [v0, IMPLIES, LPAREN, v1, IMPLIES, v0, RPAREN]
+                f_no = [v0, IMPLIES, LPAREN, v1, IMPLIES, LPAREN, NOT, v0, RPAREN, RPAREN]
             fl_taut_pairs.append((f_yes, f_no))
         q_fl_sat = [q for cs, cu in fl_sat_pairs for q in (soddisfa_prompt(cs), soddisfa_prompt(cu))]
         p_fl_sat = generate(model, q_fl_sat, device, max_new=180) if q_fl_sat else []
@@ -2228,9 +2231,19 @@ def evaluate_base8(model: MathNet, cfg: TaskConfig, device: str | torch.device,
 def full_exam(model: MathNet, cfg: TaskConfig, device: str | torch.device,
               n_seen: int = 32, n_ood: int = 32) -> dict[str, Any]:
     """Run the complete NeuroSleep understanding & extreme-OOD (up to 20-digit) exam."""
+    import time as _time
+    _t0 = _time.perf_counter()
     seen = evaluate_task_suite(model, cfg, device, n_per_task=n_seen)
+    if n_seen >= 8:
+        _sm = sum(v["acc"] for v in seen.values()) / len(seen)
+        print(f"  [exam] seen ({len(seen)} tasks, n={n_seen}): mean={_sm:.4f} ({_time.perf_counter()-_t0:.0f}s)", flush=True)
     ood = evaluate_length_generalization(model, cfg, device, n_cases=n_ood)
+    if n_seen >= 8:
+        print(f"  [exam] ood ({len(ood)} suites, n={n_ood}) done ({_time.perf_counter()-_t0:.0f}s)", flush=True)
     laws = evaluate_algebraic_laws(model, cfg, device, n_cases=n_ood)
+    if n_seen >= 8:
+        _lm = sum(v["acc"] for v in laws.values()) / len(laws)
+        print(f"  [exam] laws ({len(laws)} laws, n={n_ood}): mean={_lm:.4f} ({_time.perf_counter()-_t0:.0f}s)", flush=True)
     probes = evaluate_probes(model, cfg, device)
 
     seen_mean = sum(v["acc"] for v in seen.values()) / len(seen)
