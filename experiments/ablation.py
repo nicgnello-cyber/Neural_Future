@@ -17,6 +17,9 @@ from neurosleep.train_grokking import (
     train_v5_grokking_3stage, train_v5_polish, train_v6_full_pipeline, train_v6_stage5b_recovery,
     train_v7_full_pipeline,
 )
+from neurosleep.train_v8 import train_v8_full_pipeline
+from neurosleep.rl_grpo import train_grpo_rl
+from neurosleep.concepts import evaluate_concept_alignment
 
 
 ABLATION_PRESETS: dict[str, tuple[ModelConfig, TaskConfig]] = {
@@ -410,6 +413,53 @@ def main() -> None:
     v7p.add_argument("--stop-after-stage", type=int, default=None)
     v7p.add_argument("--seed", type=int, default=1)
 
+    v8p = sub.add_parser("v8-full-pipeline", help="Recurrent-Concept Pointer v8 (Looped Core + ACT + Sparse MoE + JEPA + NeuroSleep 2.0 Fisher/GenSleep)")
+    v8p.add_argument("--out", type=Path, required=True)
+    v8p.add_argument("--stage1-steps", type=int, default=6000)
+    v8p.add_argument("--stage2-steps", type=int, default=4500)
+    v8p.add_argument("--stage3-steps", type=int, default=6500)
+    v8p.add_argument("--stage4-steps", type=int, default=7000)
+    v8p.add_argument("--stage5-steps", type=int, default=6500)
+    v8p.add_argument("--batch", type=int, default=96)
+    v8p.add_argument("--lr", type=float, default=7.0e-4)
+    v8p.add_argument("--core-loops", type=int, default=2)
+    v8p.add_argument("--moe-experts", type=int, default=8)
+    v8p.add_argument("--moe-top-k", type=int, default=2)
+    v8p.add_argument("--moe-expert-dim", type=int, default=320)
+    v8p.add_argument("--moe-weight", type=float, default=0.01)
+    v8p.add_argument("--ponder-weight", type=float, default=0.001)
+    v8p.add_argument("--jepa-weight", type=float, default=0.05)
+    v8p.add_argument("--ewc-weight", type=float, default=0.02)
+    v8p.add_argument("--sleep-mode", choices=("external", "hybrid", "verified_generative"), default="hybrid")
+    v8p.add_argument("--compress-prob", type=float, default=0.0)
+    v8p.add_argument("--long-every", type=int, default=3)
+    v8p.add_argument("--adapt-every", type=int, default=1000)
+    v8p.add_argument("--save-every", type=int, default=1000)
+    v8p.add_argument("--stop-after-stage", type=int, default=None)
+    v8p.add_argument("--seed", type=int, default=1)
+
+    rlp = sub.add_parser("rl-grpo", help="Verifiable GRPO RL (DeepSeek-R1-Zero style) for autonomous strategy discovery on any v7/v8 checkpoint")
+    rlp.add_argument("--ckpt", type=Path, required=True)
+    rlp.add_argument("--out", type=Path, required=True)
+    rlp.add_argument("--steps", type=int, default=400)
+    rlp.add_argument("--prompts-per-step", type=int, default=6)
+    rlp.add_argument("--group-size", type=int, default=4)
+    rlp.add_argument("--lr", type=float, default=6e-5)
+    rlp.add_argument("--kl-beta", type=float, default=0.04)
+    rlp.add_argument("--temperature", type=float, default=0.8)
+    rlp.add_argument("--parsimony-bonus", type=float, default=0.12)
+    rlp.add_argument("--preset", choices=("frontier", "all"), default="frontier")
+    rlp.add_argument("--eval-every", type=int, default=100)
+    rlp.add_argument("--exam-n", type=int, default=16)
+    rlp.add_argument("--no-final-exam", action="store_true")
+    rlp.add_argument("--seed", type=int, default=1)
+
+    cep = sub.add_parser("concept-eval", help="Evaluate held-out JEPA cross-representation Concept Alignment on any v7/v8 checkpoint")
+    cep.add_argument("--ckpt", type=Path, required=True)
+    cep.add_argument("--out", type=Path, default=None)
+    cep.add_argument("--n-per-bridge", type=int, default=64)
+    cep.add_argument("--seed", type=int, default=777)
+
     args = p.parse_args()
 
     if args.cmd == "ablate":
@@ -596,6 +646,42 @@ def main() -> None:
             save_every=args.save_every, stop_after_stage=args.stop_after_stage,
             seed=args.seed,
         )
+
+    elif args.cmd == "v8-full-pipeline":
+        train_v8_full_pipeline(
+            args.out, stage1_steps=args.stage1_steps, stage2_steps=args.stage2_steps,
+            stage3_steps=args.stage3_steps, stage4_steps=args.stage4_steps,
+            stage5_steps=args.stage5_steps, batch_size=args.batch, lr=args.lr,
+            core_loops=args.core_loops, moe_experts=args.moe_experts,
+            moe_top_k=args.moe_top_k, moe_expert_dim=args.moe_expert_dim,
+            moe_weight=args.moe_weight, ponder_weight=args.ponder_weight,
+            jepa_weight=args.jepa_weight, ewc_weight=args.ewc_weight,
+            sleep_mode=args.sleep_mode, stage5_compress_prob=args.compress_prob,
+            long_every=args.long_every, adapt_every=args.adapt_every,
+            save_every=args.save_every, stop_after_stage=args.stop_after_stage,
+            seed=args.seed,
+        )
+
+    elif args.cmd == "rl-grpo":
+        train_grpo_rl(
+            args.ckpt, args.out, steps=args.steps,
+            prompts_per_step=args.prompts_per_step, group_size=args.group_size,
+            lr=args.lr, kl_beta=args.kl_beta, temperature=args.temperature,
+            parsimony_bonus=args.parsimony_bonus, preset=args.preset,
+            eval_every=args.eval_every, run_final_exam=not args.no_final_exam,
+            exam_n=args.exam_n, seed=args.seed,
+        )
+
+    elif args.cmd == "concept-eval":
+        import torch
+        from neurosleep.train import load_checkpoint
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        model, _, _ = load_checkpoint(args.ckpt, device=dev)
+        rep = evaluate_concept_alignment(model, dev, n_per_bridge=args.n_per_bridge, seed=args.seed)
+        if args.out is not None:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(json.dumps(rep, indent=2), encoding="utf-8")
+        print(json.dumps(rep, indent=2), flush=True)
 
 
 if __name__ == "__main__":

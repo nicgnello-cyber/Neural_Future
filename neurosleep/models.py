@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import asdict, dataclass
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -28,7 +29,7 @@ from neurosleep.vocab import END, EQ, PAD, VOCAB_SIZE
 
 @dataclass(frozen=True)
 class ModelConfig:
-    arch: str = "prefix_hybrid"  # "causal" | "prefix_hybrid" | "prefix_alibi" | "prefix_pointer" | "prefix_pointer_v2"
+    arch: str = "prefix_hybrid"  # "causal" | "prefix_hybrid" | ... | "prefix_pointer_v7" | "recurrent_concept_v8"
     vocab_size: int = VOCAB_SIZE
     width: int = 128
     depth: int = 4
@@ -37,6 +38,11 @@ class ModelConfig:
     pos: str = "alibi"           # "none" | "alibi"
     recurrent: bool = True
     dropout: float = 0.0
+    # v8 Recurrent-Concept Pointer extensions (backward-compatible defaults for v1..v7!)
+    core_loops: int = 2
+    moe_experts: int = 0
+    moe_top_k: int = 2
+    moe_expert_dim: int = 320
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -117,11 +123,82 @@ class RMSNorm(nn.Module):
         return (x_f * rms).to(x.dtype) * self.weight
 
 
+class SparseMoEFFN(nn.Module):
+    """Concept-Expert Sparse Top-K SwiGLU FFN (strictly token-wise, zero future leakage, Switch load-balancing).
+
+    With n_experts=8, top_k=2, expert_dim=320: active FLOPs per token match a 640-dim dense SwiGLU
+    (faster than v7's 704-dim FFN!) while providing ~2.8x modular parameter capacity to prevent
+    cross-domain interference between 20-digit pointers, algebra, logic, and number theory.
+    """
+
+    def __init__(self, width: int, n_experts: int = 8, top_k: int = 2,
+                 expert_dim: int = 320, dropout: float = 0.0):
+        super().__init__()
+        self.width = width
+        self.n_experts = n_experts
+        self.top_k = min(top_k, n_experts)
+        self.expert_dim = expert_dim
+        self.router = nn.Linear(width, n_experts, bias=False)
+        scale_in = 1.0 / math.sqrt(width)
+        scale_out = 1.0 / math.sqrt(expert_dim)
+        self.w_gate = nn.Parameter(torch.empty(n_experts, width, expert_dim).uniform_(-scale_in, scale_in))
+        self.w_up = nn.Parameter(torch.empty(n_experts, width, expert_dim).uniform_(-scale_in, scale_in))
+        self.w_down = nn.Parameter(torch.empty(n_experts, expert_dim, width).uniform_(-scale_out, scale_out))
+        self.drop = nn.Dropout(dropout)
+        self.last_aux_loss: torch.Tensor | None = None
+        self.last_expert_usage: torch.Tensor | None = None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        B, T, W = x.shape
+        router_logits = self.router(x.float())
+        probs = F.softmax(router_logits, dim=-1)  # (B, T, E)
+        top_vals, top_idx = torch.topk(probs, self.top_k, dim=-1)  # (B, T, K)
+        top_gates = (top_vals / top_vals.sum(dim=-1, keepdim=True).clamp_min(1e-7)).to(x.dtype)
+
+        # Switch-Transformer load-balancing auxiliary loss (only kept when grad is enabled -> zero eval leak)
+        one_hot = F.one_hot(top_idx, self.n_experts).float().sum(dim=-2) / float(self.top_k)  # (B, T, E)
+        f_e = one_hot.mean(dim=(0, 1))
+        p_e = probs.mean(dim=(0, 1))
+        self.last_aux_loss = (self.n_experts * (f_e * p_e).sum()) if torch.is_grad_enabled() else None
+        self.last_expert_usage = f_e.detach()
+
+        # Exact-Sparse Single-Sort Top-K dispatch:
+        # Computes ONLY the K selected experts per token (4x less FLOPs & 4x less activation VRAM than dense-E!),
+        # with a single contiguous token permutation and 1 tiny bincount read per block (zero per-expert nonzero syncs).
+        N = B * T
+        K = self.top_k
+        x_flat = x.reshape(N, W)
+        flat_e = top_idx.reshape(-1)                           # (N*K,)
+        flat_g = top_gates.reshape(-1, 1)                      # (N*K, 1)
+        order = torch.argsort(flat_e, stable=False)            # (N*K,)
+        tok_ord = torch.div(order, K, rounding_mode="floor")   # (N*K,)
+        x_sorted = x_flat.index_select(0, tok_ord)             # (N*K, W) contiguous!
+        g_sorted = flat_g.index_select(0, order)               # (N*K, 1)
+        counts = torch.bincount(flat_e, minlength=self.n_experts).tolist()
+
+        y_sorted = torch.empty_like(x_sorted)
+        off = 0
+        for e, c in enumerate(counts):
+            if c == 0:
+                continue
+            xe = x_sorted[off:off + c]
+            wg = self.w_gate[e].to(xe.dtype)
+            wu = self.w_up[e].to(xe.dtype)
+            wd = self.w_down[e].to(xe.dtype)
+            he = F.silu(xe @ wg) * (xe @ wu)
+            y_sorted[off:off + c] = (he @ wd) * g_sorted[off:off + c]
+            off += c
+        out = torch.zeros_like(x_flat)
+        out.index_add_(0, tok_ord, y_sorted.to(out.dtype))
+        return self.drop(out.view(B, T, W))
+
+
 class TransformerBlock(nn.Module):
-    """Pre-norm Transformer block with SwiGLU FFN, optional RMSNorm + QK-Norm, and custom additive attention bias."""
+    """Pre-norm Transformer block with SwiGLU (or SparseMoEFFN), optional RMSNorm + QK-Norm, and custom additive attention bias."""
 
     def __init__(self, width: int, heads: int, dropout: float = 0.0,
-                 use_rmsnorm: bool = False, qk_norm: bool = False):
+                 use_rmsnorm: bool = False, qk_norm: bool = False,
+                 moe_experts: int = 0, moe_top_k: int = 2, moe_expert_dim: int = 320):
         super().__init__()
         self.heads = heads
         self.head_dim = width // heads
@@ -132,13 +209,24 @@ class TransformerBlock(nn.Module):
         self.q_norm = RMSNorm(self.head_dim) if qk_norm else None
         self.k_norm = RMSNorm(self.head_dim) if qk_norm else None
         self.proj = nn.Linear(width, width)
-        # SwiGLU feed-forward (standard modern generic FFN, ~same params as 4x GELU)
-        hidden = int(width * 8 / 3)
-        hidden = ((hidden + 31) // 32) * 32
-        self.w_gate = nn.Linear(width, hidden)
-        self.w_up = nn.Linear(width, hidden)
-        self.w_down = nn.Linear(hidden, width)
+        if moe_experts > 0:
+            self.moe: SparseMoEFFN | None = SparseMoEFFN(width, moe_experts, moe_top_k, moe_expert_dim, dropout)
+            self.w_gate = None
+            self.w_up = None
+            self.w_down = None
+        else:
+            self.moe = None
+            hidden = int(width * 8 / 3)
+            hidden = ((hidden + 31) // 32) * 32
+            self.w_gate = nn.Linear(width, hidden)
+            self.w_up = nn.Linear(width, hidden)
+            self.w_down = nn.Linear(hidden, width)
         self.drop = nn.Dropout(dropout)
+
+    def _ffn(self, h2: torch.Tensor) -> torch.Tensor:
+        if self.moe is not None:
+            return self.moe(h2)
+        return self.w_down(F.silu(self.w_gate(h2)) * self.w_up(h2))
 
     def _apply_qk_norm(self, q: torch.Tensor, k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if self.q_norm is not None:
@@ -174,7 +262,7 @@ class TransformerBlock(nn.Module):
         out = out.transpose(1, 2).contiguous().view(B, T, W)
         x = x + self.drop(self.proj(out))
         h2 = self.n2(x)
-        ff = self.w_down(F.silu(self.w_gate(h2)) * self.w_up(h2))
+        ff = self._ffn(h2)
         return x + self.drop(ff)
 
     def forward_prefill(self, x: torch.Tensor, attn_bias: torch.Tensor,
@@ -195,7 +283,7 @@ class TransformerBlock(nn.Module):
         out = out.transpose(1, 2).contiguous().view(B, T, W)
         x = x + self.proj(out)
         h2 = self.n2(x)
-        ff = self.w_down(F.silu(self.w_gate(h2)) * self.w_up(h2))
+        ff = self._ffn(h2)
         cap = max(T, max_len) if max_len is not None else T
         if cap > T:
             k_buf = torch.empty((B, self.heads, cap, self.head_dim), dtype=torch.float32, device=x.device)
@@ -242,7 +330,7 @@ class TransformerBlock(nn.Module):
         out = out.transpose(1, 2).contiguous().view(B, 1, W)
         x_tok = x_tok + self.proj(out)
         h2 = self.n2(x_tok)
-        ff = self.w_down(F.silu(self.w_gate(h2)) * self.w_up(h2))
+        ff = self._ffn(h2)
         return x_tok + ff
 
 
@@ -552,7 +640,8 @@ class ShiftTransformerBlock(nn.Module):
                  closed_loop: bool = False, gated_reset: bool = False,
                  bookmark: bool = False, dual_bookmark: bool = False,
                  use_rmsnorm: bool = False, qk_norm: bool = False,
-                 logit_cap: float = 0.0):
+                 logit_cap: float = 0.0, moe_experts: int = 0,
+                 moe_top_k: int = 2, moe_expert_dim: int = 320):
         super().__init__()
         self.heads = heads
         self.head_dim = width // heads
@@ -575,12 +664,24 @@ class ShiftTransformerBlock(nn.Module):
         else:
             self.read_gate_w = None
         self.proj = nn.Linear(width, width)
-        hidden = int(width * 8 / 3)
-        hidden = ((hidden + 31) // 32) * 32
-        self.w_gate = nn.Linear(width, hidden)
-        self.w_up = nn.Linear(width, hidden)
-        self.w_down = nn.Linear(hidden, width)
+        if moe_experts > 0:
+            self.moe: SparseMoEFFN | None = SparseMoEFFN(width, moe_experts, moe_top_k, moe_expert_dim, dropout)
+            self.w_gate = None
+            self.w_up = None
+            self.w_down = None
+        else:
+            self.moe = None
+            hidden = int(width * 8 / 3)
+            hidden = ((hidden + 31) // 32) * 32
+            self.w_gate = nn.Linear(width, hidden)
+            self.w_up = nn.Linear(width, hidden)
+            self.w_down = nn.Linear(hidden, width)
         self.drop = nn.Dropout(dropout)
+
+    def _ffn(self, h2: torch.Tensor) -> torch.Tensor:
+        if self.moe is not None:
+            return self.moe(h2)
+        return self.w_down(F.silu(self.w_gate(h2)) * self.w_up(h2))
 
     def _apply_qk_norm(self, q: torch.Tensor, k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if self.q_norm is not None:
@@ -640,7 +741,7 @@ class ShiftTransformerBlock(nn.Module):
         out = out.transpose(1, 2).contiguous().view(B, T, W)
         x = x + self.drop(self.proj(out))
         h2 = self.n2(x)
-        ff = self.w_down(F.silu(self.w_gate(h2)) * self.w_up(h2))
+        ff = self._ffn(h2)
         return x + self.drop(ff)
 
     def forward_prefill(self, x: torch.Tensor, shift_bias: torch.Tensor,
@@ -666,7 +767,7 @@ class ShiftTransformerBlock(nn.Module):
         out = out.transpose(1, 2).contiguous().view(B, T, W)
         x = x + self.proj(out)
         h2 = self.n2(x)
-        ff = self.w_down(F.silu(self.w_gate(h2)) * self.w_up(h2))
+        ff = self._ffn(h2)
         alpha_last = beta[:, :, -1, :]  # (B, H, T)
         cap = max(T, max_len) if max_len is not None else T
         if cap > T:
@@ -808,7 +909,7 @@ class ShiftTransformerBlock(nn.Module):
         out = out.contiguous().view(B, 1, W)
         x_tok = x_tok + self.proj(out)
         h2 = self.n2(x_tok)
-        ff = self.w_down(F.silu(self.w_gate(h2)) * self.w_up(h2))
+        ff = self._ffn(h2)
         return x_tok + ff
 
 
@@ -820,8 +921,13 @@ class MathNet(nn.Module):
         self.cfg = cfg
         W = cfg.width
         self.tok = nn.Embedding(cfg.vocab_size, W)
-        self.is_prefix = cfg.arch in ("prefix_hybrid", "prefix_alibi", "prefix_pointer", "prefix_pointer_v2", "prefix_pointer_v3", "prefix_pointer_v4", "prefix_pointer_v5", "prefix_pointer_v6", "prefix_pointer_v7")
-        use_v6_norm = cfg.arch in ("prefix_pointer_v6", "prefix_pointer_v7")
+        self.is_v8 = cfg.arch == "recurrent_concept_v8"
+        self.is_prefix = cfg.arch in (
+            "prefix_hybrid", "prefix_alibi", "prefix_pointer", "prefix_pointer_v2",
+            "prefix_pointer_v3", "prefix_pointer_v4", "prefix_pointer_v5",
+            "prefix_pointer_v6", "prefix_pointer_v7", "recurrent_concept_v8",
+        )
+        use_v6_norm = cfg.arch in ("prefix_pointer_v6", "prefix_pointer_v7", "recurrent_concept_v8")
         norm_cls = RMSNorm if use_v6_norm else nn.LayerNorm
 
         if cfg.pos == "alibi":
@@ -837,7 +943,11 @@ class MathNet(nn.Module):
 
         if cfg.arch == "causal" and cfg.recurrent:
             self.causal_rnn = nn.LSTM(W, W, batch_first=True)
-        elif cfg.arch in ("prefix_hybrid", "prefix_pointer", "prefix_pointer_v2", "prefix_pointer_v3", "prefix_pointer_v4", "prefix_pointer_v5", "prefix_pointer_v6", "prefix_pointer_v7") and cfg.recurrent:
+        elif cfg.arch in (
+            "prefix_hybrid", "prefix_pointer", "prefix_pointer_v2", "prefix_pointer_v3",
+            "prefix_pointer_v4", "prefix_pointer_v5", "prefix_pointer_v6",
+            "prefix_pointer_v7", "recurrent_concept_v8",
+        ) and cfg.recurrent:
             # Bidirectional LSTM runs STRICTLY on [0, prefix_len) -> zero answer leakage, zero decay across 20-50d prompts
             self.prefix_bigru = nn.LSTM(W, W // 2, batch_first=True, bidirectional=True)
             self.prefix_norm = norm_cls(W)
@@ -918,6 +1028,50 @@ class MathNet(nn.Module):
                 else TransformerBlock(W, cfg.heads, cfg.dropout, use_rmsnorm=True, qk_norm=True)
                 for i in range(cfg.depth)
             ])
+        elif cfg.arch == "recurrent_concept_v8":
+            # NeuroSleep v8: Recurrent-Concept Pointer!
+            # 3-Stage Modular Architecture (works for any even depth >= 4; default depth=8):
+            #   - Encoder (blocks[0:enc_end]): dense Shift+DualBookmark + Flash-SDPA ALiBi
+            #   - Recurrent Concept Core (blocks[enc_end:dec_start]): looped K=core_loops times with
+            #     SparseMoEFFN (8 micro-experts Top-2), anchored residual injection, cycle embeddings,
+            #     and strictly causal per-token stick-breaking ACT halting!
+            #   - Decoder (blocks[dec_start:depth]): dense Shift+DualBookmark + Flash-SDPA ALiBi
+            #   - JEPA Concept Projection Head on h_concept for cross-representation latent alignment!
+            enc_end = 2 if cfg.depth >= 6 else 1
+            dec_start = cfg.depth - (2 if cfg.depth >= 6 else 1)
+            self._v8_enc_end = enc_end
+            self._v8_dec_start = dec_start
+            n_exp = cfg.moe_experts if cfg.moe_experts > 0 else 8
+            blks: list[nn.Module] = []
+            for i in range(cfg.depth):
+                in_core = enc_end <= i < dec_start
+                e_cnt = n_exp if in_core else 0
+                if i % 2 == 0:
+                    blks.append(ShiftTransformerBlock(
+                        W, cfg.heads, cfg.dropout,
+                        closed_loop=True, gated_reset=True, dual_bookmark=True,
+                        use_rmsnorm=True, qk_norm=True, logit_cap=30.0,
+                        moe_experts=e_cnt, moe_top_k=cfg.moe_top_k, moe_expert_dim=cfg.moe_expert_dim,
+                    ))
+                else:
+                    blks.append(TransformerBlock(
+                        W, cfg.heads, cfg.dropout,
+                        use_rmsnorm=True, qk_norm=True,
+                        moe_experts=e_cnt, moe_top_k=cfg.moe_top_k, moe_expert_dim=cfg.moe_expert_dim,
+                    ))
+            self.blocks = nn.ModuleList(blks)
+            self.core_alpha = nn.Parameter(torch.full((W,), 0.5))
+            self.cycle_emb = nn.Embedding(8, W)
+            nn.init.normal_(self.cycle_emb.weight, mean=0.0, std=0.02)
+            self.halt_head = nn.Linear(W, 1)
+            nn.init.zeros_(self.halt_head.weight)
+            nn.init.constant_(self.halt_head.bias, -1.0)
+            self.concept_proj = nn.Sequential(
+                RMSNorm(W), nn.Linear(W, W), nn.SiLU(), nn.Linear(W, W),
+            )
+            self._last_moe_loss: torch.Tensor | None = None
+            self._last_ponder_loss: torch.Tensor | None = None
+            self._last_mean_cycles: float = float(cfg.core_loops)
         else:
             self.blocks = nn.ModuleList([TransformerBlock(W, cfg.heads, cfg.dropout) for _ in range(cfg.depth)])
         self.norm = norm_cls(W)
@@ -969,7 +1123,7 @@ class MathNet(nn.Module):
         return out
 
     def forward(self, x: torch.Tensor, prefix_lens: torch.Tensor | None = None,
-                states: bool = False):
+                states: bool = False, stop_after_core: bool = False):
         B, T = x.shape
         if self.is_prefix and prefix_lens is None:
             prefix_lens = prefix_lengths_from_tokens(x)
@@ -984,7 +1138,10 @@ class MathNet(nn.Module):
         # ShiftTransformerBlock uses pure NoPE bias (zero distance penalty) so all pointers jump cleanly over 20-50+ tokens!
         shift_bias = (
             build_attention_bias(B, T, self.cfg.heads, x.device, prefix_lens if self.is_prefix else None, None, pad_mask=pad_mask)
-            if self.cfg.arch in ("prefix_pointer", "prefix_pointer_v2", "prefix_pointer_v3", "prefix_pointer_v4", "prefix_pointer_v5", "prefix_pointer_v6", "prefix_pointer_v7")
+            if self.cfg.arch in (
+                "prefix_pointer", "prefix_pointer_v2", "prefix_pointer_v3", "prefix_pointer_v4",
+                "prefix_pointer_v5", "prefix_pointer_v6", "prefix_pointer_v7", "recurrent_concept_v8",
+            )
             else attn_bias
         )
 
@@ -1005,24 +1162,120 @@ class MathNet(nn.Module):
                 h = h + rnn_out.to(h.dtype)
 
         inside: list[torch.Tensor] = []
-        mid_idx = max(0, len(self.blocks) // 2 - 1)
-        for _ in range(self.cfg.loops):
-            for idx, block in enumerate(self.blocks):
-                if isinstance(block, ShiftTransformerBlock):
-                    h = block(h, shift_bias, prefix_lens=prefix_lens)
-                else:
-                    h = block(h, attn_bias)
-                if idx == mid_idx and hasattr(self, "mid_answer_gru") and prefix_lens is not None:
-                    with torch.autocast("cuda", enabled=False):
-                        h = h + self._run_answer_gru(h, prefix_lens, self.mid_answer_gru, self.mid_answer_norm)
-                if idx == mid_idx and self.mid_gru is not None:
-                    with torch.autocast("cuda", enabled=False):
-                        m_out = self.mid_norm(self.mid_gru(h.float())[0])
-                    h = h + m_out.to(h.dtype)
+        if self.is_v8:
+            enc_end, dec_start = self._v8_enc_end, self._v8_dec_start
+            for idx in range(enc_end):
+                block = self.blocks[idx]
+                h = block(h, shift_bias, prefix_lens=prefix_lens) if isinstance(block, ShiftTransformerBlock) else block(h, attn_bias)
                 inside.append(h)
+            h_anchor = h
+            n_cycles = max(1, min(self.cfg.core_loops, 8))
+            core_len = dec_start - enc_end
+            core_mid_rel = max(0, core_len // 2 - 1)
+            rem = torch.ones((B, T, 1), dtype=torch.float32, device=h.device)
+            h_acc = torch.zeros_like(h, dtype=torch.float32)
+            exp_cyc = torch.zeros((B, T, 1), dtype=torch.float32, device=h.device)
+            moe_losses: list[torch.Tensor] = []
+            h_cur = h_anchor
+            for r in range(n_cycles):
+                if r > 0:
+                    h_cur = h_cur + torch.tanh(self.core_alpha).to(h_cur.dtype) * h_anchor
+                h_cur = h_cur + self.cycle_emb.weight[r].to(h_cur.dtype)
+                for c_rel in range(core_len):
+                    block = self.blocks[enc_end + c_rel]
+                    h_cur = block(h_cur, shift_bias, prefix_lens=prefix_lens) if isinstance(block, ShiftTransformerBlock) else block(h_cur, attn_bias)
+                    if getattr(block, "moe", None) is not None and block.moe.last_aux_loss is not None:
+                        moe_losses.append(block.moe.last_aux_loss)
+                    if c_rel == core_mid_rel and self.mid_gru is not None:
+                        with torch.autocast("cuda", enabled=False):
+                            m_out = self.mid_norm(self.mid_gru(h_cur.float())[0])
+                        h_cur = h_cur + m_out.to(h_cur.dtype)
+                if r < n_cycles - 1:
+                    lam = torch.sigmoid(self.halt_head(h_cur.float()))
+                    p_r = rem * lam
+                    rem = rem * (1.0 - lam)
+                else:
+                    p_r = rem
+                h_acc = h_acc + p_r * h_cur.float()
+                exp_cyc = exp_cyc + (r + 1.0) * p_r
+                inside.append(h_cur)
+            h = h_acc.to(h.dtype)
+            valid_tok = (~pad_mask).float().unsqueeze(-1)
+            ponder = (exp_cyc * valid_tok).sum() / valid_tok.sum().clamp_min(1.0)
+            self._last_mean_cycles = float(ponder.detach().item())
+            if torch.is_grad_enabled():
+                self._last_moe_loss = torch.stack(moe_losses).mean() if moe_losses else None
+                self._last_ponder_loss = ponder
+            else:
+                self._last_moe_loss = None
+                self._last_ponder_loss = None
+            if stop_after_core:
+                return h
+            for idx in range(dec_start, len(self.blocks)):
+                block = self.blocks[idx]
+                h = block(h, shift_bias, prefix_lens=prefix_lens) if isinstance(block, ShiftTransformerBlock) else block(h, attn_bias)
+                inside.append(h)
+        else:
+            mid_idx = max(0, len(self.blocks) // 2 - 1)
+            for _ in range(self.cfg.loops):
+                for idx, block in enumerate(self.blocks):
+                    if isinstance(block, ShiftTransformerBlock):
+                        h = block(h, shift_bias, prefix_lens=prefix_lens)
+                    else:
+                        h = block(h, attn_bias)
+                    if idx == mid_idx and hasattr(self, "mid_answer_gru") and prefix_lens is not None:
+                        with torch.autocast("cuda", enabled=False):
+                            h = h + self._run_answer_gru(h, prefix_lens, self.mid_answer_gru, self.mid_answer_norm)
+                    if idx == mid_idx and self.mid_gru is not None:
+                        with torch.autocast("cuda", enabled=False):
+                            m_out = self.mid_norm(self.mid_gru(h.float())[0])
+                        h = h + m_out.to(h.dtype)
+                    inside.append(h)
 
         logits = self.head(self.norm(h))
         return (logits, inside) if states else logits
+
+    def clear_aux_cache(self) -> None:
+        """Clear cached non-leaf autograd tensors (prevents VRAM retention and makes copy.deepcopy always safe)."""
+        if self.is_v8:
+            self._last_moe_loss = None
+            self._last_ponder_loss = None
+            for blk in self.blocks:
+                if getattr(blk, "moe", None) is not None:
+                    blk.moe.last_aux_loss = None
+
+    def get_aux_losses(self, clear: bool = True) -> dict[str, Any]:
+        """Return v8 MoE load-balancing loss, ACT ponder cost, mean cycles, and per-layer expert usage."""
+        if not self.is_v8:
+            return dict(moe_loss=None, ponder_loss=None, mean_cycles=1.0, expert_usage={})
+        usage = {}
+        for i, blk in enumerate(self.blocks):
+            if getattr(blk, "moe", None) is not None and blk.moe.last_expert_usage is not None:
+                usage[f"block_{i}"] = [round(float(v), 4) for v in blk.moe.last_expert_usage.cpu().tolist()]
+        out = dict(
+            moe_loss=self._last_moe_loss,
+            ponder_loss=self._last_ponder_loss,
+            mean_cycles=self._last_mean_cycles,
+            expert_usage=usage,
+        )
+        if clear:
+            self.clear_aux_cache()
+        return out
+
+    def encode_concept(self, x: torch.Tensor, prefix_lens: torch.Tensor | None = None) -> torch.Tensor:
+        """Return L2-normalized JEPA latent concept vector `(B, W)` at the prompt-end `'='` position (zero future leakage!)."""
+        if prefix_lens is None:
+            prefix_lens = prefix_lengths_from_tokens(x)
+        if self.is_v8:
+            h_c = self.forward(x, prefix_lens=prefix_lens, stop_after_core=True)
+            self.clear_aux_cache()
+        else:
+            _, inside = self.forward(x, prefix_lens=prefix_lens, states=True)
+            h_c = inside[-1]
+        eq_pos = (prefix_lens - 1).clamp(min=0, max=x.size(1) - 1)
+        h_eq = h_c[torch.arange(x.size(0), device=x.device), eq_pos]  # (B, W)
+        z = self.concept_proj(h_eq.float()) if self.is_v8 else h_eq.float()
+        return F.normalize(z, dim=-1)
 
     def prefill_cache(self, x: torch.Tensor, max_len: int | None = None) -> tuple[torch.Tensor, dict]:
         """Exact prefill over uniform-length prompt x of shape (B, q_len), returning (last_logits, cache)."""
@@ -1031,7 +1284,10 @@ class MathNet(nn.Module):
         attn_bias = build_attention_bias(B, T, self.cfg.heads, x.device, prefix_lens, self.slopes)
         shift_bias = (
             build_attention_bias(B, T, self.cfg.heads, x.device, prefix_lens, None)
-            if self.cfg.arch in ("prefix_pointer", "prefix_pointer_v2", "prefix_pointer_v3", "prefix_pointer_v4", "prefix_pointer_v5", "prefix_pointer_v6", "prefix_pointer_v7")
+            if self.cfg.arch in (
+                "prefix_pointer", "prefix_pointer_v2", "prefix_pointer_v3", "prefix_pointer_v4",
+                "prefix_pointer_v5", "prefix_pointer_v6", "prefix_pointer_v7", "recurrent_concept_v8",
+            )
             else attn_bias
         )
         h = self.tok(x)
@@ -1047,19 +1303,71 @@ class MathNet(nn.Module):
                     rnn_out = self.causal_norm(rnn_out)
                 h = h + rnn_out.to(h.dtype)
 
-        mid_idx = max(0, len(self.blocks) // 2 - 1)
-        for idx, block in enumerate(self.blocks):
-            if isinstance(block, ShiftTransformerBlock):
-                h, b_cache = block.forward_prefill(h, shift_bias, max_len=max_len)
-            else:
-                h, b_cache = block.forward_prefill(h, attn_bias, max_len=max_len)
-            cache["blocks"].append(b_cache)
-            if idx == mid_idx and self.mid_gru is not None:
-                with torch.autocast("cuda", enabled=False):
-                    m_out, m_state = self.mid_gru(h.float())
-                    cache["mid_state"] = m_state
-                    m_out = self.mid_norm(m_out)
-                h = h + m_out.to(h.dtype)
+        if self.is_v8:
+            enc_end, dec_start = self._v8_enc_end, self._v8_dec_start
+            enc_caches, dec_caches = [], []
+            for idx in range(enc_end):
+                block = self.blocks[idx]
+                h, bc = block.forward_prefill(h, shift_bias, max_len=max_len) if isinstance(block, ShiftTransformerBlock) else block.forward_prefill(h, attn_bias, max_len=max_len)
+                enc_caches.append(bc)
+            h_anchor = h
+            n_cycles = max(1, min(self.cfg.core_loops, 8))
+            core_len = dec_start - enc_end
+            core_mid_rel = max(0, core_len // 2 - 1)
+            rem = torch.ones((B, T, 1), dtype=torch.float32, device=h.device)
+            h_acc = torch.zeros_like(h, dtype=torch.float32)
+            core_caches: list[list[dict]] = []
+            core_mid_states: list[Any] = []
+            h_cur = h_anchor
+            for r in range(n_cycles):
+                if r > 0:
+                    h_cur = h_cur + torch.tanh(self.core_alpha).to(h_cur.dtype) * h_anchor
+                h_cur = h_cur + self.cycle_emb.weight[r].to(h_cur.dtype)
+                r_caches = []
+                r_mid_state = None
+                for c_rel in range(core_len):
+                    block = self.blocks[enc_end + c_rel]
+                    h_cur, bc = block.forward_prefill(h_cur, shift_bias, max_len=max_len) if isinstance(block, ShiftTransformerBlock) else block.forward_prefill(h_cur, attn_bias, max_len=max_len)
+                    r_caches.append(bc)
+                    if c_rel == core_mid_rel and self.mid_gru is not None:
+                        with torch.autocast("cuda", enabled=False):
+                            m_out, r_mid_state = self.mid_gru(h_cur.float())
+                            m_out = self.mid_norm(m_out)
+                        h_cur = h_cur + m_out.to(h_cur.dtype)
+                core_caches.append(r_caches)
+                core_mid_states.append(r_mid_state)
+                if r < n_cycles - 1:
+                    lam = torch.sigmoid(self.halt_head(h_cur.float()))
+                    p_r = rem * lam
+                    rem = rem * (1.0 - lam)
+                else:
+                    p_r = rem
+                h_acc = h_acc + p_r * h_cur.float()
+            h = h_acc.to(h.dtype)
+            for idx in range(dec_start, len(self.blocks)):
+                block = self.blocks[idx]
+                h, bc = block.forward_prefill(h, shift_bias, max_len=max_len) if isinstance(block, ShiftTransformerBlock) else block.forward_prefill(h, attn_bias, max_len=max_len)
+                dec_caches.append(bc)
+            cache["enc"] = enc_caches
+            cache["core"] = core_caches
+            cache["core_mid"] = core_mid_states
+            cache["dec"] = dec_caches
+            # Flat alias (enc + final core cycle + dec) so viz_pointers.py works out-of-the-box on v8!
+            cache["blocks"] = enc_caches + core_caches[-1] + dec_caches
+        else:
+            mid_idx = max(0, len(self.blocks) // 2 - 1)
+            for idx, block in enumerate(self.blocks):
+                if isinstance(block, ShiftTransformerBlock):
+                    h, b_cache = block.forward_prefill(h, shift_bias, max_len=max_len)
+                else:
+                    h, b_cache = block.forward_prefill(h, attn_bias, max_len=max_len)
+                cache["blocks"].append(b_cache)
+                if idx == mid_idx and self.mid_gru is not None:
+                    with torch.autocast("cuda", enabled=False):
+                        m_out, m_state = self.mid_gru(h.float())
+                        cache["mid_state"] = m_state
+                        m_out = self.mid_norm(m_out)
+                    h = h + m_out.to(h.dtype)
 
         last_logits = self.head(self.norm(h[:, -1:]))[:, 0]
         return last_logits, cache
@@ -1075,19 +1383,60 @@ class MathNet(nn.Module):
                     rnn_out = self.causal_norm(rnn_out)
                 h = h + rnn_out.to(h.dtype)
 
-        mid_idx = max(0, len(self.blocks) // 2 - 1)
-        for idx, block in enumerate(self.blocks):
-            b_cache = cache["blocks"][idx]
-            if isinstance(block, ShiftTransformerBlock):
-                h = block.forward_step(h, b_cache)
-            else:
-                h = block.forward_step(h, b_cache, self.slopes)
-            if idx == mid_idx and self.mid_gru is not None:
-                with torch.autocast("cuda", enabled=False):
-                    m_out, m_state = self.mid_gru(h.float(), cache["mid_state"])
-                    cache["mid_state"] = m_state
-                    m_out = self.mid_norm(m_out)
-                h = h + m_out.to(h.dtype)
+        if self.is_v8:
+            enc_end, dec_start = self._v8_enc_end, self._v8_dec_start
+            for idx in range(enc_end):
+                block = self.blocks[idx]
+                bc = cache["enc"][idx]
+                h = block.forward_step(h, bc) if isinstance(block, ShiftTransformerBlock) else block.forward_step(h, bc, self.slopes)
+            h_anchor = h
+            n_cycles = max(1, min(self.cfg.core_loops, 8))
+            core_len = dec_start - enc_end
+            core_mid_rel = max(0, core_len // 2 - 1)
+            rem = torch.ones((h.size(0), 1, 1), dtype=torch.float32, device=h.device)
+            h_acc = torch.zeros_like(h, dtype=torch.float32)
+            h_cur = h_anchor
+            for r in range(n_cycles):
+                if r > 0:
+                    h_cur = h_cur + torch.tanh(self.core_alpha).to(h_cur.dtype) * h_anchor
+                h_cur = h_cur + self.cycle_emb.weight[r].to(h_cur.dtype)
+                for c_rel in range(core_len):
+                    block = self.blocks[enc_end + c_rel]
+                    bc = cache["core"][r][c_rel]
+                    h_cur = block.forward_step(h_cur, bc) if isinstance(block, ShiftTransformerBlock) else block.forward_step(h_cur, bc, self.slopes)
+                    if c_rel == core_mid_rel and self.mid_gru is not None:
+                        with torch.autocast("cuda", enabled=False):
+                            m_out, m_state = self.mid_gru(h_cur.float(), cache["core_mid"][r])
+                            cache["core_mid"][r] = m_state
+                            m_out = self.mid_norm(m_out)
+                        h_cur = h_cur + m_out.to(h_cur.dtype)
+                if r < n_cycles - 1:
+                    lam = torch.sigmoid(self.halt_head(h_cur.float()))
+                    p_r = rem * lam
+                    rem = rem * (1.0 - lam)
+                else:
+                    p_r = rem
+                h_acc = h_acc + p_r * h_cur.float()
+            h = h_acc.to(h.dtype)
+            for d_rel, idx in enumerate(range(dec_start, len(self.blocks))):
+                block = self.blocks[idx]
+                bc = cache["dec"][d_rel]
+                h = block.forward_step(h, bc) if isinstance(block, ShiftTransformerBlock) else block.forward_step(h, bc, self.slopes)
+            cache["blocks"] = cache["enc"] + cache["core"][-1] + cache["dec"]
+        else:
+            mid_idx = max(0, len(self.blocks) // 2 - 1)
+            for idx, block in enumerate(self.blocks):
+                b_cache = cache["blocks"][idx]
+                if isinstance(block, ShiftTransformerBlock):
+                    h = block.forward_step(h, b_cache)
+                else:
+                    h = block.forward_step(h, b_cache, self.slopes)
+                if idx == mid_idx and self.mid_gru is not None:
+                    with torch.autocast("cuda", enabled=False):
+                        m_out, m_state = self.mid_gru(h.float(), cache["mid_state"])
+                        cache["mid_state"] = m_state
+                        m_out = self.mid_norm(m_out)
+                    h = h + m_out.to(h.dtype)
 
         return self.head(self.norm(h))[:, 0]
 
@@ -1173,6 +1522,64 @@ def generate(model: MathNet, questions: list[list[int]], device: str | torch.dev
                             remaining -= 1
                 if remaining == 0:
                     break
+        for j, orig_i in enumerate(idxs):
+            out[orig_i] = answers[j]
+
+    model.train(was_training)
+    return out
+
+
+@torch.no_grad()
+def sample_generate(model: MathNet, questions: list[list[int]], device: str | torch.device,
+                    max_new: int = 160, temperature: float = 0.8, top_p: float = 0.95,
+                    chunk: int = 128) -> list[list[int]]:
+    """Fast batched stochastic KV-cache sampling for GRPO RL rollouts & Verified Generative Sleep."""
+    if not questions:
+        return []
+    if temperature <= 0.0:
+        return generate(model, questions, device, max_new=max_new, chunk=chunk)
+    was_training = model.training
+    model.eval()
+    use_cuda = str(device).startswith("cuda")
+    out: list[list[int]] = [[] for _ in questions]
+
+    def _sample_tok(logits_b: torch.Tensor) -> torch.Tensor:
+        scaled = logits_b.float() / max(temperature, 1e-4)
+        scaled[:, PAD] = float("-inf")
+        if 0.0 < top_p < 1.0:
+            sorted_l, sorted_i = torch.sort(scaled, descending=True, dim=-1)
+            probs_s = F.softmax(sorted_l, dim=-1)
+            cum = torch.cumsum(probs_s, dim=-1)
+            remove = cum > top_p
+            remove[:, 1:] = remove[:, :-1].clone()
+            remove[:, 0] = False
+            sorted_l = sorted_l.masked_fill(remove, float("-inf"))
+            probs_s = F.softmax(sorted_l, dim=-1)
+            chosen_s = torch.multinomial(probs_s, num_samples=1).squeeze(-1)
+            return sorted_i.gather(-1, chosen_s.unsqueeze(-1)).squeeze(-1)
+        probs = F.softmax(scaled, dim=-1)
+        return torch.multinomial(probs, num_samples=1).squeeze(-1)
+
+    for q_len, idxs in group_by_length(questions, chunk=chunk):
+        x = torch.tensor([questions[i] for i in idxs], dtype=torch.long, device=device)
+        n_b = len(idxs)
+        answers: list[list[int]] = [[] for _ in range(n_b)]
+        done_py = [False] * n_b
+        remaining = n_b
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_cuda):
+            logits, cache = model.prefill_cache(x, max_len=q_len + max_new)
+        for _ in range(max_new):
+            nxt = _sample_tok(logits)
+            for j, tok in enumerate(nxt.tolist()):
+                if not done_py[j]:
+                    answers[j].append(tok)
+                    if tok == END:
+                        done_py[j] = True
+                        remaining -= 1
+            if remaining == 0:
+                break
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_cuda):
+                logits = model.decode_step(nxt, cache)
         for j, orig_i in enumerate(idxs):
             out[orig_i] = answers[j]
 

@@ -201,8 +201,10 @@ class ModelPurityTest(unittest.TestCase):
             ("prefix_pointer_v5", "alibi", True, 1),
             ("prefix_pointer_v6", "alibi", True, 1),
             ("prefix_pointer_v7", "alibi", True, 1),
+            ("recurrent_concept_v8", "alibi", True, 1),
         ):
-            cfg = ModelConfig(arch=arch, width=32, depth=3, heads=2, loops=loops, pos=pos, recurrent=rec)
+            extra = dict(depth=4, core_loops=2, moe_experts=4, moe_top_k=2, moe_expert_dim=32) if arch == "recurrent_concept_v8" else dict(depth=3)
+            cfg = ModelConfig(arch=arch, width=32, heads=2, loops=loops, pos=pos, recurrent=rec, **extra)
             model = MathNet(cfg).eval()
             with torch.no_grad():
                 out1 = model(x1, prefix_lens=pfx1)
@@ -245,9 +247,10 @@ class ModelPurityTest(unittest.TestCase):
         """Exact cached decode must produce identical tokens to full-sequence recomputation across v2/v3/v4."""
         from neurosleep.vocab import PAD
         qs = [encode_prompt("somma 570 245"), encode_prompt("sottrai 123 456"), encode_prompt("dividi 7384 25")]
-        for arch in ("causal", "prefix_pointer_v2", "prefix_pointer_v3", "prefix_pointer_v4", "prefix_pointer_v5", "prefix_pointer_v6", "prefix_pointer_v7"):
+        for arch in ("causal", "prefix_pointer_v2", "prefix_pointer_v3", "prefix_pointer_v4", "prefix_pointer_v5", "prefix_pointer_v6", "prefix_pointer_v7", "recurrent_concept_v8"):
             torch.manual_seed(3)
-            cfg = ModelConfig(arch=arch, width=32, depth=3, heads=2, pos="alibi" if arch != "causal" else "none", recurrent=True)
+            extra = dict(depth=4, core_loops=2, moe_experts=4, moe_top_k=2, moe_expert_dim=32) if arch == "recurrent_concept_v8" else dict(depth=3)
+            cfg = ModelConfig(arch=arch, width=32, heads=2, pos="alibi" if arch != "causal" else "none", recurrent=True, **extra)
             model = MathNet(cfg).eval()
             # Prevent untrained random weights from predicting <PAD> (which is never a valid output token)
             with torch.no_grad():
@@ -1029,6 +1032,167 @@ class ModelPurityTest(unittest.TestCase):
                       "fol_algebra_solve_coherence", "smt_trichotomy_law",
                       "quadratic_expand_solve_law", "decimal_fraction_equivalence"):
             self.assertIn(law_k, rep["laws"])
+
+    def test_v8_recurrent_concept_moe_jepa_grpo_and_neurosleep2(self):
+        """Comprehensive audit of all 4 NeuroSleep v8 pillars:
+        1) Recurrent-Concept Pointer v8 (Looped Core + Stick-Breaking ACT + Sparse MoE + JEPA concept_proj)
+        2) JEPA Cross-Representation Concept Alignment (6 zero-leakage bridges + InfoNCE + benchmark)
+        3) Verifiable GRPO RL (sample_generate + exact reward/parsimony + live grpo_step)
+        4) NeuroSleep 2.0 (Diagonal Fisher EWC + Verified Generative Sleep + Coconut Compression + Mid-Stage Auto-Resume)
+        """
+        import copy
+        import tempfile
+        from pathlib import Path
+        from neurosleep.concepts import (
+            CONCEPT_BRIDGES, evaluate_concept_alignment, jepa_concept_loss, sample_concept_batch,
+            sample_concept_pair,
+        )
+        from neurosleep.models import sample_generate
+        from neurosleep.rl_grpo import FRONTIER_RL_TASKS, grpo_step, score_rollout
+        from neurosleep.tasks import TaskConfig, make_example
+        from neurosleep.train import make_grok_optimizer
+        from neurosleep.train_grokking import ModelEMA
+        from neurosleep.train_v8 import (
+            DiagonalFisherEWC, VerifiedGenerativeSleepBuffer, _maybe_compress_pairs,
+            save_midstage_checkpoint, try_resume_midstage,
+        )
+        from neurosleep.vocab import END, EQ, PAD, PIPE, VOCAB_SIZE
+
+        torch.manual_seed(808)
+        rng = random.Random(808)
+
+        # --- Pillar 1: Recurrent-Concept Pointer v8 Architecture + MoE + ACT + encode_concept ---
+        mcfg = ModelConfig(
+            arch="recurrent_concept_v8", width=32, depth=4, heads=2, pos="alibi",
+            recurrent=True, vocab_size=VOCAB_SIZE, core_loops=3,
+            moe_experts=4, moe_top_k=2, moe_expert_dim=32,
+        )
+        model = MathNet(mcfg)
+        q1 = encode_prompt("somma 57 24")
+        a1 = addition_answer(57, 24, mode="lsb")
+        q2 = encode_prompt("moltiplica 12 7")
+        a2 = multiplication_answer(12, 7, mode="lsb")
+        x, y, pfx = collate([(q1, a1), (q2, a2)], "cpu")
+        logits = model(x, prefix_lens=pfx)
+        self.assertEqual(logits.shape, (2, x.size(1), VOCAB_SIZE))
+        aux = model.get_aux_losses()
+        self.assertIsNotNone(aux["moe_loss"])
+        self.assertIsNotNone(aux["ponder_loss"])
+        self.assertGreater(aux["mean_cycles"], 1.0)
+        self.assertLessEqual(aux["mean_cycles"], 3.01)
+        self.assertGreater(len(aux["expert_usage"]), 0)
+        for blk_u in aux["expert_usage"].values():
+            self.assertEqual(len(blk_u), 4)
+            self.assertAlmostEqual(sum(blk_u), 1.0, places=3)
+
+        # Backprop through main CE + MoE load-balancing + ACT ponder loss
+        ce = torch.nn.functional.cross_entropy(logits.reshape(-1, VOCAB_SIZE), y.reshape(-1), ignore_index=-100)
+        (ce + 0.01 * aux["moe_loss"] + 0.001 * aux["ponder_loss"]).backward()
+        self.assertIsNotNone(model.halt_head.weight.grad)
+        self.assertIsNotNone(model.core_alpha.grad)
+        model.zero_grad(set_to_none=True)
+
+        # encode_concept: L2-normalized AND strictly causal (invariant to appended answer tokens)
+        model.eval()
+        z_prompt_only = model.encode_concept(x[:, :len(q1)], prefix_lens=torch.tensor([len(q1), len(q1)]))
+        self.assertEqual(z_prompt_only.shape, (2, 32))
+        self.assertTrue(torch.allclose(z_prompt_only.norm(dim=-1), torch.ones(2), atol=1e-4))
+        z_from_full = model.encode_concept(x[:1], prefix_lens=pfx[:1])
+        z_from_pfx = model.encode_concept(x[:1, :len(q1)], prefix_lens=pfx[:1])
+        self.assertTrue(torch.allclose(z_from_full, z_from_pfx, atol=1e-5), "encode_concept leaked future answer tokens!")
+
+        # --- Pillar 2: JEPA Cross-Representation Concept Alignment ---
+        self.assertEqual(len(CONCEPT_BRIDGES), 6)
+        for br in CONCEPT_BRIDGES:
+            tr_set = {tuple(sample_concept_pair(br, rng, "train")[0]) for _ in range(40)}
+            te_set = {tuple(sample_concept_pair(br, rng, "test")[0]) for _ in range(40)}
+            self.assertEqual(len(tr_set & te_set), 0, f"Train/test leakage in JEPA bridge {br}!")
+        model.train()
+        c_pairs = sample_concept_batch(rng, batch_size=12, split="train")
+        j_loss = jepa_concept_loss(model, c_pairs, "cpu")
+        self.assertTrue(torch.isfinite(j_loss).item())
+        self.assertGreater(float(j_loss.item()), 0.0)
+        j_loss.backward()
+        self.assertIsNotNone(model.concept_proj[0].weight.grad)
+        model.zero_grad(set_to_none=True)
+        crep = evaluate_concept_alignment(model, "cpu", n_per_bridge=8, seed=123)
+        self.assertEqual(len(crep["bridges"]), 6)
+        self.assertIn("mean_top1_retrieval", crep)
+
+        # --- Pillar 3: Verifiable GRPO RL ---
+        # Verify score_rollout rewards: exact > wrong > unterminated, parsimony bonus ONLY when exact!
+        from neurosleep.rl_grpo import _sample_rl_item
+        item = dict(task="somma", q=q1, exp_final=extract_final(a1), cnf=None, is_sat=None, max_new=len(a1) + 16)
+        r_exact_long, ok1 = score_rollout(item, a1, parsimony_bonus=0.12)
+        r_exact_short, ok2 = score_rollout(item, [8, 1, END], parsimony_bonus=0.12)
+        r_wrong, ok3 = score_rollout(item, [8, 2, END], parsimony_bonus=0.12)
+        r_unterm, ok4 = score_rollout(item, [8, 1], parsimony_bonus=0.12)
+        self.assertTrue(ok1 and ok2 and not ok3 and not ok4)
+        self.assertGreater(r_exact_short, r_exact_long)
+        self.assertGreater(r_exact_long, r_wrong)
+        self.assertGreater(r_wrong, r_unterm)
+
+        # Live 1-step GRPO update on CPU (must be finite, no NaNs, and update weights cleanly)
+        tcfg = TaskConfig(
+            mode="lsb", max_digits=5, place_digits=5, include_step4=True, include_step5=True,
+            include_step6=True, include_step7=True, include_step8=True, include_step9=True,
+            include_step11=True, include_step12=True, include_step13=True, include_step14=True,
+            include_step15=True, cmp_scratchpad=True,
+        )
+        with torch.no_grad():
+            model.head.weight[PAD].zero_()
+        sg = sample_generate(model, [q1, q2], "cpu", max_new=8, temperature=0.8)
+        self.assertEqual(len(sg), 2)
+        ref_model = copy.deepcopy(model).eval().requires_grad_(False)
+        opt = make_grok_optimizer(model, lr=1e-4, weight_decay=0.0, use_cuda=False)
+        rl_items = [_sample_rl_item("somma", rng, tcfg, "train"), _sample_rl_item("soddisfa", rng, tcfg, "train")]
+        for it in rl_items:
+            it["max_new"] = 12
+        m_rl = grpo_step(
+            model, ref_model, opt, rl_items, "cpu",
+            group_size=2, temperature=0.9, kl_beta=0.04,
+        )
+        self.assertIn("reward", m_rl)
+        self.assertIn("acc", m_rl)
+        self.assertTrue(all(torch.isfinite(p).all().item() for p in model.parameters()))
+
+        # --- Pillar 4: NeuroSleep 2.0 (Fisher EWC + Verified Generative Sleep + Compression + Auto-Resume) ---
+        ewc = DiagonalFisherEWC.estimate(model, ("somma", "sottrai"), tcfg, "cpu", n_batches=2, batch_size=4)
+        self.assertAlmostEqual(float(ewc.penalty(model).item()), 0.0, places=6)
+        with torch.no_grad():
+            model.tok.weight.add_(0.05)
+        self.assertGreater(float(ewc.penalty(model).item()), 0.0)
+
+        # Coconut-style scratchpad compression strips work before PIPE when prob=1.0, leaving [PIPE] + final + [END]
+        comp = _maybe_compress_pairs([(q1, a1)], rng, compress_prob=1.0)
+        self.assertEqual(comp[0][0], q1)
+        self.assertEqual(comp[0][1][0], PIPE)
+        self.assertEqual(extract_final(comp[0][1]), extract_final(a1))
+        self.assertLess(len(comp[0][1]), len(a1))
+        self.assertEqual(comp[0][1][-1], END)
+
+        # Verified Generative Sleep buffer (accepts exact verified answers, falls back cleanly if empty)
+        gsb = VerifiedGenerativeSleepBuffer(model, ("somma",), tcfg, "cpu", {"somma": 1.0}, seed=77)
+        acc_rate = gsb.refresh(n_prompts=4)
+        self.assertGreaterEqual(acc_rate, 0.0)
+        sampled = gsb.sample(batch_size=4)
+        self.assertEqual(len(sampled), 4)
+
+        # Mid-stage checkpoint auto-resume roundtrip (model + opt + ema + step + curve!)
+        ema = ModelEMA(model, decay=0.99)
+        ema.update(model)
+        with tempfile.TemporaryDirectory() as td:
+            ckpt_p = Path(td) / "ckpt_latest.pt"
+            save_midstage_checkpoint(ckpt_p, model, opt, ema, tcfg, 1234, [{"step": 1000, "loss": 0.42}], [{"s": 1}], "test", 7)
+            model2 = MathNet(mcfg)
+            opt2 = make_grok_optimizer(model2, lr=1e-4, weight_decay=0.0, use_cuda=False)
+            ema2 = ModelEMA(model2, decay=0.99)
+            step_r, curve_r, hist_r = try_resume_midstage(ckpt_p, model2, opt2, ema2, "cpu")
+            self.assertEqual(step_r, 1234)
+            self.assertEqual(len(curve_r), 1)
+            self.assertEqual(hist_r[0]["s"], 1)
+            for p1, p2 in zip(model.parameters(), model2.parameters()):
+                self.assertTrue(torch.allclose(p1, p2, atol=0.0))
 
 
 if __name__ == "__main__":
