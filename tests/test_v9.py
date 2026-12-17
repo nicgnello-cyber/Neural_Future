@@ -24,11 +24,19 @@ from neurosleep.v9.model import (
     ConceptWorldModel,
     DensePointerBridge,
     PredictiveConceptCore,
+    build_unordered_copy_bank,
     concept_encoder_loss,
     effective_rank,
 )
+from neurosleep.v9.dual_stream import extract_clean_formal_prompt
 from neurosleep.v9.tokenizer import BOS_TXT, HybridItalianTokenizer
-from neurosleep.v9.train_v9 import _ans_match_strict, train_v9_core, train_v9_decoder, train_v9_encoder
+from neurosleep.v9.train_v9 import (
+    _ans_match_strict,
+    train_v9_core,
+    train_v9_decoder,
+    train_v9_encoder,
+    train_v9_pointer_bridge,
+)
 
 
 class NeuroSleepV9Test(unittest.TestCase):
@@ -59,6 +67,15 @@ class NeuroSleepV9Test(unittest.TestCase):
             self.assertIn("4767", dec)
             self.assertIn("125", dec)
             self.assertIn("marco", dec)
+
+            # Consistent BPE-dropout: lossless decode, atomic digits, identical split for repeated words!
+            ids_dp1 = tok2.encode("Marco porta Marco con 4767 mele.", bpe_dropout=0.45, word_dropout_seed=4242)
+            ids_dp2 = tok2.encode("Marco porta Marco con 4767 mele.", bpe_dropout=0.45, word_dropout_seed=4242)
+            self.assertEqual(ids_dp1, ids_dp2)
+            dec_dp = tok2.decode(ids_dp1)
+            self.assertIn("4767", dec_dp)
+            self.assertIn("marco", dec_dp)
+            self.assertIn("mele", dec_dp)
 
     def test_dataset_zero_leakage_across_all_6_domains(self):
         rng = random.Random(9009)
@@ -98,20 +115,22 @@ class NeuroSleepV9Test(unittest.TestCase):
             h2 = core.encode_context(c2, n_cycles=2)
         self.assertTrue(torch.allclose(h1[:, :4], h2[:, :4], atol=1e-5), "Future-concept leakage in PredictiveConceptCore!")
 
-        # Flow-Matching + Verify Head + MoE backprop check
+        # Flow-Matching + Verify Head + Stop Head + MoE backprop check
         core.train()
         lens = torch.tensor([5, 4], dtype=torch.long)
-        loss, met = core.forward_loss(c1, lens, n_cycles=2)
+        loss, met = core.forward_loss(c1, lens, n_cycles=2, rollout_prob=1.0)
         self.assertTrue(torch.isfinite(loss).item())
         self.assertIn("flow_mse", met)
         self.assertIn("verify_acc", met)
+        self.assertIn("stop_acc", met)
         loss.backward()
         self.assertIsNotNone(core.slot_memory.init_slots.grad)
         self.assertIsNotNone(core.flow_head.v_out.weight.grad)
         self.assertIsNotNone(core.verify_head[0].weight.grad)
+        self.assertIsNotNone(core.stop_head[0].weight.grad)
         self.assertIsNotNone(core.core_alpha.grad)
 
-        # Adaptive ODE Next-Concept Prediction + multi-step latent thinking rollout
+        # Adaptive ODE Next-Concept Prediction + autonomous think_until_answer rollout
         core.eval()
         c_hat, conf, used_cyc = core.predict_next_concept(c1[:, :3], n_flow_steps=4, min_cycles=2, max_cycles=3)
         self.assertEqual(c_hat.shape, (2, 32))
@@ -121,6 +140,11 @@ class NeuroSleepV9Test(unittest.TestCase):
         thoughts = core.think_concepts(c1[:, :3], n_thought_steps=3, n_flow_steps=4)
         self.assertEqual(len(thoughts), 3)
         self.assertEqual(thoughts[-1].shape, (2, 32))
+        c_fin, conf_fin, tot_cyc, n_th, tr = core.think_until_answer(c1[:1, :2], max_thought_steps=3, n_flow_steps=4)
+        self.assertEqual(c_fin.shape, (1, 32))
+        self.assertGreaterEqual(n_th, 1)
+        self.assertLessEqual(n_th, 3)
+        self.assertEqual(len(tr), n_th)
 
     def test_encoder_decoder_purity_and_dense_pointer_bridge(self):
         torch.manual_seed(19)
@@ -156,9 +180,21 @@ class NeuroSleepV9Test(unittest.TestCase):
         self.assertTrue(torch.allclose(o1[:, :4], o2[:, :4], atol=1e-5), "Future leakage in ConceptDecoder!")
         g_cached = dec.generate_from_concept(c, max_new=12, use_cache=True)
         g_full = dec.generate_from_concept(c, max_new=12, use_cache=False)
-        self.assertEqual(g_cached, g_full, "ConceptDecoder KV-cache mismatch!")
+        self.assertEqual(g_cached, g_full, "ConceptDecoder KV-cache mismatch (no copy)!")
 
-        # 3. DensePointerBridge MUST contain ZERO SparseMoEFFN modules (v8 lesson!)
+        # 2b. Unordered Copy Bank is 100% permutation-invariant across sentence order + bit-exact KV-cache parity!
+        b1_cur, b1_prv = build_unordered_copy_bank([[10, 20, 30], [40, 50, 60]])
+        b2_cur, b2_prv = build_unordered_copy_bank([[40, 50, 60], [10, 20, 30]])
+        self.assertEqual((b1_cur, b1_prv), (b2_cur, b2_prv), "Copy bank leaked sentence order!")
+        cp_cur = torch.tensor([b1_cur, b1_cur], dtype=torch.long)
+        cp_prv = torch.tensor([b1_prv, b1_prv], dtype=torch.long)
+        cp_embs = enc.encode_token_embs(cp_cur)
+        cp_pembs = enc.encode_token_embs(cp_prv)
+        gc_cached = dec.generate_from_concept(c, max_new=12, use_cache=True, copy_ids=cp_cur, copy_embs=cp_embs, copy_prev_embs=cp_pembs)
+        gc_full = dec.generate_from_concept(c, max_new=12, use_cache=False, copy_ids=cp_cur, copy_embs=cp_embs, copy_prev_embs=cp_pembs)
+        self.assertEqual(gc_cached, gc_full, "ConceptDecoder KV-cache mismatch WITH Copy Bank!")
+
+        # 3. DensePointerBridge MUST contain ZERO SparseMoEFFN modules (v8 lesson!) + exact token generation
         bridge = DensePointerBridge(cfg).eval()
         self.assertFalse(any(isinstance(m, SparseMoEFFN) for m in bridge.modules()))
         h = torch.randn(2, 10, 32)
@@ -169,6 +205,8 @@ class NeuroSleepV9Test(unittest.TestCase):
             b1 = bridge(h, pfx, concept_cond=c)
             b2 = bridge(h_mut, pfx, concept_cond=c)
         self.assertTrue(torch.allclose(b1[:, :8], b2[:, :8], atol=1e-5), "Future leakage in DensePointerBridge!")
+        gen_b = bridge.generate_exact([1, 2, 3, 4], concept_cond=c[:1], max_new=6)
+        self.assertGreater(len(gen_b), 0)
 
     def test_end_to_end_3phase_v9_smoke_cpu(self):
         with tempfile.TemporaryDirectory() as td:
@@ -204,6 +242,15 @@ class NeuroSleepV9Test(unittest.TestCase):
             )
             self.assertTrue((run_dir / "world_model.pt").exists())
             self.assertGreater(len(rep_d["e2e_samples"]), 0)
+            self.assertIn("z_shuffled_ablation_acc", rep_d)
+            self.assertIn("e2e_autonomous_multistep_acc", rep_d)
+
+            rep_b = train_v9_pointer_bridge(
+                data_dir, run_dir / "world_model.pt", run_dir,
+                steps=3, batch_size=12, device="cpu",
+            )
+            self.assertTrue((run_dir / "bridge_report.json").exists())
+            self.assertIn("e2e_dual_stream_test_acc", rep_b)
 
         # Verify strict word-boundary answer matcher (zero substring false positives!)
         self.assertTrue(_ans_match_strict("Risposta: no", "no"))
@@ -212,6 +259,21 @@ class NeuroSleepV9Test(unittest.TestCase):
         self.assertFalse(_ans_match_strict("risposta: il forno resta tiepido .", "no"))
         self.assertFalse(_ans_match_strict("la quantità risultante vale 199 .", "9"))
         self.assertFalse(_ans_match_strict("la posizione di il serbatoio .", "si"))
+
+        # Verify formal query extractor NEVER leaks precomputed answers and prioritizes full equations!
+        self.assertEqual(
+            extract_clean_formal_prompt([
+                "Problema: il quintuplo di un numero diminuito di 29 vale 51.",
+                "Forma simbolica: risolvi 5 * x - 29 = 51",
+                "Divido per il coefficiente 5: dividi 80 5 = 16.",
+            ]),
+            "risolvi 5 * x - 29 = 51",
+        )
+        self.assertEqual(
+            extract_clean_formal_prompt(["Stato finale: sottrai 82 48 = 34 cristalli."]),
+            "sottrai 82 48",
+        )
+        self.assertIsNone(extract_clean_formal_prompt(["Edoardo entra in osservatorio portando la lanterna."]))
 
 
 if __name__ == "__main__":

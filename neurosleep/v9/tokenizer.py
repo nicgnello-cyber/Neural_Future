@@ -10,7 +10,9 @@ Design guarantees:
 from __future__ import annotations
 
 import json
+import random
 import re
+import zlib
 from collections import Counter
 from pathlib import Path
 from typing import Iterable
@@ -139,18 +141,23 @@ class HybridItalianTokenizer:
 
         return cls(subword_to_id=subword_to_id, merges=merges)
 
-    def _bpe_word(self, word: str) -> list[int]:
+    def _bpe_word(self, word: str, bpe_dropout: float = 0.0, rng: random.Random | None = None) -> list[int]:
         if not word:
             return []
         syms = list(word)
         syms[-1] = syms[-1] + "</w>"
+        r = rng if rng is not None else random
         while len(syms) >= 2:
             best_rank = None
             best_pos = -1
             for i in range(len(syms) - 1):
-                r = self._merge_rank.get((syms[i], syms[i + 1]))
-                if r is not None and (best_rank is None or r < best_rank):
-                    best_rank = r
+                rank = self._merge_rank.get((syms[i], syms[i + 1]))
+                if rank is None:
+                    continue
+                if bpe_dropout > 0.0 and r.random() < bpe_dropout:
+                    continue
+                if best_rank is None or rank < best_rank:
+                    best_rank = rank
                     best_pos = i
             if best_pos < 0:
                 break
@@ -158,8 +165,22 @@ class HybridItalianTokenizer:
             syms = syms[:best_pos] + [merged] + syms[best_pos + 2:]
         return [self.subword_to_id.get(s, UNK_TXT) for s in syms]
 
-    def encode(self, text: str, add_cls: bool = False, add_bos: bool = False, add_end: bool = True) -> list[int]:
-        """Encode Italian text or formal math/logic string (digits ALWAYS stay single atomic tokens 0..9!)."""
+    def encode(
+        self,
+        text: str,
+        add_cls: bool = False,
+        add_bos: bool = False,
+        add_end: bool = True,
+        bpe_dropout: float = 0.0,
+        rng: random.Random | None = None,
+        word_dropout_seed: int | None = None,
+    ) -> list[int]:
+        """Encode Italian text or formal math/logic string (digits ALWAYS stay single atomic tokens 0..9!).
+        Optional `bpe_dropout > 0` (Provilkov et al., 2020) regularizes multi-subword nouns during training
+        so unseen test words (split into 3-6 subwords) are 100% in-distribution!
+        When `word_dropout_seed` is provided, identical words within the same example receive the EXACT same
+        subword split (mirroring consistent test-time subword splitting across prompt & target!).
+        """
         ids: list[int] = []
         if add_cls:
             ids.append(CLS_CONCEPT)
@@ -177,7 +198,12 @@ class HybridItalianTokenizer:
                 ids.append(self.base_sym_to_id[low])
                 continue
             if any(ch.isalpha() for ch in low):
-                ids.extend(self._bpe_word(low))
+                w_rng = (
+                    random.Random(word_dropout_seed ^ (zlib.crc32(low.encode("utf-8")) & 0xFFFFFFFF))
+                    if (bpe_dropout > 0.0 and word_dropout_seed is not None)
+                    else rng
+                )
+                ids.extend(self._bpe_word(low, bpe_dropout=bpe_dropout, rng=w_rng))
             else:
                 ids.append(self.subword_to_id.get(m, UNK_TXT))
         if add_end:

@@ -21,7 +21,12 @@ from neurosleep.train_v8 import train_v8_full_pipeline
 from neurosleep.rl_grpo import train_grpo_rl
 from neurosleep.concepts import evaluate_concept_alignment
 from neurosleep.v9.dataset import generate_v9_corpus
-from neurosleep.v9.train_v9 import train_v9_core, train_v9_decoder, train_v9_encoder
+from neurosleep.v9.train_v9 import (
+    train_v9_core,
+    train_v9_decoder,
+    train_v9_encoder,
+    train_v9_pointer_bridge,
+)
 
 
 ABLATION_PRESETS: dict[str, tuple[ModelConfig, TaskConfig]] = {
@@ -494,11 +499,20 @@ def main() -> None:
     v9dec.add_argument("--enc", type=Path, default=Path("runs/v9_concept_wm/seed-1/encoder.pt"))
     v9dec.add_argument("--core", type=Path, default=Path("runs/v9_concept_wm/seed-1/core.pt"))
     v9dec.add_argument("--out", type=Path, default=Path("runs/v9_concept_wm/seed-1"))
-    v9dec.add_argument("--steps", type=int, default=3000)
+    v9dec.add_argument("--steps", type=int, default=2500)
     v9dec.add_argument("--batch", type=int, default=64)
-    v9dec.add_argument("--lr", type=float, default=6e-4)
-    v9dec.add_argument("--noise", type=float, default=0.05)
+    v9dec.add_argument("--lr", type=float, default=4e-4)
+    v9dec.add_argument("--noise", type=float, default=0.03)
     v9dec.add_argument("--seed", type=int, default=1)
+
+    v9br = sub.add_parser("v9-train-bridge", help="Phase 9.4: Train 100% dense DensePointerBridge precision co-processor & eval Dual-Stream E2E")
+    v9br.add_argument("--data", type=Path, default=Path("data_v9"))
+    v9br.add_argument("--wm", type=Path, default=Path("runs/v9_concept_wm/seed-1/world_model.pt"))
+    v9br.add_argument("--out", type=Path, default=Path("runs/v9_concept_wm/seed-1"))
+    v9br.add_argument("--steps", type=int, default=2500)
+    v9br.add_argument("--batch", type=int, default=64)
+    v9br.add_argument("--lr", type=float, default=6e-4)
+    v9br.add_argument("--seed", type=int, default=1)
 
     args = p.parse_args()
 
@@ -749,6 +763,12 @@ def main() -> None:
         train_v9_decoder(
             args.data, args.enc, args.core, args.out, steps=args.steps,
             batch_size=args.batch, lr=args.lr, concept_noise_std=args.noise, seed=args.seed,
+        )
+
+    elif args.cmd == "v9-train-bridge":
+        train_v9_pointer_bridge(
+            args.data, args.wm, args.out, steps=args.steps,
+            batch_size=args.batch, lr=args.lr, seed=args.seed,
         )
 
 
