@@ -448,7 +448,7 @@ def main() -> None:
     rlp.add_argument("--kl-beta", type=float, default=0.04)
     rlp.add_argument("--temperature", type=float, default=0.8)
     rlp.add_argument("--parsimony-bonus", type=float, default=0.12)
-    rlp.add_argument("--preset", choices=("frontier", "all"), default="frontier")
+    rlp.add_argument("--preset", choices=("hard", "frontier", "all"), default="hard")
     rlp.add_argument("--eval-every", type=int, default=100)
     rlp.add_argument("--exam-n", type=int, default=16)
     rlp.add_argument("--no-final-exam", action="store_true")

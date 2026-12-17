@@ -49,13 +49,13 @@ Insegnare a una rete neurale piccola (`1,91M`–`8,05M` parametri), **non pre-al
 | `Prefix-Pointer v5` Gradino 14 — FOL (`3,61M`, `V=107`, 51 compiti) | **96,0%** (51; 34/51 al 100%, 37 orig: 98,6%) | **100,0% / 93,8% / 62,5%** (`20+7`: **100%**) | **96,9%** / 40,6% | — | (`cmp20`: 93,8%) | **100,0%** (`41–60`: 95,0%) | 89,1% (48 leggi, 26/48 al 100%) |
 | `Prefix-Pointer v6` Generalizzato — Stage 5 (`8,05M`, `V=107`, 51 compiti) | 95,9% (51; 34/51 al 100%) | 93,8% / 59,4% / 12,5% (`8+8`: **100%**) | 90,6% / 43,8% | **81,2%** / 78,1% | 79,7% (`ood_pv`: 88,0%) | **100,0%** (**`41–60`: 100,0%!**) | 89,5% (51 leggi, 27/51 al 100%) |
 | `Prefix-Pointer v6` Stage 5b — Campione 51 task (`8,05M`, `V=107`, 51 compiti) | **96,1%** (51 generalizzati; 33/51 al 100%) | 93,8% / 50,0% / 15,6% (`8+8`: **100%**) | 90,6% / **50,0%** | 68,8% / 59,4% | **81,2%** (`ood_pv`: **89,6%**) | **100,0%** (**`41–60`: 100,0%!**) | **90,0%** (51 leggi, 28/51 al 100%) |
-| **`Prefix-Pointer v7` Stage 5 — Campione 62 task (`8,06M`, `V=117`, EMA, 62 compiti!)** | **93,9%** (62 compiti; **48/62 ≥ 90%**) | 90,6% / **65,6%** / **21,9%** *(S2: **100/95,8%**! S3: **100/75%**!)* | **93,8%** / 18,8% | **96,9% / 93,8%** | **96,9%** (`ood_pv`: **98,4%!**) | **100,0%** (`41–60`: 70%, S3–4: **100%**) | **84,1%** (**58 leggi: 28/58 al 100%, 43/58 ≥ 90%**; 51 orig: **88,1%**) |
+| `Prefix-Pointer v7` Stage 5 — Baseline densa 62 task (`8,06M`, `V=117`, EMA, 62 compiti) | **93,9%** (62 compiti; 49/62 ≥ 90%) | 90,6% / **65,6%** / **21,9%** *(S2: **100/95,8%**! S3: **100/75%**!)* | **93,8%** / 18,8% | **96,9% / 93,8%** | **96,9%** (`ood_pv`: **98,4%!**) | **100,0%** (`41–60`: 70%) | 84,1% (58 leggi: 28/58 al 100%, 43/58 ≥ 90%; **JEPA `n=64`: 18,7%**) |
+| **`Recurrent-Concept Pointer v8` Stage 5 (`13,89M` / `8,00M` attivi, Looped MoE+ACT + JEPA + NeuroSleep 2.0, 62 compiti)** | 93,0% (62 compiti; **51/62 ≥ 90%!**) | 81,2% / 28,1% / 0,0% *(S2: 91,7/70,8%; **`mul 4×4`: 59,4%!**)* | — | 65,6% / 37,5% | (`cmp20`: 43,8%) | **100,0%** (**`41–60`: 100,0%!**) | **84,5%** (**58 leggi: nuovo record!**; **`JEPA n=64`: 87,7%**, `margin=0,915`!) |
 
-*(Nuovo **Campione Unificato di default** in `experiments/dialogo.py`: **`Prefix-Pointer v7` Stage 5 (`runs/v7_compositional/seed-1/stage5_unified_all62/model.pt`, `8,056M` parametri, `VOCAB_SIZE=117`, 4× Dual-Bookmark Shift-Pointer con `QK-Norm + Soft-Cap 30.0` + 4× Flash-SDPA ALiBi + `ModelEMA`, 62 compiti, 103 benchmark OOD, 58 leggi formali mai insegnate!)**:  
-• **Ablazione chiave da paper (`QK-Norm` su Shift-Pointer):** rimuovere `QK-Norm` dai 4 blocchi `Shift` fa raggiungere `seen=100%` (`loss=0.0000`) ma collassa l'estrapolazione (`somma 12+12 = 0%`, `next 20d = 0%`); mantenerlo su tutti gli 8 blocchi con `logit_cap=30.0` + `ModelEMA` + replay `UNIFIED_62_WEIGHTS` porta lo Stage 1 a `12+12=93,8%`, `16+16=68,8%`, `20+20=50,0%`, `count 41–60=95%`, lo Stage 2 a **`16+16=100% / 20+20=95,8%` (record storico!)** e lo Stage 3 (45 task) a **`16+16=100% / 20+20=75,0% / mul 4×4=75,0%`**.  
-• **Nuove competenze composizionali, 2° grado e induzione (Stage 5, `n=32`):** **`primo = 100,0%`** (incl. 35% semiprimi dispari duri), **`mediana / minimo / massimo / semplifica / deduci_neg = 100,0%`**, **`media = 96,9%`**, **`espandi` (lineare + binomi $x^2$) = `93,8%`**, **`mcm = 93,8%`**, **`risolvi` (incl. parentesi & 2° grado $\Delta = B^2 - 4AC$ / `insodd`) = `84,4%`**, **`sequenza` (induzione 4 famiglie) = `62,5%`**.  
-• **Nuove leggi cross-domain mai insegnate (`n=32`):** **`quadratic_expand_solve_law` (`espandi (x-r1)(x-r2) → risolvi P(x)=0`) = `96,9%` (`31/32`!)**, **`factor_product_and_prime_law = 93,8%`**, **`lcm_gcd_product_law = 90,6%`**, **`deduci 6–8 / 9–10 / MT 6–8 = 100,0%`**, **`deduci_sillogismo_distractor_ood = 93,8%`**, **`sillogismo 6–8 OOD = 90,6%`**.  
-• **Limiti onesti esposti dagli stress-test anti-pappagallo:** su `8,056M` densi i test più severi restano la frontiera per `v8`: `logica_smt_flip_ood = 9,4%`, `sequenza_ood = 9,4%`, `sat_taut_flip_ood = 21,9%`, `primo_fattorizza_ood (150..350) = 28,1%`, `fattorizza seen = 50,0%`.)*
+*(Nuovo **modello di default** in `experiments/dialogo.py`: **`Recurrent-Concept Pointer v8` Stage 5 (`runs/v8_recurrent_concept/seed-1/stage5_unified_all62/model.pt`, `13,89M` parametri totali / `8,00M` attivi per token, `VOCAB_SIZE=117`, Encoder denso 2 blocchi → Recurrent Concept Core 4 blocchi × 2 cicli con `SparseMoEFFN` 8 esperti Top-2 + ACT stick-breaking + `JEPA concept_proj` → Decoder denso 2 blocchi, 62 compiti, 103 suite OOD, 58 leggi formali, 6 ponti concettuali JEPA!)**:  
+• **Breakthrough sullo Spazio Concettuale (`concept-eval`, held-out esatto `n=64`/ponte, zero leakage):** media Top-1 Retrieval da **`18,7%` (`v7`, `margin=0,380`) → `87,7%` (`v8`, `margin=0,915`, `4,7×`!)**: **`dec_frac` (`0.5` ↔ `1/2`) `1,6% → 84,4%` (`54×`!, `cos=-0,038 → +0,944`)**, **`op_equiv` `37,5% → 98,4%`**, **`logic_demorgan` `10,7% → 92,9%` (`cos=0,985`)**, **`nt_comm` `15,6% → 87,5%`**, **`obj_digit` `23,3% → 83,3%`**, **`alg_sym` `23,4% → 79,7%`**. *(Sul test `n=24` del report Stage 5: `93,8%`!)*  
+• **Nuovi record su ragionamento composizionale, logica e leggi (`n=32`):** **`laws_mean (58 leggi) = 84,5%`**, **`51/62` task ≥ 90%**, **`mul 4×4 OOD = 59,4%`** (più del doppio di `v7 = 28,1%`!), **`count 41–60 = 100,0%`**, **`sillogismo 6–8 OOD = 100,0%`**, **`deduci_sillogismo_distractor_ood = 100,0%`**, **`tautologia 3v OOD = 81,2%`**, **`soddisfa seen = 96,9%`**, **`ordina seen = 96,9%`**, **`fol_syllogism_soundness = 100,0%`**.  
+• **Trade-off scientifico scoperto (guida per `v9`):** inserire il routing `MoE` dentro i blocchi `ShiftTransformerBlock` del Core (blocchi 2 e 4) ha disturbato l'estrapolazione estrema a `16–20` cifre rispetto a `v7` densa (`somma 16+16: 65,6% → 28,1%`, `next 20d: 96,9% → 65,6%`), dimostrando che in `v9` i puntatori `Shift` vanno tenuti 100% densi e disaccoppiati dal Core concettuale. Inoltre il pilota **GRPO RL** ha mostrato che `--parsimony-bonus 0.15` induce la rete ad accorciare le tracce sacrificando accuratezza sui casi limite → per accuratezza pura va usato `--parsimony-bonus 0.0`.)*
 
 ### Esame automatizzato OOD fino a 20 cifre, 60 oggetti, 9 operatori logici e 10 salti deduttivi
 
@@ -92,11 +92,14 @@ Tutto lo storico degli esperimenti precedenti (fasi 1–9) e i dettagli completi
 
 ```text
 neurosleep/
-  vocab.py         vocabolario unificato, encoder/decoder testuale
-  tasks.py         curriculum Gradini 1–3, split SHA-256 zero-leakage, Base 8, CoT
-  models.py        MathNet (Causal, Prefix-ALiBi, Prefix-LSTM Hybrid, Looped)
-  exam.py          esame OOD (lunghezza), leggi algebriche, sonde lineari interne
-  train.py         addestramento joint, NeuroSleep sequenziale, trasferimento Base 8
+  vocab.py         vocabolario unificato (117 token), encoder/decoder testuale
+  tasks.py         curriculum Gradini 1–9, split SHA-256 zero-leakage, Base 8
+  tasks_advanced.py / tasks_fol.py / tasks_compositional.py  Gradini 11–15 (62 task)
+  models.py        MathNet (v1–v7 + Recurrent-Concept Pointer v8: Looped MoE+ACT+JEPA)
+  concepts.py      JEPA Latent Concept Alignment (6 ponti cross-rappresentazione zero-leakage)
+  rl_grpo.py       GRPO RL verificabile (DeepSeek-R1-Zero style, Schulman KL)
+  exam.py          esame OOD (103 suite fino a 20d), 58 leggi formali, sonde interne
+  train.py / train_grokking.py / train_v8.py  NeuroSleep 1.0 & 2.0 (Fisher EWC + GenSleep + auto-resume)
 experiments/
   ablation.py      CLI per ablazioni, training multi-seme, NeuroSleep e Base 8
   dialogo.py       console desktop Tkinter per interrogare e verificare i checkpoint
@@ -140,4 +143,9 @@ python -m experiments.ablation v5-curriculum --out runs/final_unified_v5/seed-1 
 
 # 7. Riprodurre il test di trasferimento concettuale in Base 8 su v3
 python -m experiments.ablation base8 --ckpt runs/final_unified_v3_step5/seed-1/model.pt --out runs/replica_base8_v3 --steps 600 --seed 77
+
+# 8. Pipeline completa Recurrent-Concept Pointer v8 (auto-resumable ogni 500 step) + Concept Eval + GRPO RL
+python -m experiments.ablation v8-full-pipeline --out runs/v8_recurrent_concept/seed-1 --save-every 500
+python -m experiments.ablation concept-eval --ckpt runs/v8_recurrent_concept/seed-1/stage5_unified_all62/model.pt --n-per-bridge 64
+python -m experiments.ablation rl-grpo --ckpt runs/v8_recurrent_concept/seed-1/stage5_unified_all62/model.pt --out runs/v8_grpo_rl --preset hard --parsimony-bonus 0.0 --lr 1.5e-5 --kl-beta 0.08 --steps 160
 ```

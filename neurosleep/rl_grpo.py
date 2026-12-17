@@ -50,6 +50,25 @@ FRONTIER_RL_TASKS: tuple[str, ...] = (
 )
 
 
+HARD_RL_TASKS: tuple[str, ...] = (
+    "sequenza",
+    "sequenza",
+    "risolvi",
+    "risolvi",
+    "soddisfa",
+    "soddisfa",
+    "sistema",
+    "logica_smt",
+    "tautologia",
+    "fattorizza",
+    "espandi",
+    "mcm",
+    "moltiplica",
+    "dividi",
+    "deduci",
+)
+
+
 def _sample_rl_item(task: str, rng: random.Random, cfg: TaskConfig,
                     split: str = "train") -> dict[str, Any]:
     """Sample a verifiable RL problem (NEVER exposes the gold scratchpad to the policy loss!)."""
@@ -58,10 +77,10 @@ def _sample_rl_item(task: str, rng: random.Random, cfg: TaskConfig,
         want_sat = rng.random() < 0.65
         cls = make_cnf_instance(rng, n_vars, rng.randint(3, 5), want_sat=want_sat)
         q = soddisfa_prompt(cls)
-        return dict(task=task, q=q, exp_final=None, cnf=cls, is_sat=want_sat, max_new=180)
+        return dict(task=task, q=q, exp_final=None, cnf=cls, is_sat=want_sat, max_new=164)
     q, gold = make_example(task, rng, cfg, split=split)
     exp_f = extract_final(gold)
-    max_new = min(max(len(gold) + 40, 120), 260)
+    max_new = min(max(len(gold) + 32, 64), 196)
     return dict(task=task, q=q, exp_final=exp_f, cnf=None, is_sat=None, max_new=max_new)
 
 
@@ -178,10 +197,10 @@ def grpo_step(
         tok_counts = mask.sum(dim=1).clamp_min(1.0)
 
         with torch.no_grad():
-            old_lp = _token_log_probs(model, x, y, pfx, use_cuda)
             ref_lp = _token_log_probs(ref_model, x, y, pfx, use_cuda)
 
         new_lp = _token_log_probs(model, x, y, pfx, use_cuda)
+        old_lp = new_lp.detach()
         log_ratio = (new_lp - old_lp).clamp(-10.0, 10.0)
         ratio = torch.exp(log_ratio)
         adv_tok = sub_a[:, None]
@@ -248,25 +267,43 @@ def train_grpo_rl(
                 mod.flatten_parameters()
 
     avail = set(active_tasks(tcfg))
-    rl_tasks = tuple(t for t in FRONTIER_RL_TASKS if t in avail) if preset == "frontier" else active_tasks(tcfg)
+    if preset == "hard":
+        rl_tasks = tuple(t for t in HARD_RL_TASKS if t in avail)
+    elif preset == "frontier":
+        rl_tasks = tuple(t for t in FRONTIER_RL_TASKS if t in avail)
+    else:
+        rl_tasks = active_tasks(tcfg)
+    unique_eval_tasks = tuple(dict.fromkeys(rl_tasks))
     opt = make_grok_optimizer(model, lr=lr, weight_decay=0.005, use_cuda=use_cuda)
     rng = random.Random(seed + 8800)
 
-    def _eval_dev_acc() -> float:
+    def _eval_dev() -> tuple[float, float]:
         ev_rng = random.Random(99001)
-        ev_items = [_sample_rl_item(t, ev_rng, tcfg, split="dev") for t in rl_tasks for _ in range(3)]
+        ev_items = [_sample_rl_item(t, ev_rng, tcfg, split="dev") for t in unique_eval_tasks for _ in range(4)]
         max_n = max(it["max_new"] for it in ev_items)
         preds = sample_generate(model, [it["q"] for it in ev_items], dev, max_new=max_n, temperature=0.0, chunk=64)
-        oks = sum(score_rollout(it, g, parsimony_bonus=0.0)[1] for it, g in zip(ev_items, preds))
-        return oks / max(len(ev_items), 1)
+        oks = 0
+        ok_lens: list[int] = []
+        for it, g in zip(ev_items, preds):
+            _, ok = score_rollout(it, g, parsimony_bonus=0.0)
+            if ok:
+                oks += 1
+                ok_lens.append(len(g))
+        acc = oks / max(len(ev_items), 1)
+        mean_ok_len = sum(ok_lens) / max(len(ok_lens), 1)
+        return acc, mean_ok_len
 
-    best_dev = _eval_dev_acc()
-    print(f"[grpo-rl s={seed}] base={base_ckpt} arch={model.cfg.arch} tasks={len(rl_tasks)} "
-          f"steps={steps} P={prompts_per_step} G={group_size} lr={lr} kl={kl_beta} | init_dev_acc={best_dev:.3f}", flush=True)
-    save_checkpoint(out_dir / "model.pt", model, tcfg, extra=dict(regime="grpo_rl", step=0, dev_acc=best_dev))
+    best_dev, best_len = _eval_dev()
+    print(f"[grpo-rl s={seed}] base={base_ckpt} arch={model.cfg.arch} preset={preset} tasks={len(unique_eval_tasks)} "
+          f"steps={steps} P={prompts_per_step} G={group_size} T={temperature} lr={lr} kl={kl_beta} | "
+          f"init_dev_acc={best_dev:.3f} init_ok_len={best_len:.1f}", flush=True)
+    save_checkpoint(out_dir / "model.pt", model, tcfg, extra=dict(
+        regime="grpo_rl", step=0, dev_acc=best_dev, dev_ok_len=best_len,
+    ))
 
     t0 = time.perf_counter()
     curve: list[dict[str, float]] = []
+    win: list[dict[str, float]] = []
     for step in range(1, steps + 1):
         items = [_sample_rl_item(rng.choice(rl_tasks), rng, tcfg, split="train") for _ in range(prompts_per_step)]
         m = grpo_step(
@@ -274,22 +311,28 @@ def train_grpo_rl(
             group_size=group_size, temperature=temperature, kl_beta=kl_beta,
             parsimony_bonus=parsimony_bonus,
         )
+        win.append(m)
         if use_cuda and step % 25 == 0:
             torch.cuda.empty_cache()
-        if step % 20 == 0 or step == steps:
+        if step % 10 == 0 or step == steps:
             el = time.perf_counter() - t0
-            curve.append(dict(step=step, **{k: round(v, 4) for k, v in m.items()}, seconds=round(el, 1)))
-            print(f"[grpo-rl s={seed}] step {step}/{steps} acc={m['acc']:.3f} rew={m['reward']:.3f} "
-                  f"len={m['mean_len']:.1f} kl={m['kl']:.4f} active={int(m['active_rollouts'])} ({el:.0f}s)", flush=True)
+            avg = {k: sum(w[k] for w in win) / len(win) for k in m}
+            win.clear()
+            curve.append(dict(step=step, **{k: round(v, 4) for k, v in avg.items()}, seconds=round(el, 1)))
+            print(f"[grpo-rl s={seed}] step {step}/{steps} acc={avg['acc']:.3f} rew={avg['reward']:.3f} "
+                  f"len={avg['mean_len']:.1f} kl={avg['kl']:.4f} active={avg['active_rollouts']:.1f}/{prompts_per_step*group_size} ({el:.0f}s)", flush=True)
         if eval_every > 0 and (step % eval_every == 0 or step == steps):
-            d_acc = _eval_dev_acc()
-            improved = d_acc >= best_dev
+            d_acc, d_len = _eval_dev()
+            improved = (d_acc > best_dev + 1e-6) or (abs(d_acc - best_dev) <= 1e-6 and d_len <= best_len)
             if improved:
                 best_dev = d_acc
+                best_len = d_len
                 save_checkpoint(out_dir / "model.pt", model, tcfg, extra=dict(
-                    regime="grpo_rl", base_ckpt=str(base_ckpt), step=step, dev_acc=best_dev, seed=seed,
+                    regime="grpo_rl", base_ckpt=str(base_ckpt), step=step,
+                    dev_acc=best_dev, dev_ok_len=best_len, seed=seed,
                 ))
-            print(f"  [grpo-rl eval step {step}] dev_acc={d_acc:.3f} (best={best_dev:.3f}, saved={improved})", flush=True)
+            print(f"  [grpo-rl eval step {step}] dev_acc={d_acc:.3f} ok_len={d_len:.1f} "
+                  f"(best={best_dev:.3f} len={best_len:.1f}, saved={improved})", flush=True)
 
     del ref_model
     if use_cuda:
@@ -299,7 +342,7 @@ def train_grpo_rl(
     exam = full_exam(best_model, tcfg, dev, n_seen=exam_n, n_ood=exam_n) if run_final_exam else {}
     report = dict(
         regime="grpo_rl", base_ckpt=str(base_ckpt), seed=seed, steps=steps,
-        rl_tasks=list(rl_tasks), best_dev_acc=best_dev,
+        rl_tasks=list(unique_eval_tasks), best_dev_acc=best_dev, best_dev_ok_len=best_len,
         train_seconds=round(time.perf_counter() - t0, 1),
         model_cfg=best_model.cfg.to_dict(), task_cfg=tcfg.__dict__,
         curve=curve, exam=exam,
