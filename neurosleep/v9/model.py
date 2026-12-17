@@ -322,10 +322,15 @@ class ConceptFlowHead(nn.Module):
         return total, dict(flow_mse=float(mse_l.item()), cos_loss=float(cos_l.item()), c1_cos=mean_cos)
 
     @torch.no_grad()
-    def sample(self, h_ctx: torch.Tensor, n_steps: int = 8, deterministic: bool = True) -> torch.Tensor:
-        """Integrate learned Rectified Flow ODE from t=0 -> 1 to produce a sharp concept vector in R^D."""
+    def sample(self, h_ctx: torch.Tensor, n_steps: int = 8, deterministic: bool = True,
+               seed: int = 1234) -> torch.Tensor:
+        """Integrate learned Rectified Flow ODE from true in-distribution x_0 ~ N(0, I) -> sharp concept in R^D."""
         shape = h_ctx.shape[:-1] + (self.concept_dim,)
-        x = torch.zeros(shape, device=h_ctx.device, dtype=torch.float32) if deterministic else torch.randn(shape, device=h_ctx.device, dtype=torch.float32)
+        if deterministic:
+            g = torch.Generator(device="cpu").manual_seed(seed)
+            x = torch.randn(shape, generator=g, dtype=torch.float32).to(h_ctx.device)
+        else:
+            x = torch.randn(shape, device=h_ctx.device, dtype=torch.float32)
         dt = 1.0 / float(max(n_steps, 1))
         for i in range(n_steps):
             t_cur = torch.full(h_ctx.shape[:-1], i * dt, device=h_ctx.device, dtype=torch.float32)
@@ -363,6 +368,12 @@ class PredictiveConceptCore(nn.Module):
         self.cycle_emb = nn.Embedding(8, W)
         self.core_alpha = nn.Parameter(torch.full((W,), 0.15))
         self.norm = RMSNorm(W)
+        # Direct JEPA Latent Predictor (sharp deterministic c_hat trained with Cosine + Concept InfoNCE!)
+        self.direct_head = nn.Sequential(
+            nn.Linear(W, W * 2),
+            nn.SiLU(),
+            nn.Linear(W * 2, cfg.concept_dim),
+        )
         self.flow_head = ConceptFlowHead(cfg.concept_dim, W, n_blocks=3)
         # Internal Verify Head: scores coherence of (context, candidate_next_concept) for adaptive test-time loops!
         self.verify_head = nn.Sequential(
@@ -431,19 +442,39 @@ class PredictiveConceptCore(nn.Module):
         h_ctx = self.encode_context(c_in, n_cycles=n_cycles, pad_mask=pad_in)
         fl_loss, metrics = self.flow_head.flow_loss(h_ctx, c_tgt, valid_mask=valid_mask)
 
+        # Direct JEPA Latent Predictor loss: Cosine + Concept-Space InfoNCE on valid transitions (ZERO tokens!)
+        c_dir = F.normalize(self.direct_head(h_ctx.float()), dim=-1)
+        c_tgt_u = F.normalize(c_tgt.float(), dim=-1)
+        w = valid_mask.float()
+        dir_cos_per = (c_dir * c_tgt_u).sum(dim=-1)
+        dir_cos_loss = ((1.0 - dir_cos_per) * w).sum() / w.sum().clamp_min(1.0)
+        # Concept-space InfoNCE across all valid transitions in batch (sharp discriminative targets, no blur!)
+        flat_mask = valid_mask.reshape(-1)
+        pred_v = c_dir.reshape(-1, D)[flat_mask]
+        tgt_v = c_tgt_u.reshape(-1, D)[flat_mask]
+        if pred_v.size(0) >= 2:
+            # Cap InfoNCE matrix size cleanly if huge
+            if pred_v.size(0) > 256:
+                pred_v, tgt_v = pred_v[:256], tgt_v[:256]
+            c_logits = (pred_v @ tgt_v.T) / 0.08
+            c_nce = F.cross_entropy(c_logits, torch.arange(pred_v.size(0), device=c_logits.device))
+        else:
+            c_nce = torch.zeros((), device=c_seq.device)
+        metrics["dir_cos"] = float(((dir_cos_per.detach() * w).sum() / w.sum().clamp_min(1.0)).item())
+        metrics["c_nce"] = float(c_nce.item())
+
         # Verify Head contrastive loss: true next concept vs shifted hard-negative concept in batch!
-        neg_tgt = torch.roll(c_tgt, shifts=1, dims=0)
-        pos_logit = self.verify_score(h_ctx.detach(), c_tgt)
+        neg_tgt = torch.roll(c_tgt_u, shifts=1, dims=0)
+        pos_logit = self.verify_score(h_ctx.detach(), c_tgt_u)
         neg_logit = self.verify_score(h_ctx.detach(), neg_tgt)
         v_pos = F.binary_cross_entropy_with_logits(pos_logit, torch.ones_like(pos_logit), reduction="none")
         v_neg = F.binary_cross_entropy_with_logits(neg_logit, torch.zeros_like(neg_logit), reduction="none")
-        w = valid_mask.float()
         ver_l = (0.5 * (v_pos + v_neg) * w).sum() / w.sum().clamp_min(1.0)
         with torch.no_grad():
             ver_acc = (0.5 * ((pos_logit > 0).float() + (neg_logit < 0).float()) * w).sum() / w.sum().clamp_min(1.0)
             metrics["verify_acc"] = float(ver_acc.item())
 
-        total = fl_loss + verify_weight * ver_l
+        total = 0.5 * fl_loss + dir_cos_loss + 0.25 * c_nce + verify_weight * ver_l
         if self._last_moe_loss is not None:
             total = total + moe_weight * self._last_moe_loss
             metrics["moe_loss"] = float(self._last_moe_loss.item())
@@ -460,7 +491,7 @@ class PredictiveConceptCore(nn.Module):
         verify_threshold: float = 0.70,
         deterministic: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, int]:
-        """Predict next concept vector c_{L+1} purely in concept space, with adaptive extra cycles via verify_head."""
+        """Predict next concept vector c_{L+1} purely in concept space, choosing best of Direct JEPA vs Flow ODE via verify_head."""
         c_min = min_cycles if min_cycles is not None else self.cfg.core_loops
         best_c = None
         best_conf = None
@@ -468,8 +499,13 @@ class PredictiveConceptCore(nn.Module):
         for k in range(c_min, max(c_min, max_cycles) + 1):
             h_ctx = self.encode_context(c_seq, n_cycles=k)
             h_last = h_ctx[:, -1]  # (B, W)
-            c_hat = self.flow_head.sample(h_last, n_steps=n_flow_steps, deterministic=deterministic)
-            conf = torch.sigmoid(self.verify_score(h_last, c_hat))
+            c_dir = F.normalize(self.direct_head(h_last.float()), dim=-1)
+            c_flw = self.flow_head.sample(h_last, n_steps=n_flow_steps, deterministic=deterministic)
+            conf_dir = torch.sigmoid(self.verify_score(h_last, c_dir))
+            conf_flw = torch.sigmoid(self.verify_score(h_last, c_flw))
+            pick_flw = (conf_flw > conf_dir).unsqueeze(-1)
+            c_hat = torch.where(pick_flw, c_flw, c_dir)
+            conf = torch.maximum(conf_dir, conf_flw)
             best_c, best_conf, used_cycles = c_hat, conf, k
             if float(conf.mean().item()) >= verify_threshold:
                 break

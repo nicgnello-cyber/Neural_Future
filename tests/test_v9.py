@@ -28,7 +28,7 @@ from neurosleep.v9.model import (
     effective_rank,
 )
 from neurosleep.v9.tokenizer import BOS_TXT, HybridItalianTokenizer
-from neurosleep.v9.train_v9 import train_v9_core, train_v9_decoder, train_v9_encoder
+from neurosleep.v9.train_v9 import _ans_match_strict, train_v9_core, train_v9_decoder, train_v9_encoder
 
 
 class NeuroSleepV9Test(unittest.TestCase):
@@ -204,6 +204,14 @@ class NeuroSleepV9Test(unittest.TestCase):
             )
             self.assertTrue((run_dir / "world_model.pt").exists())
             self.assertGreater(len(rep_d["e2e_samples"]), 0)
+
+        # Verify strict word-boundary answer matcher (zero substring false positives!)
+        self.assertTrue(_ans_match_strict("Risposta: no", "no"))
+        self.assertTrue(_ans_match_strict("Risposta: 34.", "34"))
+        self.assertTrue(_ans_match_strict("Risposta: la lanterna si trova in osservatorio.", "in osservatorio"))
+        self.assertFalse(_ans_match_strict("risposta: il forno resta tiepido .", "no"))
+        self.assertFalse(_ans_match_strict("la quantità risultante vale 199 .", "9"))
+        self.assertFalse(_ans_match_strict("la posizione di il serbatoio .", "si"))
 
 
 if __name__ == "__main__":
