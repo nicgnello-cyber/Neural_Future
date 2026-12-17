@@ -20,6 +20,8 @@ from neurosleep.train_grokking import (
 from neurosleep.train_v8 import train_v8_full_pipeline
 from neurosleep.rl_grpo import train_grpo_rl
 from neurosleep.concepts import evaluate_concept_alignment
+from neurosleep.v9.dataset import generate_v9_corpus
+from neurosleep.v9.train_v9 import train_v9_core, train_v9_decoder, train_v9_encoder
 
 
 ABLATION_PRESETS: dict[str, tuple[ModelConfig, TaskConfig]] = {
@@ -460,6 +462,44 @@ def main() -> None:
     cep.add_argument("--n-per-bridge", type=int, default=64)
     cep.add_argument("--seed", type=int, default=777)
 
+    # --- NeuroSleep v9: Dual-Stream Concept World Model (Next-Concept Prediction) ---
+    v9d = sub.add_parser("v9-prepare-data", help="Generate zero-leakage Italian conceptual JSONL corpus + Hybrid BPE tokenizer + starter human_ood.jsonl")
+    v9d.add_argument("--out", type=Path, default=Path("data_v9"))
+    v9d.add_argument("--train-clusters", type=int, default=16000)
+    v9d.add_argument("--test-clusters", type=int, default=1500)
+    v9d.add_argument("--train-chains", type=int, default=16000)
+    v9d.add_argument("--test-chains", type=int, default=1500)
+    v9d.add_argument("--overwrite-human", action="store_true")
+    v9d.add_argument("--seed", type=int, default=9001)
+
+    v9e = sub.add_parser("v9-train-encoder", help="Phase 9.1: Train ConceptEncoder E_theta (InfoNCE + VICReg + EMA Target)")
+    v9e.add_argument("--data", type=Path, default=Path("data_v9"))
+    v9e.add_argument("--out", type=Path, default=Path("runs/v9_concept_wm/seed-1"))
+    v9e.add_argument("--steps", type=int, default=2500)
+    v9e.add_argument("--batch", type=int, default=64)
+    v9e.add_argument("--lr", type=float, default=6e-4)
+    v9e.add_argument("--seed", type=int, default=1)
+
+    v9c = sub.add_parser("v9-train-core", help="Phase 9.2: Train PredictiveConceptCore W_theta (100% pure Next-Concept Flow-Matching + Slot Memory)")
+    v9c.add_argument("--data", type=Path, default=Path("data_v9"))
+    v9c.add_argument("--enc", type=Path, default=Path("runs/v9_concept_wm/seed-1/encoder.pt"))
+    v9c.add_argument("--out", type=Path, default=Path("runs/v9_concept_wm/seed-1"))
+    v9c.add_argument("--steps", type=int, default=3500)
+    v9c.add_argument("--batch", type=int, default=64)
+    v9c.add_argument("--lr", type=float, default=5e-4)
+    v9c.add_argument("--seed", type=int, default=1)
+
+    v9dec = sub.add_parser("v9-train-decoder", help="Phase 9.3: Train outer ConceptDecoder D_theta and evaluate end-to-end concept reasoning")
+    v9dec.add_argument("--data", type=Path, default=Path("data_v9"))
+    v9dec.add_argument("--enc", type=Path, default=Path("runs/v9_concept_wm/seed-1/encoder.pt"))
+    v9dec.add_argument("--core", type=Path, default=Path("runs/v9_concept_wm/seed-1/core.pt"))
+    v9dec.add_argument("--out", type=Path, default=Path("runs/v9_concept_wm/seed-1"))
+    v9dec.add_argument("--steps", type=int, default=3000)
+    v9dec.add_argument("--batch", type=int, default=64)
+    v9dec.add_argument("--lr", type=float, default=6e-4)
+    v9dec.add_argument("--noise", type=float, default=0.05)
+    v9dec.add_argument("--seed", type=int, default=1)
+
     args = p.parse_args()
 
     if args.cmd == "ablate":
@@ -682,6 +722,34 @@ def main() -> None:
             args.out.parent.mkdir(parents=True, exist_ok=True)
             args.out.write_text(json.dumps(rep, indent=2), encoding="utf-8")
         print(json.dumps(rep, indent=2), flush=True)
+
+    elif args.cmd == "v9-prepare-data":
+        rep = generate_v9_corpus(
+            args.out,
+            n_train_clusters=args.train_clusters,
+            n_test_clusters=args.test_clusters,
+            n_train_chains=args.train_chains,
+            n_test_chains=args.test_chains,
+            seed=args.seed,
+            overwrite_human=args.overwrite_human,
+        )
+        print(json.dumps(rep, indent=2, ensure_ascii=False), flush=True)
+
+    elif args.cmd == "v9-train-encoder":
+        train_v9_encoder(
+            args.data, args.out, steps=args.steps, batch_size=args.batch, lr=args.lr, seed=args.seed,
+        )
+
+    elif args.cmd == "v9-train-core":
+        train_v9_core(
+            args.data, args.enc, args.out, steps=args.steps, batch_size=args.batch, lr=args.lr, seed=args.seed,
+        )
+
+    elif args.cmd == "v9-train-decoder":
+        train_v9_decoder(
+            args.data, args.enc, args.core, args.out, steps=args.steps,
+            batch_size=args.batch, lr=args.lr, concept_noise_std=args.noise, seed=args.seed,
+        )
 
 
 if __name__ == "__main__":
