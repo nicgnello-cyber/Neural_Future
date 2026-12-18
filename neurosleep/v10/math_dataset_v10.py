@@ -26,7 +26,16 @@ from fractions import Fraction
 from typing import Any
 
 from neurosleep.v10.verifier_v10 import _fmt_fraction, solve_formal_oracle
-from neurosleep.v10.vocab_v10 import encode_example_v10, encode_prompt_v10
+from neurosleep.v10.vocab_v10 import (
+    END,
+    PAD,
+    PIPE,
+    TOKEN_TO_ID_V10,
+    decode_tokens_v10,
+    encode_example_v10,
+    encode_prompt_v10,
+)
+from neurosleep import tasks as _v7_tasks
 
 ALL_V10_MATH_TASKS: tuple[str, ...] = (
     "somma", "sottrai", "moltiplica", "dividi", "confronta",
@@ -35,6 +44,20 @@ ALL_V10_MATH_TASKS: tuple[str, ...] = (
     "fattoriale", "combina", "media", "mediana", "ipotenusa", "spazio", "velocita", "ohm",
     "logica",
 )
+
+# All 25 advanced algebra, set theory, sequence & formal logic tasks from v6/v7 (100% native IDs 0..116!)
+V7_EXTENDED_MATH_TASKS: tuple[str, ...] = (
+    "disequazione", "sistema", "decimale", "frazione", "valuta",
+    "espandi", "semplifica", "ordina", "sequenza",
+    "appartiene", "cardinalita", "unione", "intersezione", "differenza", "sottoinsieme",
+    "minimo", "massimo",
+    "deduci", "deduci_neg", "soddisfa", "tautologia",
+    "quantifica", "filtra", "sillogismo", "logica_smt",
+)
+
+ALL_V10_FULL_TASKS: tuple[str, ...] = ALL_V10_MATH_TASKS + V7_EXTENDED_MATH_TASKS
+_V7_EXTENDED_SET: frozenset[str] = frozenset(V7_EXTENDED_MATH_TASKS)
+_V7_TASK_CFG = _v7_tasks.TaskConfig(mode="cot")
 
 
 def _rand_ndigit(rng: random.Random, lo_d: int, hi_d: int) -> int:
@@ -45,47 +68,129 @@ def _rand_ndigit(rng: random.Random, lo_d: int, hi_d: int) -> int:
 
 
 def _add_cot(a: int, b: int) -> tuple[str, str]:
-    """Right-to-left reversed-digit column sum scratchpad (Shift-Pointer optimal up to 20+ digits!)."""
-    s = a + b
-    rev = str(s)[::-1]
-    return rev, str(s)
+    """Explicit column-by-column right-to-left addition with carry `r` (exact up to 16+ digits!)."""
+    sa, sb = str(a)[::-1], str(b)[::-1]
+    n = max(len(sa), len(sb))
+    carry = 0
+    steps: list[str] = []
+    for i in range(n):
+        da = int(sa[i]) if i < len(sa) else 0
+        db = int(sb[i]) if i < len(sb) else 0
+        tot = da + db + carry
+        out_d = tot % 10
+        new_c = tot // 10
+        lhs = f"{da} + {db} + {carry}" if carry else f"{da} + {db}"
+        steps.append(f"{lhs} = {out_d} r {new_c}" if new_c else f"{lhs} = {out_d}")
+        carry = new_c
+    if carry:
+        steps.append(f"r {carry}")
+    return " ; ".join(steps), str(a + b)
 
 
 def _sub_cot(a: int, b: int) -> tuple[str, str]:
-    if a >= b:
-        diff = a - b
-        return f"+ {str(diff)[::-1]}", str(diff)
-    diff = b - a
-    return f"- {str(diff)[::-1]}", f"-{diff}"
+    """Explicit sign + column-by-column right-to-left subtraction with borrow `r 1`."""
+    sign = "+" if a >= b else "-"
+    hi, lo = (a, b) if a >= b else (b, a)
+    sh, sl = str(hi)[::-1], str(lo)[::-1]
+    borrow = 0
+    steps: list[str] = [sign]
+    for i in range(len(sh)):
+        dh = int(sh[i])
+        dl = int(sl[i]) if i < len(sl) else 0
+        val = dh - dl - borrow
+        if val < 0:
+            val += 10
+            new_b = 1
+        else:
+            new_b = 0
+        lhs = f"{dh} - {dl} - {borrow}" if borrow else f"{dh} - {dl}"
+        steps.append(f"{lhs} = {val} r 1" if new_b else f"{lhs} = {val}")
+        borrow = new_b
+    diff = hi - lo
+    ans = str(diff) if sign == "+" or diff == 0 else f"-{diff}"
+    return " ; ".join(steps), ans
 
 
 def _mul_cot(a: int, b: int) -> tuple[str, str]:
-    """Compact partial-product scratchpad for exact neural multiplication."""
+    """Exact step-by-step multiplication: digit-by-digit for 1-digit `b`, running partial sums for multi-digit `b`."""
     prod = a * b
+    if a == 0 or b == 0:
+        return "0", "0"
     if b < 10:
-        return str(prod)[::-1], str(prod)
-    parts: list[str] = []
+        sa = str(a)[::-1]
+        carry = 0
+        steps: list[str] = []
+        for ch in sa:
+            d = int(ch)
+            tot = d * b + carry
+            out_d = tot % 10
+            new_c = tot // 10
+            lhs = f"{d} * {b} + {carry}" if carry else f"{d} * {b}"
+            steps.append(f"{lhs} = {out_d} r {new_c}" if new_c else f"{lhs} = {out_d}")
+            carry = new_c
+        if carry:
+            steps.append(f"r {carry}")
+        return " ; ".join(steps), str(prod)
+    steps = []
     acc = 0
     for pos, ch in enumerate(str(b)[::-1]):
         p = a * int(ch) * (10 ** pos)
-        acc += p
-        parts.append(str(p))
-    return " ; ".join(parts), str(prod)
+        new_acc = acc + p
+        if pos == 0:
+            steps.append(f"{p}")
+        else:
+            steps.append(f"{acc} + {p} = {new_acc}")
+        acc = new_acc
+    return " ; ".join(steps), str(prod)
 
 
 def _div_cot(a: int, b: int) -> tuple[str, str]:
+    """Explicit left-to-right long division showing `qd * b = prod ; rem - prod = new_rem` at every quotient digit!"""
     q, r = divmod(a, b)
     ans = str(q) if r == 0 else f"{q} , {r}"
-    return f"{b} * {q} = {b * q} ; {a} - {b * q} = {r}", ans
+    if a < b:
+        return f"{a} / {b} = 0 ; 0 * {b} = 0 ; {a} - 0 = {a}", ans
+    steps: list[str] = []
+    rem = 0
+    started = False
+    for ch in str(a):
+        rem = rem * 10 + int(ch)
+        if not started and rem < b:
+            continue
+        started = True
+        qd, new_rem = divmod(rem, b)
+        prod = qd * b
+        steps.append(f"{rem} / {b} = {qd} ; {qd} * {b} = {prod} ; {rem} - {prod} = {new_rem}")
+        rem = new_rem
+    return " ; ".join(steps), ans
+
+
+def _cmp_cot(a: int, b: int) -> tuple[str, str]:
+    """Digit-length-first comparison CoT (solves arbitrary-length integer comparisons at 100%!)."""
+    ans = ">" if a > b else ("<" if a < b else "=")
+    sa, sb = str(a), str(b)
+    if len(sa) != len(sb):
+        return f"{len(sa)} {ans} {len(sb)}", ans
+    for da, db in zip(sa, sb):
+        if da != db:
+            return f"{len(sa)} ~ {len(sb)} ; {da} {ans} {db}", ans
+    return f"{len(sa)} ~ {len(sb)} ; =", ans
 
 
 def sample_v10_math_example(
     rng: random.Random,
     task: str | None = None,
     max_digits: int = 6,
+    task_weights: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Sample one `(prompt, scratchpad, answer, task)` guaranteed exact by construction."""
-    t = task or rng.choice(ALL_V10_MATH_TASKS)
+    if task is not None:
+        t = task
+    elif task_weights:
+        w = [float(task_weights.get(k, 1.0)) for k in ALL_V10_MATH_TASKS]
+        t = rng.choices(ALL_V10_MATH_TASKS, weights=w, k=1)[0]
+    else:
+        t = rng.choice(ALL_V10_MATH_TASKS)
 
     if t == "somma":
         a = _rand_ndigit(rng, 1, max_digits)
@@ -119,15 +224,15 @@ def sample_v10_math_example(
         a = _rand_ndigit(rng, 1, max_digits)
         b = a if rng.random() < 0.15 else _rand_ndigit(rng, 1, max_digits)
         prompt = f"confronta {a} {b}"
-        ans = ">" if a > b else ("<" if a < b else "=")
-        cot = f"{a} {ans} {b}"
+        cot, ans = _cmp_cot(a, b)
 
     elif t == "modulo":
         b = rng.randint(2, 40)
         a = rng.randint(b, b * 40 + b - 1)
-        q, r = divmod(a, b)
+        _, r = divmod(a, b)
         prompt = f"modulo {a} {b}"
-        cot = f"dividi {a} {b} ; {q} , {r}"
+        div_cot, _ = _div_cot(a, b)
+        cot = div_cot
         ans = str(r)
 
     elif t == "ass":
@@ -477,3 +582,99 @@ def corrupt_answer_hard_negative(final_answer: str, rng: random.Random) -> str:
 
 def encode_v10_batch_item(ex: dict[str, Any]) -> tuple[list[int], int]:
     return encode_example_v10(ex["prompt"], ex["scratchpad"], ex["answer"])
+
+
+_ID_SI = TOKEN_TO_ID_V10["si"]
+_ID_NO = TOKEN_TO_ID_V10["no"]
+_ID_VERO = TOKEN_TO_ID_V10["vero"]
+_ID_FALSO = TOKEN_TO_ID_V10["falso"]
+_ID_LT = TOKEN_TO_ID_V10["<"]
+_ID_GT = TOKEN_TO_ID_V10[">"]
+_ID_INSODD = TOKEN_TO_ID_V10["insodd"]
+_ID_VUOTO = TOKEN_TO_ID_V10["vuoto"]
+
+
+def corrupt_ids_hard_negative(seq_ids: list[int], pfx_len: int, rng: random.Random) -> list[int]:
+    """Corrupt a single token inside the post-`|` final answer span of ANY of the 52 MathNet v10-Full tasks!"""
+    out = list(seq_ids)
+    end_idx = len(out) - 1 if (out and out[-1] == END) else len(out)
+    ans_start = pfx_len
+    for i in range(end_idx - 1, pfx_len - 1, -1):
+        if out[i] == PIPE:
+            ans_start = i + 1
+            break
+    if ans_start >= end_idx:
+        ans_start = pfx_len
+    span = list(range(ans_start, end_idx))
+    if not span:
+        return out
+
+    # 1. Flip boolean / inequality / verdict tokens if present in final answer
+    flips = {
+        _ID_SI: _ID_NO, _ID_NO: _ID_SI,
+        _ID_VERO: _ID_FALSO, _ID_FALSO: _ID_VERO,
+        _ID_LT: _ID_GT, _ID_GT: _ID_LT,
+        _ID_INSODD: _ID_SI, _ID_VUOTO: 0,
+    }
+    flip_idxs = [i for i in span if out[i] in flips]
+    if flip_idxs:
+        idx = rng.choice(flip_idxs)
+        out[idx] = flips[out[idx]]
+        return out
+
+    # 2. Mutate one digit in the final answer by a non-zero offset (hard single-digit negative!)
+    dig_idxs = [i for i in span if 0 <= out[i] <= 9]
+    if dig_idxs:
+        idx = rng.choice(dig_idxs)
+        out[idx] = (out[idx] + rng.randint(1, 9)) % 10
+        return out
+
+    # 3. Fallback: change the last token of the answer
+    idx = span[-1]
+    out[idx] = (out[idx] + 1) % 10
+    return out
+
+
+def sample_v10_full_batch_item(
+    rng: random.Random,
+    task: str | None = None,
+    max_digits: int = 6,
+    task_weights: dict[str, float] | None = None,
+    split: str = "train",
+) -> dict[str, Any]:
+    """Unified sampler across ALL 52 MathNet v10-Full tasks (27 v10 + 25 v6/v7 advanced math/sets/FOL!).
+
+    Returns `{task, seq_ids, pfx_len, prompt_ids, prompt_str, answer_str, is_v7}` guaranteed 100% valid IDs `0..129`.
+    """
+    if task is not None:
+        t = task
+    elif task_weights:
+        w = [float(task_weights.get(k, 1.0)) for k in ALL_V10_FULL_TASKS]
+        t = rng.choices(ALL_V10_FULL_TASKS, weights=w, k=1)[0]
+    else:
+        t = rng.choice(ALL_V10_FULL_TASKS)
+
+    if t in _V7_EXTENDED_SET:
+        p_ids, a_ids = _v7_tasks.make_example(t, rng, _V7_TASK_CFG, split=split)
+        seq_ids = p_ids + a_ids
+        return dict(
+            task=t,
+            seq_ids=seq_ids,
+            pfx_len=len(p_ids),
+            prompt_ids=p_ids,
+            prompt_str=decode_tokens_v10(p_ids, show_work=True),
+            answer_str=decode_tokens_v10(a_ids, show_work=False),
+            is_v7=True,
+        )
+
+    ex = sample_v10_math_example(rng, task=t, max_digits=max_digits)
+    seq_ids, pfx_len = encode_v10_batch_item(ex)
+    return dict(
+        task=t,
+        seq_ids=seq_ids,
+        pfx_len=pfx_len,
+        prompt_ids=seq_ids[:pfx_len],
+        prompt_str=ex["prompt"],
+        answer_str=ex["answer"],
+        is_v7=False,
+    )

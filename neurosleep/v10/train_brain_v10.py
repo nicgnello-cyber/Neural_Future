@@ -19,6 +19,7 @@ Implements every v10 breakthrough cleanly within 4 GB VRAM (`bfloat16`):
 """
 from __future__ import annotations
 
+import argparse
 import copy
 import json
 import math
@@ -324,9 +325,17 @@ def train_v10_encoder(
                 pe.data.mul_(0.992).add_(po.data, alpha=0.008)
 
         if step % 300 == 0 or step == steps:
-            curve.append(dict(step=step, loss=round(float(loss.item()), 4), rec=round(float(rec_loss.item()), 4),
-                              erank=round(met["erank"], 1), role_cos=round(met.get("role_cos", 0.0), 3),
-                              seconds=round(time.perf_counter() - t0, 1)))
+            el = time.perf_counter() - t0
+            row = dict(
+                step=step, loss=round(float(loss.item()), 4), rec=round(float(rec_loss.item()), 4),
+                erank=round(met["erank"], 1), role_cos=round(met.get("role_cos", 0.0), 3),
+                seconds=round(el, 1),
+            )
+            curve.append(row)
+            print(f"[Brain v10 Enc] step {step}/{steps} loss={row['loss']:.4f} rec={row['rec']:.4f} "
+                  f"erank={row['erank']:.1f} role_cos={row['role_cos']:.3f} ({el:.0f}s)", flush=True)
+        if step % 1000 == 0 and step < steps:
+            torch.save(dict(cfg=cfg.to_dict(), encoder=enc.state_dict(), ema_encoder=ema_enc.state_dict(), decoder=dec.state_dict(), step=step), out_dir / "encoder_v10.pt")
 
     torch.save(dict(cfg=cfg.to_dict(), encoder=enc.state_dict(), ema_encoder=ema_enc.state_dict(), decoder=dec.state_dict()), out_dir / "encoder_v10.pt")
     rep = dict(phase="v10_encoder", steps=steps, cfg=cfg.to_dict(), curve=curve, train_seconds=round(time.perf_counter() - t0, 1))
@@ -420,18 +429,33 @@ def train_v10_core(
         torch.nn.utils.clip_grad_norm_(core.parameters(), 1.0)
         opt.step()
 
-        if step % 500 == 0 or step == steps:
-            curve.append(dict(step=step, loss=round(float(loss.item()), 4), dir_cos=round(met["dir_cos"], 3),
-                              ver_acc=round(met["ver_acc"], 3), span_cos=round(smet["span_cos"], 3),
-                              seconds=round(time.perf_counter() - t0, 1)))
+        if step % 250 == 0 or step == steps:
+            el = time.perf_counter() - t0
+            row = dict(
+                step=step, loss=round(float(loss.item()), 4), dir_cos=round(met["dir_cos"], 3),
+                ver_acc=round(met["ver_acc"], 3), span_cos=round(smet["span_cos"], 3),
+                seconds=round(el, 1),
+            )
+            curve.append(row)
+            print(f"[Brain v10 Core] step {step}/{steps} loss={row['loss']:.4f} dir_cos={row['dir_cos']:.3f} "
+                  f"ver_acc={row['ver_acc']:.3f} span_cos={row['span_cos']:.3f} ({el:.0f}s)", flush=True)
+        if step % 1000 == 0 and step < steps:
+            torch.save(dict(cfg=cfg.to_dict(), core=core.state_dict(), step=step), out_dir / "core_v10.pt")
 
-    # Quick Calibration Evaluation (AUROC & ECE on held-out test positives vs hard negatives + INCERTO OOD!)
+    # Stratified Calibration Evaluation across ALL 6 modes (positives vs semantic hard negatives + INCERTO OOD!)
     core.eval()
     confs, labels = [], []
+    by_mode_te: dict[str, list[dict[str, Any]]] = {}
+    for ch in te_ch:
+        if len(ch["steps"]) >= 2:
+            by_mode_te.setdefault(ch.get("mode", "RAGIONAMENTO"), []).append(ch)
+    eval_pool: list[dict[str, Any]] = []
+    for m_name in V10_MODES:
+        eval_pool.extend(by_mode_te.get(m_name, [])[:35])
+    if not eval_pool:
+        eval_pool = [c for c in te_ch[:48] if len(c["steps"]) >= 2]
     with torch.no_grad():
-        for ch in te_ch[:min(48, len(te_ch))]:
-            if len(ch["steps"]) < 2:
-                continue
+        for ch in eval_pool:
             z_s = _encode_texts_v10(ema_enc, tok, ch["steps"], dev).to(dev)
             h_last = core.encode_context(z_s[:-1].unsqueeze(0), causal=True)[:, -1]
             c_pos = float(torch.sigmoid(core.verify_logit(h_last, z_s[-1].unsqueeze(0))).item())
@@ -439,12 +463,14 @@ def train_v10_core(
             confs.append(c_pos)
             labels.append(0 if is_ood else 1)
 
-            hn_t = make_hard_negative_answer(ch, rng, other_chains=te_ch[:32])
+            hn_t = make_hard_negative_answer(ch, rng, other_chains=eval_pool[:32])
             z_hn = _encode_texts_v10(ema_enc, tok, [hn_t], dev).to(dev)
             c_neg = float(torch.sigmoid(core.verify_logit(h_last, z_hn)).item())
             confs.append(c_neg)
             labels.append(0)
     cal = compute_calibration_metrics(confs, labels)
+    print(f"  -> [Brain v10 Core CAL] AUROC={cal['auroc']:.3f} ECE={cal['ece']:.3f} "
+          f"pos={cal['mean_conf_pos']:.3f} neg={cal['mean_conf_neg']:.3f} (n={cal['n']})", flush=True)
 
     torch.save(dict(cfg=cfg.to_dict(), core=core.state_dict()), out_dir / "core_v10.pt")
     rep = dict(phase="v10_core", steps=steps, calibration=cal, curve=curve, train_seconds=round(time.perf_counter() - t0, 1))
@@ -513,26 +539,36 @@ def train_v10_decoder(
                 lp = dec.log_probs(z_fp, x_d, m_t, word_embs=w_e, word_mask=w_m, is_num_mask=n_m)
             else:
                 batch = sampler.sample_batch(rng, min(batch_size, len(tr_ch)))
-                # Predict final concept from frozen Core (50%) or gold EMA target (50%)!
+                # Predict final concept from frozen Core (50%) or gold EMA target (50%) — fully batched on GPU!
                 use_core = (step % 2 == 0)
-                c_tgts: list[torch.Tensor] = []
                 ctxs: list[list[str]] = []
                 txts: list[str] = []
                 m_ids: list[int] = []
+                for ch in batch:
+                    sl = ch["steps"]
+                    ctxs.append(sl[:-1] if len(sl) >= 2 else [sl[0]])
+                    txts.append(sl[-1])
+                    m_ids.append(int(ch.get("mode_id", MODE_TO_ID["RAGIONAMENTO"])))
                 with torch.no_grad():
-                    for ch in batch:
-                        sl = ch["steps"]
-                        ctxs.append(sl[:-1] if len(sl) >= 2 else [sl[0]])
-                        txts.append(sl[-1])
-                        m_ids.append(int(ch.get("mode_id", MODE_TO_ID["RAGIONAMENTO"])))
-                        if use_core and len(sl) >= 2:
-                            z_in = _encode_texts_v10(ema_enc, tok, sl[:-1], dev).unsqueeze(0).to(dev)
-                            h_l = core_frz.encode_context(z_in, causal=True)[:, -1]
-                            c_tgts.append(core_frz.predict_direct(h_l).squeeze(0))
-                        else:
-                            z_t = _encode_texts_v10(ema_enc, tok, [sl[-1]], dev).squeeze(0).to(dev)
-                            c_tgts.append(z_t)
-                c_b = torch.stack(c_tgts, dim=0)
+                    if use_core:
+                        flat_ctx: list[str] = []
+                        spans: list[tuple[int, int]] = []
+                        for c_list in ctxs:
+                            s0 = len(flat_ctx)
+                            flat_ctx.extend(c_list)
+                            spans.append((s0, len(flat_ctx)))
+                        all_z = _encode_texts_v10(ema_enc, tok, flat_ctx, dev, batch_size=128).to(dev)
+                        max_l = max(b - a for a, b in spans)
+                        c_pad = torch.zeros((len(batch), max_l, cfg.n_concept_slots, cfg.concept_dim), dtype=torch.float32, device=dev)
+                        last_idx = torch.zeros(len(batch), dtype=torch.long, device=dev)
+                        for bi, (a, b) in enumerate(spans):
+                            c_pad[bi, :b - a] = all_z[a:b]
+                            last_idx[bi] = (b - a) - 1
+                        h_all = core_frz.encode_context(c_pad, causal=True)
+                        h_l = h_all[torch.arange(len(batch), device=dev), last_idx]
+                        c_b = core_frz.predict_direct(h_l)
+                    else:
+                        c_b = _encode_texts_v10(ema_enc, tok, txts, dev, batch_size=128).to(dev)
                 m_t = torch.tensor(m_ids, dtype=torch.long, device=dev)
                 banks, w_e, w_m, n_m = _make_copy_bank_v2_batch(ema_enc, tok, ctxs, dev)
                 seqs = [encode_target_with_copy_bank_v2(t, b, tok, start_tok=BOS_TXT) for t, b in zip(txts, banks)]
@@ -548,7 +584,16 @@ def train_v10_decoder(
         opt.step()
 
         if step % 300 == 0 or step == steps:
-            curve.append(dict(step=step, loss=round(float(loss.item()), 4), seconds=round(time.perf_counter() - t0, 1)))
+            el = time.perf_counter() - t0
+            row = dict(step=step, loss=round(float(loss.item()), 4), seconds=round(el, 1))
+            curve.append(row)
+            print(f"[Brain v10 Dec] step {step}/{steps} loss={row['loss']:.4f} ({el:.0f}s)", flush=True)
+        if step % 1000 == 0 and step < steps:
+            wm_tmp = ConceptWorldModelV10(cfg)
+            wm_tmp.encoder.load_state_dict(enc_payload["ema_encoder"])
+            wm_tmp.core.load_state_dict(core_payload["core"])
+            wm_tmp.decoder.load_state_dict(dec.state_dict())
+            torch.save(dict(cfg=cfg.to_dict(), world_model=wm_tmp.state_dict(), step=step), out_dir / "world_model_v10.pt")
 
     wm = ConceptWorldModelV10(cfg)
     wm.encoder.load_state_dict(enc_payload["ema_encoder"])
@@ -558,3 +603,28 @@ def train_v10_decoder(
     rep = dict(phase="v10_decoder", steps=steps, curve=curve, train_seconds=round(time.perf_counter() - t0, 1))
     (out_dir / "decoder_v10_report.json").write_text(json.dumps(rep, indent=2, ensure_ascii=False), encoding="utf-8")
     return rep
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Train NeuroSleep v10 ConceptBrain (Phase 10.1 Enc -> 10.2 Core -> 10.3 Dec)")
+    ap.add_argument("--data", type=Path, default=Path("data_v10"))
+    ap.add_argument("--out", type=Path, default=Path("runs/v10_brain/seed-1"))
+    ap.add_argument("--phase", choices=("enc", "core", "dec", "all"), default="all")
+    ap.add_argument("--enc-steps", type=int, default=4500)
+    ap.add_argument("--core-steps", type=int, default=5500)
+    ap.add_argument("--dec-steps", type=int, default=3600)
+    ap.add_argument("--batch-size", type=int, default=48)
+    ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--device", type=str, default=None)
+    args = ap.parse_args()
+
+    if args.phase in ("enc", "all"):
+        train_v10_encoder(args.data, args.out, steps=args.enc_steps, batch_size=args.batch_size, seed=args.seed, device=args.device)
+    if args.phase in ("core", "all"):
+        train_v10_core(args.data, args.out / "encoder_v10.pt", args.out, steps=args.core_steps, batch_size=args.batch_size, seed=args.seed, device=args.device)
+    if args.phase in ("dec", "all"):
+        train_v10_decoder(args.data, args.out / "encoder_v10.pt", args.out / "core_v10.pt", args.out, steps=args.dec_steps, batch_size=args.batch_size, seed=args.seed, device=args.device)
+
+
+if __name__ == "__main__":
+    main()

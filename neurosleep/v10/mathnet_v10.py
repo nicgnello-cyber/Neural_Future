@@ -32,7 +32,7 @@ from neurosleep.models import (
     build_attention_bias,
 )
 from neurosleep.v9.model import vicreg_regularization
-from neurosleep.v10.vocab_v10 import END, EQ, PAD, VOCAB_SIZE_V10
+from neurosleep.v10.vocab_v10 import END, EQ, PAD, PIPE, VOCAB_SIZE_V10
 
 
 @dataclass
@@ -190,12 +190,21 @@ class MathNetV10(nn.Module):
         x: torch.Tensor,
         prefix_lens: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Pool mean hidden representation strictly over prompt `[0, p)` and answer `[p, end)` separately."""
+        """Pool mean hidden representation over prompt `[0, p)` and final answer span (after `|` if present!)."""
         B, T, _ = h_norm.shape
         pos = torch.arange(T, device=h_norm.device)[None, :]
         not_pad = x != PAD
         p_mask = (pos < prefix_lens[:, None]) & not_pad
-        a_mask = (pos >= prefix_lens[:, None]) & not_pad
+        a_full = (pos >= prefix_lens[:, None]) & not_pad
+
+        # Focus `h_answer` strictly on the final answer tokens AFTER `|` (PIPE) when present so a single
+        # wrong digit in the final answer is NOT diluted across 30+ identical scratchpad tokens!
+        is_pipe = (x == PIPE) & (pos >= prefix_lens[:, None])
+        has_pipe = is_pipe.any(dim=1)
+        pipe_idx = torch.where(is_pipe, pos, torch.full_like(pos, -1)).max(dim=1).values  # (B,)
+        post_pipe = (pos > pipe_idx[:, None]) & not_pad & has_pipe[:, None]
+        use_post = post_pipe.any(dim=1, keepdim=True)
+        a_mask = torch.where(use_post, post_pipe, a_full)
 
         hf = h_norm.float()
         p_denom = p_mask.sum(dim=1, keepdim=True).clamp_min(1).float()

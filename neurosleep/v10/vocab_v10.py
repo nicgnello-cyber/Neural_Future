@@ -39,18 +39,29 @@ ID_TO_TOKEN_V10: tuple[str, ...] = BASE_ID_TO_TOKEN + V10_EXTRA_TOKENS
 TOKEN_TO_ID_V10: dict[str, int] = {tok: idx for idx, tok in enumerate(ID_TO_TOKEN_V10)}
 VOCAB_SIZE_V10: int = len(ID_TO_TOKEN_V10)
 
-# Tokenize multi-letter identifiers, individual ASCII digits 0..9, or single symbolic characters
-_SYM_V10_RE = re.compile(r"[0-9]|[a-zA-Z_][a-zA-Z0-9_]*|[^\s]")
+# Tokenize multi-digit numbers (so adjacent space-separated numbers never glue together!), identifiers, or symbols
+_SYM_V10_RE = re.compile(r"[0-9]+|[a-zA-Z_][a-zA-Z0-9_]*|[^\s]")
 
 
 def encode_text_v10(text: str, append_eq: bool = False, append_end: bool = False) -> list[int]:
-    """Encode a canonical v10 symbolic math string with strictly atomic ASCII digits `0..9`."""
+    """Encode a canonical v10 symbolic math string with strictly atomic ASCII digits `0..9`.
+
+    Automatically inserts `SEP` (`,`) between two adjacent whitespace-separated numbers
+    (e.g. `somma 5073 95` -> `[somma, 5, 0, 7, 3, ',', 9, 5]`) so multi-argument commands
+    NEVER lose their operand boundary!
+    """
     raw = text.strip().lower().replace("**", "^")
     ids: list[int] = []
+    prev_was_num = False
     for m in _SYM_V10_RE.findall(raw):
-        if len(m) == 1 and "0" <= m <= "9":
-            ids.append(int(m))
+        if m[0].isdigit():
+            if prev_was_num:
+                ids.append(SEP)
+            for ch in m:
+                ids.append(int(ch))
+            prev_was_num = True
             continue
+        prev_was_num = False
         if m in TOKEN_TO_ID_V10:
             ids.append(TOKEN_TO_ID_V10[m])
             continue

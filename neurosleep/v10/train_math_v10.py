@@ -6,6 +6,7 @@ NEVER during inference!
 """
 from __future__ import annotations
 
+import argparse
 import copy
 import json
 import math
@@ -18,10 +19,14 @@ import torch
 import torch.nn.functional as F
 
 from neurosleep.v10.math_dataset_v10 import (
+    ALL_V10_FULL_TASKS,
     ALL_V10_MATH_TASKS,
+    V7_EXTENDED_MATH_TASKS,
     corrupt_answer_hard_negative,
+    corrupt_ids_hard_negative,
     encode_v10_batch_item,
     sample_equivalent_pair_v10,
+    sample_v10_full_batch_item,
     sample_v10_math_example,
 )
 from neurosleep.v10.mathnet_v10 import MathNetV10, MathNetV10Config
@@ -57,12 +62,14 @@ def evaluate_mathnet_v10(
     n_per_task: int = 8,
     max_digits: int = 5,
     best_of_n: int = 1,
+    full_52: bool = False,
     seed: int = 1099,
 ) -> dict[str, Any]:
-    """Strict held-out evaluation across ALL 27 MathNet v10 task families + Verifier AUROC/ECE!"""
+    """Strict held-out evaluation across ALL 27 (or ALL 52 full v7+v10!) MathNet v10 task families + Verifier AUROC/ECE!"""
     was_training = model.training
     model.eval()
     rng = random.Random(seed)
+    tasks_eval = ALL_V10_FULL_TASKS if full_52 else ALL_V10_MATH_TASKS
     by_task: dict[str, float] = {}
     tot_hits = 0
     tot_n = 0
@@ -70,38 +77,37 @@ def evaluate_mathnet_v10(
     ver_labels: list[int] = []
     samples: list[dict[str, Any]] = []
 
-    for task in ALL_V10_MATH_TASKS:
+    for task in tasks_eval:
         hits = 0
         for j in range(n_per_task):
-            ex = sample_v10_math_example(rng, task=task, max_digits=max_digits)
-            p_ids = encode_prompt_v10(ex["prompt"])
+            item = sample_v10_full_batch_item(rng, task=task, max_digits=max_digits, split="test")
+            p_ids = item["prompt_ids"]
             gen_ids, conf = model.generate_verified(
-                p_ids, max_new=96, best_of_n=best_of_n, device=device,
+                p_ids, max_new=160 if full_52 else 128, best_of_n=best_of_n, device=device,
             )
             pred = decode_tokens_v10(gen_ids, show_work=False)
-            if task == "logica":
-                ok = pred.strip().lower() == ex["answer"].strip().lower()
+            if item["is_v7"] or task == "logica":
+                ok = pred.strip().lower() == item["answer_str"].strip().lower()
             else:
-                ok = verify_formal_answer(ex["prompt"], pred).ok
+                ok = verify_formal_answer(item["prompt_str"], pred).ok
             hits += int(ok)
             tot_hits += int(ok)
             tot_n += 1
             ver_confs.append(conf)
             ver_labels.append(int(ok))
 
-            # Also evaluate verifier on a guaranteed wrong hard negative to measure calibration cleanly!
-            wrong_ans = corrupt_answer_hard_negative(ex["answer"], rng)
-            w_ids, w_pfx = encode_example_v10(ex["prompt"], ex["scratchpad"], wrong_ans)
+            # Also evaluate verifier on a guaranteed wrong single-token hard negative!
+            w_ids = corrupt_ids_hard_negative(item["seq_ids"], item["pfx_len"], rng)
             w_conf = float(model.verify_sequence(
                 torch.tensor([w_ids], dtype=torch.long, device=device),
-                prefix_lens=torch.tensor([w_pfx], dtype=torch.long, device=device),
+                prefix_lens=torch.tensor([item["pfx_len"]], dtype=torch.long, device=device),
             )[0].item())
             ver_confs.append(w_conf)
             ver_labels.append(0)
 
             if j == 0:
                 samples.append(dict(
-                    task=task, prompt=ex["prompt"], expected=ex["answer"],
+                    task=task, prompt=item["prompt_str"], expected=item["answer_str"],
                     predicted=pred, conf=round(conf, 3), wrong_conf=round(w_conf, 3), ok=ok,
                 ))
         by_task[task] = round(hits / max(n_per_task, 1), 4)
@@ -111,21 +117,56 @@ def evaluate_mathnet_v10(
     return dict(
         overall_acc=round(tot_hits / max(tot_n, 1), 4),
         n_eval=tot_n,
+        n_tasks=len(tasks_eval),
         by_task=by_task,
         verifier_calibration=cal,
         samples=samples,
     )
 
 
+ARITH_FOCUS_WEIGHTS: dict[str, float] = {
+    "somma": 4.5,
+    "sottrai": 4.5,
+    "moltiplica": 4.5,
+    "dividi": 4.5,
+    "confronta": 3.0,
+    "modulo": 3.5,
+    "verifica": 2.0,
+    "risolvi": 2.0,
+    "calcola": 2.0,
+    "media": 1.5,
+    "spazio": 1.5,
+    "ohm": 1.5,
+}
+
+
+FULL_52_WEIGHTS: dict[str, float] = {
+    **{k: 3.5 for k in V7_EXTENDED_MATH_TASKS},
+    "dividi": 4.5,
+    "modulo": 2.0,
+    "mcd": 2.0,
+    "calcola": 1.5,
+    "risolvi": 1.5,
+    "velocita": 1.5,
+}
+
+
 def train_mathnet_v10(
     out_dir: Path,
-    steps: int = 8000,
+    steps: int = 10000,
     batch_size: int = 48,
     lr: float = 4.5e-4,
     max_digits: int = 6,
     jepa_weight: float = 0.15,
     eq_weight: float = 0.10,
     ver_weight: float = 0.25,
+    save_every: int = 1000,
+    eval_every: int = 2000,
+    log_every: int = 200,
+    resume_from: Path | None = None,
+    reset_opt: bool = False,
+    focus_arithmetic: bool = False,
+    full_52: bool = False,
     cfg_overrides: dict[str, Any] | None = None,
     seed: int = 1,
     device: str | None = None,
@@ -141,34 +182,70 @@ def train_mathnet_v10(
     cfg_kw: dict[str, Any] = {}
     if cfg_overrides:
         cfg_kw.update(cfg_overrides)
-    cfg = MathNetV10Config(**cfg_kw)
-    model = MathNetV10(cfg).to(dev)
-    ema_model = copy.deepcopy(model).eval().requires_grad_(False)
-    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.02, betas=(0.9, 0.98))
+    start_step = 0
+    if resume_from is not None and resume_from.exists():
+        pl = torch.load(resume_from, map_location="cpu", weights_only=False)
+        cfg = MathNetV10Config(**pl["cfg"])
+        model = MathNetV10(cfg).to(dev)
+        model.load_state_dict(pl["model"])
+        ema_model = copy.deepcopy(model).eval().requires_grad_(False)
+        if "ema_model" in pl:
+            ema_model.load_state_dict(pl["ema_model"])
+        opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.02, betas=(0.9, 0.98))
+        if not reset_opt and "opt" in pl:
+            opt.load_state_dict(pl["opt"])
+            start_step = int(pl.get("step", pl.get("steps", 0)))
+        else:
+            start_step = 0
+        print(f"[MathNet v10] Loaded {resume_from} (reset_opt={reset_opt}, start_step={start_step}/{steps})", flush=True)
+    else:
+        cfg = MathNetV10Config(**cfg_kw)
+        model = MathNetV10(cfg).to(dev)
+        ema_model = copy.deepcopy(model).eval().requires_grad_(False)
+        opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.02, betas=(0.9, 0.98))
 
-    rng = random.Random(seed + 10100)
+    model.causal_gru.flatten_parameters()
+    ema_model.causal_gru.flatten_parameters()
+    rng = random.Random(seed + 10100 + start_step)
     warmup = max(200, steps // 12)
     t0 = time.perf_counter()
     curve: list[dict[str, float]] = []
     n_params = sum(p.numel() for p in model.parameters())
+    n_tasks_active = len(ALL_V10_FULL_TASKS) if full_52 else len(ALL_V10_MATH_TASKS)
     print(f"[MathNet v10 DENSE s={seed}] params={n_params:,} width={cfg.width} loops={cfg.core_loops} "
-          f"tasks={len(ALL_V10_MATH_TASKS)} steps={steps} bs={batch_size}", flush=True)
+          f"tasks={n_tasks_active} steps={start_step}->{steps} bs={batch_size} dev={dev}", flush=True)
 
+    last_eq_cos = 0.0
+    last_ver_acc = 0.0
     model.train()
-    for step in range(1, steps + 1):
+    for step in range(start_step + 1, steps + 1):
         cur_lr = _cosine_lr(step, steps, lr, warmup)
         for g in opt.param_groups:
             g["lr"] = cur_lr
 
-        # Progressive digit curriculum (1..3 digits early -> full max_digits after 35% of training)
-        cur_digits = 2 if step < steps * 0.15 else (4 if step < steps * 0.35 else max_digits)
-        exs = [sample_v10_math_example(rng, max_digits=cur_digits) for _ in range(batch_size)]
+        # Progressive digit curriculum (skip early 2-digit warmup when resuming for mastery/full-52!)
+        if full_52 or focus_arithmetic:
+            cur_digits = 4 if step < steps * 0.15 else max_digits
+        else:
+            cur_digits = 2 if step < steps * 0.15 else (4 if step < steps * 0.35 else max_digits)
+
         seqs: list[list[int]] = []
         pfxs: list[int] = []
-        for ex in exs:
-            s, p = encode_v10_batch_item(ex)
-            seqs.append(s)
-            pfxs.append(p)
+        if full_52:
+            items = [
+                sample_v10_full_batch_item(rng, max_digits=cur_digits, task_weights=FULL_52_WEIGHTS, split="train")
+                for _ in range(batch_size)
+            ]
+            for it in items:
+                seqs.append(it["seq_ids"])
+                pfxs.append(it["pfx_len"])
+        else:
+            t_weights = ARITH_FOCUS_WEIGHTS if focus_arithmetic else None
+            exs = [sample_v10_math_example(rng, max_digits=cur_digits, task_weights=t_weights) for _ in range(batch_size)]
+            for ex in exs:
+                s, p = encode_v10_batch_item(ex)
+                seqs.append(s)
+                pfxs.append(p)
 
         x_in = _pad_seqs([s[:-1] for s in seqs], dev)
         y_tgt = _pad_seqs([s[1:] for s in seqs], dev)
@@ -196,39 +273,43 @@ def train_mathnet_v10(
 
             total_loss = ce_loss + jepa_weight * jepa_loss
 
-            # 2. Calibrated Internal Outcome Verifier (exact positives vs single-digit/sign hard negatives!)
-            ver_acc_v = 0.0
+            # 2. Calibrated Internal Outcome Verifier (exact positives vs single-token hard negatives!)
             if do_ver:
                 half = max(2, batch_size // 2)
                 neg_seqs: list[list[int]] = []
                 neg_pfxs: list[int] = []
-                for ex in exs[:half]:
-                    w_ans = corrupt_answer_hard_negative(ex["answer"], rng)
-                    ns, npfx = encode_example_v10(ex["prompt"], ex["scratchpad"], w_ans)
+                for s_orig, p_orig in zip(seqs[:half], pfxs[:half]):
+                    ns = corrupt_ids_hard_negative(s_orig, p_orig, rng)
                     neg_seqs.append(ns[:-1])
-                    neg_pfxs.append(npfx)
+                    neg_pfxs.append(p_orig)
                 xn = _pad_seqs(neg_seqs, dev)
                 pn = torch.tensor(neg_pfxs, dtype=torch.long, device=dev)
-                hn_neg, _ = model.forward_hidden(xn, prefix_lens=pn)
-                hp_neg, ha_neg = model.pool_prompt_and_answer(hn_neg, xn, pn)
-
-                pos_logits = model.score_verification(h_p[:half].detach(), h_a[:half].detach())
-                neg_logits = model.score_verification(hp_neg.detach(), ha_neg.detach())
+                if focus_arithmetic or full_52:
+                    # Allow soft end-to-end gradient into backbone so post-| verification representation sharpens!
+                    hn_neg, _ = model.forward_hidden(xn, prefix_lens=pn)
+                    hp_neg, ha_neg = model.pool_prompt_and_answer(hn_neg, xn, pn)
+                    pos_logits = model.score_verification(h_p[:half], h_a[:half])
+                    neg_logits = model.score_verification(hp_neg, ha_neg)
+                else:
+                    with torch.no_grad():
+                        hn_neg, _ = model.forward_hidden(xn, prefix_lens=pn)
+                        hp_neg, ha_neg = model.pool_prompt_and_answer(hn_neg, xn, pn)
+                    pos_logits = model.score_verification(h_p[:half].detach(), h_a[:half].detach())
+                    neg_logits = model.score_verification(hp_neg, ha_neg)
                 v_logits = torch.cat((pos_logits, neg_logits), dim=0)
                 v_labels = torch.cat((torch.ones_like(pos_logits), torch.zeros_like(neg_logits)), dim=0)
                 ver_loss = F.binary_cross_entropy_with_logits(v_logits, v_labels)
-                ver_acc_v = float(((v_logits > 0.0).float() == v_labels).float().mean().item())
+                last_ver_acc = float(((v_logits > 0.0).float() == v_labels).float().mean().item())
                 total_loss = total_loss + ver_weight * ver_loss
 
             # 3. Algebraic-Equivalence Math-JEPA (`a+b <-> b+a`, `2x+4=10 <-> x+2=5`)
-            eq_cos_v = 0.0
             if do_eq:
                 n_eq = min(24, batch_size)
                 pairs = [sample_equivalent_pair_v10(rng) for _ in range(n_eq)]
                 xa = _pad_seqs([p[0] for p in pairs], dev)
                 xb = _pad_seqs([p[1] for p in pairs], dev)
                 eq_loss, eq_met = model.algebraic_equivalence_loss(xa, xb, ema_model)
-                eq_cos_v = eq_met["eq_cos"]
+                last_eq_cos = eq_met["eq_cos"]
                 total_loss = total_loss + eq_weight * eq_loss
 
         total_loss.backward()
@@ -236,24 +317,49 @@ def train_mathnet_v10(
         opt.step()
         _ema_update(ema_model, model, tau=0.994)
 
-        if step % 400 == 0 or step == steps:
+        if step % log_every == 0 or step == steps:
             el = time.perf_counter() - t0
             row = dict(
-                step=step, ce=round(float(ce_loss.item()), 4),
+                step=step, cur_digits=cur_digits,
+                ce=round(float(ce_loss.item()), 4),
                 jepa_cos=round(j_met["jepa_cos"], 3),
-                eq_cos=round(eq_cos_v, 3),
-                ver_acc=round(ver_acc_v, 3),
+                eq_cos=round(last_eq_cos, 3),
+                ver_acc=round(last_ver_acc, 3),
+                lr=round(cur_lr, 6),
                 seconds=round(el, 1),
             )
             curve.append(row)
-            print(f"[MathNet v10] step {step}/{steps} ce={row['ce']:.4f} jepa_cos={row['jepa_cos']:.3f} "
+            print(f"[MathNet v10] step {step}/{steps} (d={cur_digits}) ce={row['ce']:.4f} jepa_cos={row['jepa_cos']:.3f} "
                   f"eq_cos={row['eq_cos']:.3f} ver_acc={row['ver_acc']:.3f} ({el:.0f}s)", flush=True)
 
-    eval_rep = evaluate_mathnet_v10(model, dev, n_per_task=max(2, min(8, steps // 100 + 2)), max_digits=max_digits)
+        if eval_every > 0 and step % eval_every == 0 and step < steps:
+            mid_ev = evaluate_mathnet_v10(
+                model, dev, n_per_task=3 if full_52 else 4, max_digits=cur_digits, full_52=full_52, seed=1099 + step,
+            )
+            print(f"  -> [MID EVAL @{step}] acc={mid_ev['overall_acc']:.3f} ({mid_ev['n_tasks']} tasks) "
+                  f"AUROC={mid_ev['verifier_calibration']['auroc']:.3f} "
+                  f"ECE={mid_ev['verifier_calibration']['ece']:.3f}", flush=True)
+
+        if save_every > 0 and step % save_every == 0 and step < steps:
+            torch.save(dict(
+                cfg=cfg.to_dict(), model=model.state_dict(), ema_model=ema_model.state_dict(),
+                opt=opt.state_dict(), step=step, steps=steps, seed=seed,
+            ), out_dir / "mathnet_v10.pt")
+            (out_dir / "mathnet_v10_progress.json").write_text(
+                json.dumps(dict(step=step, steps=steps, curve=curve), indent=2), encoding="utf-8",
+            )
+
+    eval_rep = evaluate_mathnet_v10(
+        model, dev, n_per_task=max(2, min(6 if full_52 else 8, steps // 100 + 2)),
+        max_digits=max_digits, full_52=full_52,
+    )
     print(f"  -> [MathNet v10 EVAL] overall_acc={eval_rep['overall_acc']:.3f} "
           f"AUROC={eval_rep['verifier_calibration']['auroc']:.3f} ECE={eval_rep['verifier_calibration']['ece']:.3f}", flush=True)
 
-    torch.save(dict(cfg=cfg.to_dict(), model=model.state_dict(), steps=steps, seed=seed), out_dir / "mathnet_v10.pt")
+    torch.save(dict(
+        cfg=cfg.to_dict(), model=model.state_dict(), ema_model=ema_model.state_dict(),
+        opt=opt.state_dict(), step=steps, steps=steps, seed=seed,
+    ), out_dir / "mathnet_v10.pt")
     report = dict(
         phase="mathnet_v10_sft", seed=seed, steps=steps, params=n_params,
         cfg=cfg.to_dict(), train_seconds=round(time.perf_counter() - t0, 1),
@@ -286,7 +392,12 @@ def train_mathnet_v10_grpo(
     ref_model = copy.deepcopy(policy).eval().requires_grad_(False)
     opt = torch.optim.AdamW(policy.parameters(), lr=lr, weight_decay=0.01)
 
-    hard_tasks = ("calcola", "risolvi", "risolvi2", "verifica", "deriva", "dividi", "moltiplica", "combina", "mcm", "fattorizza")
+    hard_tasks = (
+        "dividi", "dividi", "dividi",
+        "moltiplica", "moltiplica",
+        "modulo", "modulo",
+        "mcd", "calcola", "verifica", "risolvi", "confronta", "media",
+    )
     rng = random.Random(seed + 10200)
     t0 = time.perf_counter()
     rewards_hist: list[float] = []
@@ -299,7 +410,7 @@ def train_mathnet_v10_grpo(
         trajs: list[list[int]] = []
         rewards: list[float] = []
         for _ in range(group_size):
-            g_ids = policy.generate_single(p_ids, max_new=84, temperature=temperature, use_cache=True, device=dev)
+            g_ids = policy.generate_single(p_ids, max_new=128, temperature=temperature, use_cache=True, device=dev)
             pred = decode_tokens_v10(g_ids, show_work=False)
             ok = verify_formal_answer(ex["prompt"], pred).ok
             trajs.append(p_ids + g_ids)
@@ -336,6 +447,11 @@ def train_mathnet_v10_grpo(
         torch.nn.utils.clip_grad_norm_(policy.parameters(), 1.0)
         opt.step()
 
+        if step % 50 == 0 or step == steps:
+            el = time.perf_counter() - t0
+            mr = sum(rewards_hist[-50:]) / max(len(rewards_hist[-50:]), 1)
+            print(f"[MathNet v10 GRPO] step {step}/{steps} recent_reward={mr:.3f} ({el:.0f}s)", flush=True)
+
     eval_rep = evaluate_mathnet_v10(policy, dev, n_per_task=max(2, min(6, steps // 100 + 2)), max_digits=max_digits, best_of_n=2)
     torch.save(dict(cfg=cfg.to_dict(), model=policy.state_dict(), steps=steps, seed=seed), out_dir / "mathnet_v10_grpo.pt")
     report = dict(
@@ -346,3 +462,57 @@ def train_mathnet_v10_grpo(
     )
     (out_dir / "mathnet_v10_grpo_report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
     return report
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Train NeuroSleep v10 Dense MathNet (SFT+JEPA+Verifier -> GRPO RL)")
+    ap.add_argument("--out", type=Path, default=Path("runs/v10_mathnet/seed-1"))
+    ap.add_argument("--stage", choices=("sft", "grpo", "all"), default="sft")
+    ap.add_argument("--steps", type=int, default=12000)
+    ap.add_argument("--grpo-steps", type=int, default=500)
+    ap.add_argument("--batch-size", type=int, default=48)
+    ap.add_argument("--lr", type=float, default=4.5e-4)
+    ap.add_argument("--max-digits", type=int, default=6)
+    ap.add_argument("--save-every", type=int, default=1000)
+    ap.add_argument("--eval-every", type=int, default=2000)
+    ap.add_argument("--log-every", type=int, default=200)
+    ap.add_argument("--resume", type=Path, default=None)
+    ap.add_argument("--reset-opt", action="store_true")
+    ap.add_argument("--focus-arithmetic", action="store_true")
+    ap.add_argument("--full-52", action="store_true")
+    ap.add_argument("--ckpt", type=Path, default=None)
+    ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--device", type=str, default=None)
+    args = ap.parse_args()
+
+    if args.stage in ("sft", "all"):
+        train_mathnet_v10(
+            out_dir=args.out,
+            steps=args.steps,
+            batch_size=args.batch_size,
+            lr=args.lr,
+            max_digits=args.max_digits,
+            save_every=args.save_every,
+            eval_every=args.eval_every,
+            log_every=args.log_every,
+            resume_from=args.resume,
+            reset_opt=args.reset_opt,
+            focus_arithmetic=args.focus_arithmetic,
+            full_52=args.full_52,
+            seed=args.seed,
+            device=args.device,
+        )
+    if args.stage in ("grpo", "all"):
+        ckpt = args.ckpt or (args.out / "mathnet_v10.pt")
+        train_mathnet_v10_grpo(
+            ckpt_path=ckpt,
+            out_dir=args.out,
+            steps=args.grpo_steps,
+            max_digits=args.max_digits,
+            seed=args.seed,
+            device=args.device,
+        )
+
+
+if __name__ == "__main__":
+    main()

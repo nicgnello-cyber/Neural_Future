@@ -60,10 +60,28 @@ V10_FORMAL_PREFIXES: tuple[str, ...] = (
     "spazio ",
     "velocita ",
     "ohm ",
-    # Symbolic logic (v7 + v10)
+    # Symbolic logic, algebra, sets, fractions & sequences (full v7 + v10 unification — 52 families!)
     "logica ",
     "tautologia ",
     "soddisfa ",
+    "decimale ",
+    "frazione ",
+    "espandi ",
+    "semplifica ",
+    "ordina ",
+    "sequenza ",
+    "appartiene ",
+    "cardinalita ",
+    "unione ",
+    "intersezione ",
+    "differenza ",
+    "sottoinsieme ",
+    "minimo ",
+    "massimo ",
+    "deduci ",
+    "quantifica ",
+    "filtra ",
+    "sillogismo ",
 )
 
 DOMAIN_TO_MODE: dict[str, str] = {
