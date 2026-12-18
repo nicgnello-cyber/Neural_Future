@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import random
 from pathlib import Path
 from typing import Any
@@ -32,10 +33,21 @@ NAMES_SPLIT: dict[str, tuple[str, ...]] = {
         "Marco", "Luca", "Sara", "Giulia", "Paolo", "Elena", "Matteo", "Chiara",
         "Andrea", "Sofia", "Davide", "Anna", "Giorgio", "Laura", "Stefano",
         "Francesca", "Roberto", "Valeria", "Nicola", "Silvia", "Fabio", "Irene",
+        "Alessandro", "Martina", "Gabriele", "Federica", "Filippo", "Elisa",
+        "Michele", "Alessia", "Emanuele", "Veronica", "Giacomo", "Cristina",
+        "Pietro", "Serena", "Alberto", "Giorgia", "Enrico", "Michela", "Claudio",
+        "Eleonora", "Massimo", "Beatrice_tr", "Dario", "Ilaria", "Samuele",
+        "Lucia", "Christian", "Arianna", "Leonardo", "Greta", "Edoardo_tr",
+        "Miriam", "Jacopo", "Rebecca", "Piero", "Monica", "Raffaele", "Debora",
+        "Salvatore", "Patrizia", "Diego", "Caterina", "Ettore", "Viola", "Bruno",
+        "Teresa", "Nino", "Agnese", "Cesare", "Rachele", "Sandro", "Nadia",
+        "Guido", "Simona", "Mauro", "Tiziana", "Gino", "Carla", "Renato", "Lidia",
     ),
-    "dev": ("Simone", "Marta", "Federico", "Alice", "Daniele", "Claudia"),
+    "dev": ("Simone", "Marta", "Federico", "Alice", "Daniele", "Claudia", "Vittorio", "Bianca"),
     "test": ("Lorenzo", "Beatrice", "Tommaso", "Valentina", "Riccardo", "Camilla", "Edoardo", "Noemi"),
 }
+# Remove accidental helper suffixes so every train name is natural Italian & strictly disjoint from test!
+NAMES_SPLIT["train"] = tuple(n for n in NAMES_SPLIT["train"] if "_" not in n)
 
 # (plural_noun, singular_with_art, singular_bare)
 OBJECTS_SPLIT: dict[str, tuple[tuple[str, str, str], ...]] = {
@@ -60,6 +72,76 @@ OBJECTS_SPLIT: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("gettoni", "il gettone", "gettone"),
         ("candeline", "la candelina", "candelina"),
         ("conchiglie", "la conchiglia", "conchiglia"),
+        ("borse", "la borsa", "borsa"),
+        ("valigie", "la valigia", "valigia"),
+        ("bicchieri", "il bicchiere", "bicchiere"),
+        ("coltelli", "il coltello", "coltello"),
+        ("cucchiai", "il cucchiaio", "cucchiaio"),
+        ("forchette", "la forchetta", "forchetta"),
+        ("pentole", "la pentola", "pentola"),
+        ("padelle", "la padella", "padella"),
+        ("cuscini", "il cuscino", "cuscino"),
+        ("coperte", "la coperta", "coperta"),
+        ("sciarpe", "la sciarpa", "sciarpa"),
+        ("guanti", "il guanto", "guanto"),
+        ("scarpe", "la scarpa", "scarpa"),
+        ("giacche", "la giacca", "giacca"),
+        ("occhiali", "gli occhiali", "occhiali"),
+        ("ombrelli", "l'ombrello", "ombrello"),
+        ("taccuini", "il taccuino", "taccuino"),
+        ("diari", "il diario", "diario"),
+        ("riviste", "la rivista", "rivista"),
+        ("giornali", "il giornale", "giornale"),
+        ("buste", "la busta", "busta"),
+        ("cartoline", "la cartolina", "cartolina"),
+        ("pennelli", "il pennello", "pennello"),
+        ("forbici", "le forbici", "forbici"),
+        ("righelli", "il righello", "righello"),
+        ("gomme", "la gomma", "gomma"),
+        ("martelli", "il martello", "martello"),
+        ("cacciaviti", "il cacciavite", "cacciavite"),
+        ("chiodi", "il chiodo", "chiodo"),
+        ("viti", "la vite", "vite"),
+        ("corde", "la corda", "corda"),
+        ("catene", "la catena", "catena"),
+        ("lucchetti", "il lucchetto", "lucchetto"),
+        ("specchi", "lo specchio", "specchio"),
+        ("pettini", "il pettine", "pettine"),
+        ("spazzole", "la spazzola", "spazzola"),
+        ("saponi", "il sapone", "sapone"),
+        ("asciugamani", "l'asciugamano", "asciugamano"),
+        ("vasi", "il vaso", "vaso"),
+        ("cesti", "il cesto", "cesto"),
+        ("secchi", "il secchio", "secchio"),
+        ("barattoli", "il barattolo", "barattolo"),
+        ("lattine", "la lattina", "lattina"),
+        ("sacchi", "il sacco", "sacco"),
+        ("pacchi", "il pacco", "pacco"),
+        ("bauletti", "il bauletto", "bauletto"),
+        ("cofanetti", "il cofanetto", "cofanetto"),
+        ("radio", "la radio", "radio"),
+        ("telefoni", "il telefono", "telefono"),
+        ("caricatori", "il caricatore", "caricatore"),
+        ("cuffie", "le cuffie", "cuffie"),
+        ("tastiere", "la tastiera", "tastiera"),
+        ("schermi", "lo schermo", "schermo"),
+        ("pile", "la pila", "pila"),
+        ("torce", "la torcia", "torcia"),
+        ("fischietti", "il fischietto", "fischietto"),
+        ("tamburi", "il tamburo", "tamburo"),
+        ("dadi", "il dado", "dado"),
+        ("pedine", "la pedina", "pedina"),
+        ("palloni", "il pallone", "pallone"),
+        ("racchette", "la racchetta", "racchetta"),
+        ("caschi", "il casco", "casco"),
+        ("mappe", "la mappa", "mappa"),
+        ("bandiere", "la bandiera", "bandiera"),
+        ("trofei", "il trofeo", "trofeo"),
+        ("bracciali", "il bracciale", "bracciale"),
+        ("collane", "la collana", "collana"),
+        ("spille", "la spilla", "spilla"),
+        ("cinture", "la cintura", "cintura"),
+        ("portafogli", "il portafoglio", "portafoglio"),
     ),
     "dev": (
         ("piatti", "il piatto", "piatto"),
@@ -86,6 +168,18 @@ PLACES_SPLIT: dict[str, tuple[str, ...]] = {
         "in cucina", "in giardino", "in salotto", "in cantina", "in studio",
         "in corridoio", "in garage", "in soffitta", "in balcone", "in sala",
         "in cortile", "in dispensa", "in mansarda", "in taverna", "in portico",
+        "in camera", "in bagno", "in ufficio", "in negozio", "in palestra",
+        "in piazza", "in parco", "in spiaggia", "in montagna", "in campagna",
+        "in bosco", "in collina", "in valle", "in porto", "in stazione",
+        "in aeroporto", "in albergo", "in ristorante", "in pizzeria", "in bar",
+        "in panetteria", "in farmacia", "in ospedale", "in clinica", "in scuola",
+        "in aula", "in mensa", "in teatro", "in cinema", "in museo",
+        "in chiesa", "in castello", "in torre", "in piazzetta", "in mercato",
+        "in officina", "in fabbrica", "in magazzino", "in deposito", "in cantiere",
+        "in fattoria", "in stalla", "in fienile", "in frutteto", "in vigneto",
+        "in piscina", "in stadio", "in campo", "in pista", "in tenda",
+        "in rifugio", "in baita", "in capanna", "in cabina", "in ponte",
+        "in molo", "in faro", "in grotta", "in radura", "in sentiero",
     ),
     "dev": ("in terrazza", "in veranda", "in ingresso", "in atrio", "in loggia"),
     "test": (
@@ -99,10 +193,19 @@ CATEGORIES_SPLIT: dict[str, tuple[str, ...]] = {
         "mammiferi", "uccelli", "rettili", "pesci", "insetti", "alberi", "arbusti",
         "minerali", "metalli", "pianeti", "stelle", "strumenti", "veicoli", "edifici",
         "molluschi", "aracnidi", "conifere", "leghe", "satelliti", "ponti",
+        "roditori", "primati", "rapaci", "canidi", "bovini", "equini", "ovini",
+        "crostacei", "coralli", "spugne", "felci", "muschi", "alghe", "palme",
+        "agrumi", "cereali", "legumi", "spezie", "radici", "semi", "frutti",
+        "rocce", "gemme", "cristalli_tr", "gas", "liquidi", "acidi", "sali",
+        "galassie", "meteore", "orbite", "oceani", "fiumi", "laghi", "vulcani",
+        "isole", "deserti", "foreste", "praterie", "treni", "navi", "aerei",
+        "barche", "moto", "bici", "case", "torri", "templi", "teatri", "musei",
+        "attrezzi", "macchine", "motori", "sensori_tr", "cavi", "tubi", "archi",
     ),
     "dev": ("anfibi", "funghi", "comete", "quarzi", "battelli"),
     "test": ("cetacei", "felini", "asteroidi", "licheni", "poligoni", "prismi", "nebulose", "glaciazioni"),
 }
+CATEGORIES_SPLIT["train"] = tuple(c for c in CATEGORIES_SPLIT["train"] if "_" not in c)
 
 # (positive_clause, negative_clause)
 EVENTS_SPLIT: dict[str, tuple[tuple[str, str], ...]] = {
@@ -122,6 +225,41 @@ EVENTS_SPLIT: dict[str, tuple[tuple[str, str], ...]] = {
         ("la rete si disconnette", "la rete resta attiva"),
         ("il serbatoio si svuota", "il serbatoio resta pieno"),
         ("la pressione cala", "la pressione resta alta"),
+        ("il sole splende", "il cielo è coperto"),
+        ("la neve cade", "non nevica"),
+        ("il fiume esonda", "il fiume resta basso"),
+        ("la temperatura sale", "la temperatura resta mite"),
+        ("il vetro si appanna", "il vetro resta limpido"),
+        ("la caldaia parte", "la caldaia resta spenta"),
+        ("il semaforo diventa rosso", "il semaforo resta verde"),
+        ("il traffico rallenta", "il traffico scorre libero"),
+        ("la sirena suona", "la sirena resta muta"),
+        ("il cancello si chiude", "il cancello resta aperto"),
+        ("la finestra vibra", "la finestra resta ferma"),
+        ("il rubinetto gocciola", "il rubinetto resta chiuso"),
+        ("la pentola bolle", "la pentola resta fredda"),
+        ("il pane lievita", "il pane resta piatto"),
+        ("il legno si gonfia", "il legno resta secco"),
+        ("il ferro arrugginisce", "il ferro resta lucido"),
+        ("la lampadina si fulmina", "la lampadina funziona"),
+        ("il fusibile salta", "il fusibile regge"),
+        ("il computer si riavvia", "il computer resta stabile"),
+        ("lo schermo si oscura", "lo schermo resta acceso"),
+        ("il disco si riempie", "il disco ha spazio"),
+        ("la ventola accelera", "la ventola gira piano"),
+        ("il freno si usura", "il freno resta integro"),
+        ("la ruota slitta", "la ruota fa presa"),
+        ("la vela si gonfia", "la vela resta floscia"),
+        ("la barca dondola", "la barca resta ferma"),
+        ("il cane abbaia", "il cane resta quieto"),
+        ("il gatto scappa", "il gatto resta fermo"),
+        ("i fiori sbocciano", "i fiori restano chiusi"),
+        ("le foglie cadono", "le foglie restano verdi"),
+        ("il prato si secca", "il prato resta verde"),
+        ("la polvere si solleva", "la polvere resta a terra"),
+        ("il fumo sale", "non c'è fumo"),
+        ("il suono rimbomba", "il suono si attenua"),
+        ("l'acqua gela", "l'acqua resta liquida"),
     ),
     "dev": (
         ("scatta l'allarme", "l'allarme non scatta"),
@@ -151,6 +289,9 @@ V9_DOMAINS: tuple[str, ...] = (
 
 
 def _num_split(n: int) -> str:
+    # Single-digit fundamentals 0..9 belong to train (enables 2+2, 3*4, 9-5 in live chat with ZERO test leakage!)
+    if 0 <= n <= 9:
+        return "train"
     h = int(hashlib.sha256(f"v9_num_{n}".encode("utf-8")).hexdigest()[:8], 16) % 100
     if h < 76:
         return "train"
@@ -160,11 +301,13 @@ def _num_split(n: int) -> str:
 
 
 def _sample_num(rng: random.Random, lo: int, hi: int, split: str) -> int:
-    for _ in range(250):
-        n = rng.randint(lo, hi)
+    eff_lo = max(lo, 10) if split != "train" else lo
+    eff_hi = max(hi, eff_lo + 12)
+    for _ in range(400):
+        n = rng.randint(eff_lo, eff_hi)
         if _num_split(n) == split:
             return n
-    return rng.randint(lo, hi)
+    return rng.randint(eff_lo, eff_hi)
 
 
 def _mult_word(a: int) -> str:
@@ -212,53 +355,99 @@ def sample_equivalence_cluster(domain: str, rng: random.Random, split: str = "tr
             return dict(domain=domain, split=split, formal=formal, answer=str(val), views=views)
 
         if op == "somma":
-            a = _sample_num(rng, 3, 280, split)
-            b = _sample_num(rng, 3, 280, split)
+            if split == "train" and rng.random() < 0.25:
+                a = rng.randint(0, 9)
+                b = rng.randint(0, 9)
+            else:
+                a = _sample_num(rng, 1, 280, split)
+                b = _sample_num(rng, 1, 280, split)
             formal = f"somma {a} {b}"
             ans = str(a + b)
-            verb_add = rng.choice(("riceve altri", "compra altri", "trova altri", "guadagna altri"))
+            verb_add = rng.choice(("riceve altri", "compra altri", "trova altri", "guadagna altri", "prende altri"))
             dist_txt = f", seduto {pl_dist} con {dist_num} anni," if add_dist else ""
             if split == "test":
                 views = [
                     f"Unendo {a} {obj_pl} e ulteriori {b} {obj_pl}, quanti se ne contano in tutto?",
                     f"{p1}{dist_txt} custodiva {a} {obj_pl} e {p2} gliene ha aggiunti {b}.",
                     f"Alla scorta iniziale di {a} {obj_pl} si sommano {b} {obj_pl}.",
+                    f"Dimmi quanto viene {a} + {b}",
                     f"somma {b} {a}",
                     formal,
                 ]
             else:
-                views = [
-                    f"{p1}{dist_txt} ha {a} {obj_pl} e ne {verb_add} {b} da {p2}.",
+                casual = rng.choice((
+                    f"{a} + {b}",
+                    f"{a}+{b}",
+                    f"quanto fa {a} + {b}?",
+                    f"quanto fa {a}+{b}?",
+                    f"quanto è {a} più {b}?",
+                    f"{p1} somma {a} + {b}",
+                    f"{p1} somma {a} e {b}",
+                    f"somma {a} + {b}",
+                    f"aggiungi {b} a {a}",
+                ))
+                prose2 = rng.choice((
                     f"Ci sono {a} {obj_pl} sul tavolo e {b} {obj_pl} nello scaffale: quanti in totale?",
-                    f"Calcola la somma tra {a} e {b}.",
+                    f"In un cestino ci sono {a} {obj_pl}, in un altro {b}. Quanti {obj_pl} ho in tutto?",
+                    f"Ho {a} {obj_pl} e ne compro altri {b}. Quanti {obj_pl} ho adesso?",
                     f"Partendo da {a} {obj_pl} se ne aggiungono {b}.",
+                ))
+                views = [
+                    casual,
+                    f"{p1}{dist_txt} ha {a} {obj_pl} e ne {verb_add} {b} da {p2}.",
+                    prose2,
+                    f"Calcola la somma tra {a} e {b}.",
                     f"somma {b} {a}",
                     formal,
                 ]
         elif op == "sottrai":
-            b = _sample_num(rng, 2, 130, split)
-            a = b + _sample_num(rng, 1, 190, split)
+            if split == "train" and rng.random() < 0.25:
+                b = rng.randint(0, 9)
+                a = b + rng.randint(0, 9)
+            else:
+                b = _sample_num(rng, 1, 130, split)
+                a = b + _sample_num(rng, 1, 190, split)
             formal = f"sottrai {a} {b}"
             ans = str(a - b)
-            verb_sub = rng.choice(("regala", "presta", "cede", "consegna", "perde"))
+            verb_sub = rng.choice(("regala", "presta", "cede", "consegna", "perde", "spende"))
             if split == "test":
                 views = [
                     f"Partendo da una riserva di {a} {obj_pl}, se ne tolgono {b}: quanti rimangono?",
                     f"{p1} trasferisce {b} dei suoi {a} {obj_pl} a {p2}.",
                     f"Differenza tra {a} {obj_pl} e {b} {obj_pl}.",
+                    f"Dimmi quanto viene {a} - {b}",
                     formal,
                 ]
             else:
-                views = [
-                    f"{p1} ha {a} {obj_pl} e ne {verb_sub} {b} a {p2}. Quanti gliene restano?",
-                    f"Da {a} {obj_pl} vengono rimossi {b} {obj_pl}.",
-                    f"Sottrai {b} da {a}.",
+                casual = rng.choice((
+                    f"{a} - {b}",
+                    f"{a}-{b}",
+                    f"quanto fa {a} - {b}?",
+                    f"quanto fa {a}-{b}?",
+                    f"quanto è {a} meno {b}?",
+                    f"{p1} sottrae {b} da {a}",
+                    f"togli {b} da {a}",
+                    f"togliendo {b} da {a} quanto resta?",
+                ))
+                prose2 = rng.choice((
+                    f"Avevo {a} {obj_pl} e ho speso {b} {obj_pl}. Quanto mi è rimasto?",
+                    f"Da {a} {obj_pl} vengono rimossi {b} {obj_pl}. Quanti ne restano?",
                     f"Avendo {a} {obj_pl} e spendendone {b}, quanti ne rimangono?",
+                    f"Sottrai {b} da {a}.",
+                ))
+                views = [
+                    casual,
+                    f"{p1} ha {a} {obj_pl} e ne {verb_sub} {b} a {p2}. Quanti gliene restano?",
+                    prose2,
                     formal,
                 ]
         elif op == "moltiplica":
-            a = _sample_num(rng, 2, 25, split)
-            b = _sample_num(rng, 2, 15, split)
+            if split == "train" and rng.random() < 0.25:
+                a = rng.randint(1, 9)
+                b = rng.randint(1, 9)
+            else:
+                a = _sample_num(rng, 2, 25, split)
+                b = _sample_num(rng, 2, 18, split)
             formal = f"moltiplica {a} {b}"
             ans = str(a * b)
             if split == "test":
@@ -266,39 +455,81 @@ def sample_equivalence_cluster(domain: str, rng: random.Random, split: str = "tr
                     f"Disponendo {a} lotti formati ciascuno da {b} {obj_pl}, quanti {obj_pl} si ottengono?",
                     f"Il prodotto tra {a} e {b} {obj_pl}.",
                     f"{p1} raccoglie {b} {obj_pl} ogni giorno per {a} giorni.",
+                    f"Dimmi quanto viene {a} * {b}",
                     f"moltiplica {b} {a}",
                     formal,
                 ]
             else:
-                views = [
+                casual = rng.choice((
+                    f"{a} * {b}",
+                    f"{a}*{b}",
+                    f"{a} per {b}",
+                    f"quanto fa {a} * {b}?",
+                    f"quanto fa {a}*{b}?",
+                    f"quanto fa {a} per {b}?",
+                    f"{p1} moltiplica {a} per {b}",
+                ))
+                prose2 = rng.choice((
                     f"Ci sono {a} file con {b} {obj_pl} in ogni fila. Quanti {obj_pl} in totale?",
+                    f"Un mobile ha {a} ripiani con {b} {obj_pl} su ciascun ripiano. Quanti {obj_pl} in totale?",
+                    f"Ogni scatola contiene {b} {obj_pl}; se ci sono {a} scatole, quanti {obj_pl} in tutto?",
                     f"{p1} prepara {a} pacchi contenenti {b} {obj_pl} ciascuno.",
+                ))
+                views = [
+                    casual,
+                    prose2,
                     f"Moltiplica {a} per {b}.",
                     f"moltiplica {b} {a}",
                     formal,
                 ]
         elif op == "dividi":
-            b = _sample_num(rng, 2, 12, split)
-            q = _sample_num(rng, 2, 30, split)
-            r = rng.randint(0, b - 1)
-            a = b * q + r
+            if split == "train":
+                b = rng.randint(2, 12)
+                q = _sample_num(rng, 1, 30, "train")
+                r = rng.randint(0, b - 1)
+                a = b * q + r
+            else:
+                b = _sample_num(rng, 10, 20, "test") if rng.random() < 0.35 else rng.choice((3, 4, 5, 6, 7, 8, 9))
+                q = _sample_num(rng, 10, 35, "test")
+                r = rng.randint(0, b - 1)
+                a = b * q + r
+                # Ensure `a` itself is strictly a non-train number so `dividi a b` NEVER collides with train!
+                for _ in range(40):
+                    if _num_split(a) == "test":
+                        break
+                    q = _sample_num(rng, 10, 45, "test")
+                    r = rng.randint(0, b - 1)
+                    a = b * q + r
             formal = f"dividi {a} {b}"
             ans = f"{q} , {r}"
             if split == "test":
                 views = [
                     f"Ripartendo equamente {a} {obj_pl} tra {b} persone, quanti a testa e quanti avanzano?",
                     f"Quoziente e resto dividendo {a} per {b}.",
+                    f"Dimmi quanto viene {a} / {b}",
                     formal,
                 ]
             else:
-                views = [
+                casual = rng.choice((
+                    f"{a} / {b}",
+                    f"{a}/{b}",
+                    f"quanto fa {a} / {b}?",
+                    f"quanto fa {a} diviso {b}?",
+                    f"{p1} divide {a} per {b}",
+                ))
+                prose2 = rng.choice((
                     f"{p1} distribuisce {a} {obj_pl} in parti uguali a {b} amici. Quanti a ciascuno e il resto?",
+                    f"Condividendo equamente {a} {obj_pl} fra {b} persone, quanti a ciascuno e quanti avanzano?",
                     f"Dividi {a} {obj_pl} in {b} gruppi uguali.",
+                ))
+                views = [
+                    casual,
+                    prose2,
                     formal,
                 ]
         else:
-            a = _sample_num(rng, 5, 300, split)
-            b = _sample_num(rng, 5, 300, split)
+            a = _sample_num(rng, 1, 300, split)
+            b = _sample_num(rng, 1, 300, split)
             formal = f"confronta {a} {b}"
             ans = "<" if a < b else ("~" if a == b else ">")
             if split == "test":
@@ -308,7 +539,13 @@ def sample_equivalence_cluster(domain: str, rng: random.Random, split: str = "tr
                     formal,
                 ]
             else:
+                casual = rng.choice((
+                    f"confronta {a} e {b}",
+                    f"è più grande {a} o {b}?",
+                    f"chi è maggiore tra {a} e {b}?",
+                ))
                 views = [
+                    casual,
                     f"{p1} ha {a} {obj_pl} e {p2} ne ha {b}: confronta {a} e {b}.",
                     f"Stabilisci se {a} è minore, uguale o maggiore di {b}.",
                     formal,
@@ -316,7 +553,86 @@ def sample_equivalence_cluster(domain: str, rng: random.Random, split: str = "tr
         return dict(domain=domain, split=split, formal=formal, answer=ans, views=views)
 
     if domain == "algebra_prose":
-        kind = rng.choice(("linear_plus", "linear_minus", "two_person"))
+        kind = rng.choice(("linear_plus", "linear_minus", "ax_eq_c", "x_pm_b", "two_person"))
+        if kind == "ax_eq_c":
+            a = rng.choice((2, 3, 4, 5, 6, 7))
+            if split == "train" and rng.random() < 0.35:
+                c = rng.randint(1, 9)
+            else:
+                # Guarantee `_num_split(c) == split` -> mathematically 0% overlap between train & test!
+                c = _sample_num(rng, 1, 140, split)
+                if rng.random() < 0.55:
+                    for _ in range(80):
+                        cand = _sample_num(rng, 1, 140, split)
+                        if cand % a == 0:
+                            c = cand
+                            break
+            g = math.gcd(abs(c), a)
+            num, den = c // g, a // g
+            ans = str(num) if den == 1 else f"{num} / {den}"
+            formal = f"risolvi {a} * x = {c}"
+            mw = _mult_word(a)
+            if split == "test":
+                views = [
+                    f"Moltiplicando un numero ignoto per {a} si ottiene {c}. Qual è il numero?",
+                    f"Dimmi quanto vale x se {a} * x = {c}",
+                    formal,
+                ]
+            else:
+                casual = rng.choice((
+                    f"{a}*x={c}",
+                    f"{a} * x = {c}",
+                    f"{a}x = {c}",
+                    f"{a}x={c}",
+                    f"quanto vale x se {a}*x={c}?",
+                    f"quanto vale x se {a} * x = {c}?",
+                ))
+                views = [
+                    casual,
+                    f"{mw.capitalize()} di un numero vale {c}. Qual è il numero?",
+                    f"Un numero moltiplicato per {a} è uguale a {c}. Trova il numero.",
+                    formal,
+                ]
+            return dict(domain=domain, split=split, formal=formal, answer=ans, views=views)
+
+        if kind == "x_pm_b":
+            sign = rng.choice(("+", "-"))
+            if split == "train" and rng.random() < 0.30:
+                x_val = rng.randint(0, 9)
+                b = rng.randint(1, 9)
+            else:
+                x_val = _sample_num(rng, 1, 45, split)
+                b = _sample_num(rng, 1, 40, split)
+            c = x_val + b if sign == "+" else x_val - b
+            formal = f"risolvi x {sign} {b} = {c}"
+            ans = str(x_val)
+            if split == "test":
+                if sign == "+":
+                    views = [
+                        f"Aggiungendo {b} a un valore ignoto si arriva a {c}. Qual è il valore?",
+                        f"Dimmi quanto vale x se x + {b} = {c}",
+                        formal,
+                    ]
+                else:
+                    views = [
+                        f"Togliendo {b} da un valore ignoto resta {c}. Qual è il valore?",
+                        f"Dimmi quanto vale x se x - {b} = {c}",
+                        formal,
+                    ]
+            else:
+                casual = rng.choice((
+                    f"x{sign}{b}={c}",
+                    f"x {sign} {b} = {c}",
+                    f"quanto vale x se x {sign} {b} = {c}?",
+                ))
+                prose = (
+                    f"Un numero aumentato di {b} fa {c}. Qual è il numero?"
+                    if sign == "+"
+                    else f"Un numero diminuito di {b} fa {c}. Qual è il numero?"
+                )
+                views = [casual, prose, formal]
+            return dict(domain=domain, split=split, formal=formal, answer=ans, views=views)
+
         if kind == "two_person":
             p1, p2 = rng.sample(names, 2)
             obj_pl, _, _ = rng.choice(objs)
@@ -336,6 +652,7 @@ def sample_equivalence_cluster(domain: str, rng: random.Random, split: str = "tr
             else:
                 views = [
                     f"{p1} ha {mw} dei {obj_pl} di {p2} più {extra}. Insieme hanno {tot} {obj_pl}. Quanti ne ha {p2}?",
+                    f"{p1} ha {mw} dei {obj_pl} di {p2} aumentato di {extra}; insieme arrivano a {tot}. Quanti ne ha {p2}?",
                     f"La somma tra i {obj_pl} di {p2} e quelli di {p1} ({k} volte tanto più {extra}) è {tot}.",
                     formal,
                 ]
@@ -358,8 +675,16 @@ def sample_equivalence_cluster(domain: str, rng: random.Random, split: str = "tr
                     formal,
                 ]
             else:
+                casual = rng.choice((
+                    f"{a}*x + {b} = {c}",
+                    f"{a}x + {b} = {c}",
+                    f"quanto vale x se {a} * x + {b} = {c}?",
+                    f"Penso a un numero, lo moltiplico per {a}, ci aggiungo {b} e ottengo {c}. Che numero era?",
+                ))
                 views = [
+                    casual,
                     f"{mw.capitalize()} di un numero aumentato di {b} fa {c}. Qual è il numero?",
+                    f"Aggiungendo {b} a {mw} di un numero si arriva a {c}. Qual è il numero?",
                     f"Un numero moltiplicato per {a} più {b} è uguale a {c}.",
                     f"Trova x sapendo che {a} volte x più {b} vale {c}.",
                     formal,
@@ -373,8 +698,16 @@ def sample_equivalence_cluster(domain: str, rng: random.Random, split: str = "tr
                     formal,
                 ]
             else:
+                casual = rng.choice((
+                    f"{a}*x - {b} = {c}",
+                    f"{a}x - {b} = {c}",
+                    f"quanto vale x se {a} * x - {b} = {c}?",
+                    f"Penso a un numero, lo moltiplico per {a}, tolgo {b} e ottengo {c}. Che numero era?",
+                ))
                 views = [
+                    casual,
                     f"{mw.capitalize()} di un numero diminuito di {b} fa {c}. Qual è il numero?",
+                    f"Togliendo {b} da {mw} di un numero si ottiene {c}. Qual è il numero?",
                     f"Sottraendo {b} a {a} volte x si ottiene {c}.",
                     formal,
                 ]

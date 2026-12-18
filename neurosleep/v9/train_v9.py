@@ -160,34 +160,49 @@ def _ans_match_strict(pred_text: str, expected_ans: str) -> bool:
     return re.search(rf"(?<![\-0-9a-zà-öø-ÿ]){re.escape(e)}(?![0-9a-zà-öø-ÿ])", p_ans) is not None
 
 
+_CANONICAL_BIN_RE = re.compile(r"^(?:somma|sottrai|moltiplica|dividi|confronta)\s+-?\d+\s+-?\d+$")
+
+
 def _build_formal_pairs(
     clusters: list[dict[str, Any]],
     chains: list[dict[str, Any]],
+    seed: int = 9399,
 ) -> list[tuple[str, str]]:
-    """Build `(italian_prose, canonical_formal_or_non)` pairs strictly from train split for `BOS_FORMAL` mode!"""
-    pairs: list[tuple[str, str]] = []
+    """Build balanced `(italian_prose_or_infix, canonical_formal_or_non)` pairs strictly from train split!
+    Balances ~75% positive math/algebra prose -> formal commands and ~25% negative non-math -> 'non'.
+    """
+    pos_pairs: list[tuple[str, str]] = []
+    neg_pairs: list[tuple[str, str]] = []
     for c in clusters:
         f_txt = c.get("formal", "").strip().lower()
         is_math = f_txt.startswith(_FORMAL_MATH_PREFIXES)
         for v in c.get("views", []):
             v_low = v.strip().lower()
             if is_math:
-                # Pair natural Italian prose views with their exact canonical formal command!
-                if not v_low.startswith(_FORMAL_MATH_PREFIXES):
-                    pairs.append((v, f_txt))
+                # Keep ALL natural Italian prose AND infix forms (`2+2`, `somma 2 + 2`, `sottrai 5 da 12`, `3x+7=34`)!
+                if v_low != f_txt and not _CANONICAL_BIN_RE.match(v_low):
+                    pos_pairs.append((v, f_txt))
             else:
-                # Negative sentinel `"non"` teaches BOS_FORMAL NOT to fire v7 on non-math prose!
                 if not v_low.startswith(("deduci ", "fallacia ", "logica ", "sillogismo ", "stato ", "causa ")):
-                    pairs.append((v, "non"))
+                    neg_pairs.append((v, "non"))
     for ch in chains:
         dom = ch.get("domain", "")
         steps = ch.get("steps", [])
         if dom == "algebra_prose" and len(steps) >= 2 and "risolvi " in steps[1].lower():
             f_cmd = steps[1].lower().split("forma simbolica:", 1)[-1].strip()
-            pairs.append((steps[0], f_cmd))
-        elif dom in ("world_state", "causal_prose", "syllogism_prose", "logic_prose") and steps:
-            pairs.append((steps[0], "non"))
-    return pairs
+            pos_pairs.append((steps[0], f_cmd))
+        elif dom in (
+            "world_state", "causal_prose", "syllogism_prose", "logic_prose",
+            "paraphrase_it", "nli_it", "reading_qa_it", "custom_text_it",
+        ) and steps:
+            neg_pairs.append((steps[0], "non"))
+    rng = random.Random(seed)
+    target_neg = min(len(neg_pairs), max(1, len(pos_pairs) // 3))
+    if len(neg_pairs) > target_neg:
+        neg_pairs = rng.sample(neg_pairs, target_neg)
+    out = pos_pairs + neg_pairs
+    rng.shuffle(out)
+    return out
 
 
 @torch.no_grad()
@@ -779,6 +794,8 @@ def _premise_prefix_steps(ch: dict[str, Any]) -> list[str]:
     if dom == "arith_prose":
         prems = [s for s in steps[:-1] if not s.startswith("Stato ")]
         return prems if prems else steps[:-1]
+    if dom == "gsm8k_it":
+        return steps[:1]
     return steps[:-1]
 
 
@@ -840,11 +857,11 @@ def train_v9_decoder(
     sub_enc_ch = tr_chains[:4000]
     sub_enc_tgt_z = _encode_texts_batched(ema_enc, tok, [ch["steps"][-1] for ch in sub_enc_ch], dev, batch_size=256)
 
-    # Pre-encode BOS_FORMAL prose->formal pairs (subsampled cleanly for fast training!)
+    # Pre-encode balanced BOS_FORMAL prose->formal pairs (75% math, 25% non-math reject)
     rng_fp = random.Random(seed + 9399)
-    all_fp = _build_formal_pairs(tr_clusters, tr_chains)
-    if len(all_fp) > 12000:
-        all_fp = rng_fp.sample(all_fp, 12000)
+    all_fp = _build_formal_pairs(tr_clusters, tr_chains, seed=seed + 9399)
+    if len(all_fp) > 22000:
+        all_fp = rng_fp.sample(all_fp, 22000)
     fp_z = _encode_texts_batched(ema_enc, tok, [p[0] for p in all_fp], dev, batch_size=256) if all_fp else None
 
     pred_z_pool: torch.Tensor | None = None
@@ -904,7 +921,7 @@ def train_v9_decoder(
             g["lr"] = cur_lr
 
         word_embs = word_mask = None
-        mode = step % 5
+        mode = step % 6
         if pred_z_pool is not None and n_pred > 0 and mode in (0, 2):
             idxs = [rng.randrange(n_pred) for _ in range(min(batch_size, n_pred))]
             c_b = pred_z_pool[idxs].to(dev)
@@ -930,8 +947,8 @@ def train_v9_decoder(
                 rng=rng, word_cache=(word_cache_bpe if use_bpe else word_cache),
             )
             seqs = [encode_target_with_word_bank(sub_enc_ch[i]["steps"][-1], b, tok, start_tok=BOS_TXT) for i, b in zip(idxs, banks)]
-        elif mode == 3 and fp_z is not None and n_fp > 0:
-            # 20% of steps: BOS_FORMAL free-prose Italian -> canonical v7/v8 formal command (with operand copy!)
+        elif mode in (3, 5) and fp_z is not None and n_fp > 0:
+            # 33% of steps: BOS_FORMAL free-prose/infix Italian -> canonical v7/v8 formal command (with operand copy!)
             idxs = [rng.randrange(n_fp) for _ in range(min(batch_size, n_fp))]
             c_b = fp_z[idxs].to(dev)
             if concept_noise_std > 0.0:

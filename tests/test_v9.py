@@ -32,6 +32,14 @@ from neurosleep.v9.model import (
     encode_target_with_word_bank,
     slot_diversity_loss,
 )
+from neurosleep.v9.build_corpus_it import (
+    build_real_italian_v9_corpus,
+    convert_gsm8k_italian,
+    convert_paws_italian,
+    convert_squad_italian,
+    convert_xnli_italian,
+    ingest_local_txt_folder,
+)
 from neurosleep.v9.dual_stream import extract_clean_formal_prompt
 from neurosleep.v9.tokenizer import BOS_FORMAL, BOS_TXT, HybridItalianTokenizer
 from neurosleep.v9.train_v9 import (
@@ -307,6 +315,86 @@ class NeuroSleepV9Test(unittest.TestCase):
             "sottrai 82 48",
         )
         self.assertIsNone(extract_clean_formal_prompt(["Edoardo entra in osservatorio portando la lanterna."]))
+        # Informal prose starting with formal keyword must NOT bypass neural BOS_FORMAL!
+        self.assertIsNone(extract_clean_formal_prompt(["somma 2 + 2"]))
+        self.assertIsNone(extract_clean_formal_prompt(["dividi 20 per 4"]))
+        self.assertEqual(extract_clean_formal_prompt(["somma 2 2"]), "somma 2 2")
+        self.assertEqual(extract_clean_formal_prompt(["risolvi 2 * x = 1"]), "risolvi 2 * x = 1")
+
+    def test_real_italian_corpus_builder_and_leakage_guard(self):
+        # 1. PAWS-X Italian converter (paraphrases + hard negatives)
+        pcl, pch = convert_paws_italian([
+            {"sentence1": "Il fiume scorre verso nord.", "sentence2": "Verso nord scorre il fiume.", "label": 1},
+            {"sentence1": "Il cane insegue il gatto.", "sentence2": "Il gatto insegue il cane.", "label": 0},
+        ], "train")
+        self.assertEqual(len(pcl), 1)
+        self.assertEqual(len(pch), 2)
+        self.assertEqual(pch[0]["answer"], "si")
+        self.assertEqual(pch[1]["answer"], "no")
+
+        # 2. XNLI Italian converter (entailment / neutral / contradiction)
+        xcl, xch = convert_xnli_italian([
+            {"premise": "Un bambino corre nel parco.", "hypothesis": "Una persona si muove all'aperto.", "label": 0},
+            {"premise": "Un bambino corre nel parco.", "hypothesis": "Il bambino mangia una pizza.", "label": 1},
+            {"premise": "Un bambino corre nel parco.", "hypothesis": "Nessuno si trova nel parco.", "label": 2},
+        ], "train")
+        self.assertEqual(len(xcl), 1)
+        self.assertEqual([c["answer"] for c in xch], ["si", "non determinabile", "no"])
+
+        # 3. SQuAD-it converter
+        sch = convert_squad_italian([{
+            "context": "Roma fu fondata secondo la tradizione nel 753 a.C. sul colle Palatino. La città divenne poi capitale dell'Impero.",
+            "question": "In quale anno fu fondata Roma?",
+            "answers": {"text": ["753 a.C."]},
+        }], "train")
+        self.assertEqual(len(sch), 1)
+        self.assertEqual(sch[0]["answer"], "753 a.C.")
+
+        # 4. GSM8K Italian converter (strips <<...>> calculator tags cleanly)
+        gch = convert_gsm8k_italian([{
+            "question": "Sara compra 3 libri da 12 euro ciascuno. Quanto spende in totale?",
+            "answer": "Spende 3 * 12 = <<3*12=36>>36 euro in totale.\n#### 36",
+        }], "train")
+        self.assertEqual(len(gch), 1)
+        self.assertEqual(gch[0]["answer"], "36")
+        self.assertNotIn("<<", " ".join(gch[0]["steps"]))
+
+        # 5. Offline full builder + local .txt ingestion + strict forbidden test-entity leakage filter!
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            raw_dir = root / "raw_it"
+            out_dir = root / "out_real"
+            raw_dir.mkdir()
+            # Include one clean paragraph and one poisoned with held-out synthetic test entity "Valeria" / "osservatorio"
+            (raw_dir / "storia.txt").write_text(
+                "Il vento soffia forte sopra la collina verde. "
+                "Gli uccelli volano alti nel cielo azzurro. "
+                "I pescatori rientrano nel piccolo porto calmo. "
+                "La sera porta un silenzio dolce sulle case. "
+                "Valeria entra in osservatorio con la lanterna accesa. "
+                "Il cielo notturno brilla pieno di stelle lontane. "
+                "Un treno passa lentamente lungo la valle. "
+                "Le luci del borgo si riflettono sul lago.",
+                encoding="utf-8",
+            )
+            loc_tr, loc_te = ingest_local_txt_folder(raw_dir)
+            self.assertGreater(len(loc_tr), 0)
+
+            rep = build_real_italian_v9_corpus(
+                out_dir=out_dir,
+                raw_dir=raw_dir,
+                vocab_size=512,
+                n_synth_train_clusters=60,
+                n_synth_test_clusters=24,
+                n_synth_train_chains=60,
+                n_synth_test_chains=24,
+                offline_only=True,
+                seed=123,
+            )
+            self.assertTrue(rep["synthetic_audit"]["passed"])
+            self.assertEqual(rep["full_leaked_test_entities"], [])
+            self.assertTrue((out_dir / "chains_test_synth.jsonl").exists())
+            self.assertTrue((out_dir / "tokenizer.json").exists())
 
 
 if __name__ == "__main__":

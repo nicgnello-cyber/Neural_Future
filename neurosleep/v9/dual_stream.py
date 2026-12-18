@@ -64,19 +64,43 @@ _DIRECT_FORMAL_PREFIXES = (
 )
 
 
+_STRICT_BINARY_FULL_RE = re.compile(
+    r"^(?:somma|sottrai|moltiplica|dividi|confronta|mcd|mcm)\s+-?\d+\s+-?\d+$",
+    re.IGNORECASE,
+)
+_BINARY_PREFIXES = ("somma ", "sottrai ", "moltiplica ", "dividi ", "confronta ", "mcd ", "mcm ")
+
+
+def _is_valid_v7_prompt(cmd_str: str) -> bool:
+    """Return True iff `cmd_str` is strictly tokenizable by v7/v8's formal vocabulary."""
+    try:
+        encode_prompt(cmd_str)
+        return True
+    except Exception:
+        return False
+
+
 def extract_clean_formal_prompt(texts: list[str]) -> str | None:
     """Extract a clean formal math/algebra prompt (NEVER including any precomputed answer!)."""
     for s in reversed(texts):
-        low = s.strip().lower().rstrip(".?!")
+        low = re.sub(r"\s+", " ", s.strip().lower().rstrip(".?!"))
+        if low.startswith(_BINARY_PREFIXES):
+            head = low.split("=")[0].strip()
+            if _STRICT_BINARY_FULL_RE.match(head):
+                return head
+            continue
         if low.startswith(_DIRECT_FORMAL_PREFIXES):
             if not low.startswith(("risolvi ", "sistema ", "disequazione ")):
                 low = low.split("=")[0].strip()
-            return re.sub(r"\s+", " ", low)
+            if _is_valid_v7_prompt(low):
+                return low
 
     for s in texts:
         m = _RISOLVI_RE.search(s)
         if m is not None:
-            return re.sub(r"\s+", " ", m.group(1).strip().lower().rstrip("."))
+            cand = re.sub(r"\s+", " ", m.group(1).strip().lower().rstrip("."))
+            if _is_valid_v7_prompt(cand):
+                return cand
 
     for s in reversed(texts):
         m = _BINARY_OP_RE.search(s)
@@ -222,15 +246,16 @@ class DualStreamWorldModel:
         final_answer = concept_reply
 
         if use_coprocessor and self.math_model is not None:
-            search_pool = list(thought_txts)
+            fq: str | None = None
+            # Priority 1: explicit formal command already present in the input steps (e.g. "somma 2 2" or "risolvi ...")
             if allow_context_formal:
-                search_pool = clean_steps + search_pool
-            fq = extract_clean_formal_prompt(search_pool)
-            if fq is not None:
-                formal_source = "formal_in_chain"
-            elif allow_neural_formal_translation:
-                # 100% NEURAL free-prose -> formal translation (`BOS_FORMAL`)!
-                # Try single combined prose first (best for free prose problems!), then individual steps
+                fq = extract_clean_formal_prompt(clean_steps)
+                if fq is not None:
+                    formal_source = "formal_in_input"
+
+            # Priority 2: 100% NEURAL free-prose/infix -> formal translation (`BOS_FORMAL`) BEFORE trusting thought_txts!
+            # Prevents a hallucinated thought like "risolvi valeria * x + 2 = 2" from overriding "somma 2 2"!
+            if fq is None and allow_neural_formal_translation:
                 joined = " ".join(clean_steps)
                 fq = self.translate_prose_to_formal(joined)
                 if fq is None and len(clean_steps) > 1:
@@ -240,6 +265,13 @@ class DualStreamWorldModel:
                             break
                 if fq is not None:
                     formal_source = "neural_bos_formal"
+
+            # Priority 3: fallback to a clean formal command produced inside Core's thought verbalizations
+            if fq is None:
+                fq_th = extract_clean_formal_prompt(thought_txts)
+                if fq_th is not None:
+                    fq = fq_th
+                    formal_source = "formal_in_thought"
 
             if fq is not None:
                 try:

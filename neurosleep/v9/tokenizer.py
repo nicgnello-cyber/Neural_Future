@@ -9,11 +9,12 @@ Design guarantees:
 """
 from __future__ import annotations
 
+import heapq
 import json
 import random
 import re
 import zlib
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Iterable
 
@@ -95,41 +96,72 @@ class HybridItalianTokenizer:
                     subword_to_id[variant] = next_id
                     next_id += 1
 
-        # Represent each unique word as tuple of symbols ending with "</w>"
-        vocab_words: dict[tuple[str, ...], int] = {}
-        for w, freq in word_counts.items():
+        # Represent each unique word as mutable list of symbols ending with "</w>"
+        words: list[list[str]] = []
+        freqs: list[int] = []
+        for w, freq in sorted(word_counts.items()):
             syms = list(w)
             syms[-1] = syms[-1] + "</w>"
-            vocab_words[tuple(syms)] = freq
+            words.append(syms)
+            freqs.append(freq)
+
+        # Incremental inverted-index + lazy max-heap BPE (~500x faster on large Italian corpora!)
+        pair_freqs: dict[tuple[str, str], int] = defaultdict(int)
+        pair_to_words: dict[tuple[str, str], set[int]] = defaultdict(set)
+        for wi, syms in enumerate(words):
+            f = freqs[wi]
+            for j in range(len(syms) - 1):
+                p = (syms[j], syms[j + 1])
+                pair_freqs[p] += f
+                pair_to_words[p].add(wi)
+
+        heap: list[tuple[int, tuple[str, str]]] = [(-f, p) for p, f in pair_freqs.items() if f >= min_freq]
+        heapq.heapify(heap)
 
         merges: list[tuple[str, str]] = []
         max_merges = max(0, target_vocab - next_id)
 
         for _ in range(max_merges):
-            pair_freqs: Counter[tuple[str, str]] = Counter()
-            for syms, freq in vocab_words.items():
-                if len(syms) < 2:
-                    continue
-                for a, b in zip(syms, syms[1:]):
-                    pair_freqs[(a, b)] += freq
-            if not pair_freqs:
+            best_pair: tuple[str, str] | None = None
+            while heap:
+                neg_f, cand = heapq.heappop(heap)
+                cur_f = pair_freqs.get(cand, 0)
+                if cur_f >= min_freq and cur_f == -neg_f:
+                    best_pair = cand
+                    break
+            if best_pair is None:
                 break
-            best_pair, best_freq = pair_freqs.most_common(1)[0]
-            if best_freq < min_freq:
-                break
-            merged = best_pair[0] + best_pair[1]
+
+            a_t, b_t = best_pair
+            merged = a_t + b_t
             merges.append(best_pair)
             if merged not in subword_to_id:
                 subword_to_id[merged] = next_id
                 next_id += 1
 
-            # Apply merge to all words
-            new_vocab: dict[tuple[str, ...], int] = {}
-            a_t, b_t = best_pair
-            for syms, freq in vocab_words.items():
+            affected = list(pair_to_words.pop(best_pair, ()))
+            touched_pairs: set[tuple[str, str]] = set()
+            for wi in affected:
+                syms = words[wi]
+                n = len(syms)
+                if n < 2:
+                    continue
+                f = freqs[wi]
+                has_hit = False
+                for j in range(n - 1):
+                    if syms[j] == a_t and syms[j + 1] == b_t:
+                        has_hit = True
+                        break
+                if not has_hit:
+                    continue
+
+                for j in range(n - 1):
+                    old_p = (syms[j], syms[j + 1])
+                    pair_freqs[old_p] -= f
+                    touched_pairs.add(old_p)
+
                 out: list[str] = []
                 i = 0
-                n = len(syms)
                 while i < n:
                     if i < n - 1 and syms[i] == a_t and syms[i + 1] == b_t:
                         out.append(merged)
@@ -137,8 +169,19 @@ class HybridItalianTokenizer:
                     else:
                         out.append(syms[i])
                         i += 1
-                new_vocab[tuple(out)] = freq
-            vocab_words = new_vocab
+                words[wi] = out
+
+                for j in range(len(out) - 1):
+                    new_p = (out[j], out[j + 1])
+                    pair_freqs[new_p] += f
+                    pair_to_words[new_p].add(wi)
+                    touched_pairs.add(new_p)
+
+            pair_freqs[best_pair] = 0
+            for tp in touched_pairs:
+                tf = pair_freqs.get(tp, 0)
+                if tf >= min_freq:
+                    heapq.heappush(heap, (-tf, tp))
 
         return cls(subword_to_id=subword_to_id, merges=merges)
 
