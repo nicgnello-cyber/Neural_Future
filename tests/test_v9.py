@@ -30,9 +30,10 @@ from neurosleep.v9.model import (
     decode_actions_with_word_bank,
     effective_rank,
     encode_target_with_word_bank,
+    slot_diversity_loss,
 )
 from neurosleep.v9.dual_stream import extract_clean_formal_prompt
-from neurosleep.v9.tokenizer import BOS_TXT, HybridItalianTokenizer
+from neurosleep.v9.tokenizer import BOS_FORMAL, BOS_TXT, HybridItalianTokenizer
 from neurosleep.v9.train_v9 import (
     _ans_match_strict,
     train_v9_core,
@@ -95,7 +96,7 @@ class NeuroSleepV9Test(unittest.TestCase):
         torch.manual_seed(9)
         cfg = ConceptConfig(
             vocab_size=256, concept_dim=32, width=32, heads=2,
-            enc_layers=2, core_layers=2, core_loops=2,
+            enc_layers=2, n_concept_slots=3, core_layers=2, core_loops=2,
             core_moe_experts=4, core_moe_top_k=2, core_moe_dim=32,
             n_memory_slots=4, dec_layers=2, pointer_layers=2,
         )
@@ -108,11 +109,11 @@ class NeuroSleepV9Test(unittest.TestCase):
             if isinstance(mod, torch.nn.Linear):
                 self.assertNotEqual(mod.out_features, cfg.vocab_size, f"Vocab head leaked into Core: {name}")
 
-        # Zero future-concept leakage (including through DifferentiableSlotMemory!)
+        # Zero future-step leakage across multi-slot `(B, L, K, D)` concept sequences (including Slot Memory!)
         core.eval()
-        c1 = torch.nn.functional.normalize(torch.randn(2, 5, 32), dim=-1)
+        c1 = torch.nn.functional.normalize(torch.randn(2, 5, 3, 32), dim=-1)
         c2 = c1.clone()
-        c2[:, 4, :] = torch.nn.functional.normalize(torch.randn(2, 32), dim=-1)
+        c2[:, 4, :, :] = torch.nn.functional.normalize(torch.randn(2, 3, 32), dim=-1)
         with torch.no_grad():
             h1 = core.encode_context(c1, n_cycles=2)
             h2 = core.encode_context(c2, n_cycles=2)
@@ -133,18 +134,18 @@ class NeuroSleepV9Test(unittest.TestCase):
         self.assertIsNotNone(core.stop_head[0].weight.grad)
         self.assertIsNotNone(core.core_alpha.grad)
 
-        # Adaptive ODE Next-Concept Prediction + autonomous think_until_answer rollout
+        # Adaptive ODE Next-Concept Prediction + autonomous think_until_answer rollout on (B, L, K, D)
         core.eval()
         c_hat, conf, used_cyc = core.predict_next_concept(c1[:, :3], n_flow_steps=4, min_cycles=2, max_cycles=3)
-        self.assertEqual(c_hat.shape, (2, 32))
-        self.assertTrue(torch.allclose(c_hat.norm(dim=-1), torch.ones(2), atol=1e-4))
+        self.assertEqual(c_hat.shape, (2, 3, 32))
+        self.assertTrue(torch.allclose(c_hat.norm(dim=-1), torch.ones(2, 3), atol=1e-4))
         self.assertGreaterEqual(used_cyc, 2)
         self.assertLessEqual(used_cyc, 3)
         thoughts = core.think_concepts(c1[:, :3], n_thought_steps=3, n_flow_steps=4)
         self.assertEqual(len(thoughts), 3)
-        self.assertEqual(thoughts[-1].shape, (2, 32))
+        self.assertEqual(thoughts[-1].shape, (2, 3, 32))
         c_fin, conf_fin, tot_cyc, n_th, tr = core.think_until_answer(c1[:1, :2], max_thought_steps=3, n_flow_steps=4)
-        self.assertEqual(c_fin.shape, (1, 32))
+        self.assertEqual(c_fin.shape, (1, 3, 32))
         self.assertGreaterEqual(n_th, 1)
         self.assertLessEqual(n_th, 3)
         self.assertEqual(len(tr), n_th)
@@ -153,27 +154,30 @@ class NeuroSleepV9Test(unittest.TestCase):
         torch.manual_seed(19)
         cfg = ConceptConfig(
             vocab_size=256, concept_dim=32, width=32, heads=2,
-            enc_layers=2, core_layers=2, core_loops=2,
+            enc_layers=2, n_concept_slots=3, core_layers=2, core_loops=2,
             core_moe_experts=4, core_moe_top_k=2, core_moe_dim=32,
             n_memory_slots=4, dec_layers=2, pointer_layers=2,
         )
-        # 1. ConceptEncoder InfoNCE + VICReg + Effective Rank
+        # 1. Multi-Slot ConceptEncoder InfoNCE + VICReg + Slot Orthogonality + Effective Rank
         enc = ConceptEncoder(cfg)
         xa = torch.randint(0, 200, (6, 10))
         xb = torch.randint(0, 200, (6, 12))
         za_u, za_r = enc(xa, return_raw=True)
         zb_u, zb_r = enc(xb, return_raw=True)
+        self.assertEqual(za_u.shape, (6, 3, 32))
         loss, met = concept_encoder_loss(za_u, zb_u, za_r, zb_r)
         self.assertTrue(torch.isfinite(loss).item())
         self.assertGreater(effective_rank(torch.cat((za_u, zb_u), dim=0)), 1.5)
+        self.assertGreaterEqual(float(slot_diversity_loss(za_u).item()), 0.0)
         loss.backward()
         self.assertIsNotNone(enc.pool_score.weight.grad)
+        self.assertIsNotNone(enc.slot_queries.grad)
 
-        # 2. ConceptDecoder zero future leakage + bit-exact KV-cache parity
+        # 2. Multi-Slot ConceptDecoder zero future leakage + bit-exact KV-cache parity (BOS_TXT & BOS_FORMAL!)
         dec = ConceptDecoder(cfg).eval()
         with torch.no_grad():
             dec.head.weight[PAD].zero_()
-        c = torch.nn.functional.normalize(torch.randn(2, 32), dim=-1)
+        c = torch.nn.functional.normalize(torch.randn(2, 3, 32), dim=-1)
         x1 = torch.tensor([[BOS_TXT, 1, 2, 3, 4, 5], [BOS_TXT, 6, 7, 8, 9, 1]], dtype=torch.long)
         x2 = x1.clone()
         x2[:, 4] = 20
@@ -215,9 +219,9 @@ class NeuroSleepV9Test(unittest.TestCase):
         # Force high copy_bias so decoder genuinely picks COPY_WORD actions during KV-cache parity test!
         with torch.no_grad():
             dec.copy_bias.fill_(8.0)
-        gc_cached = dec.generate_from_concept(c, max_new=12, use_cache=True, word_embs=w_embs, word_mask=w_mask)
-        gc_full = dec.generate_from_concept(c, max_new=12, use_cache=False, word_embs=w_embs, word_mask=w_mask)
-        self.assertEqual(gc_cached, gc_full, "ConceptDecoder KV-cache mismatch WITH Whole-Word Copy Bank!")
+        gc_cached = dec.generate_from_concept(c, max_new=12, use_cache=True, word_embs=w_embs, word_mask=w_mask, start_tok=BOS_FORMAL)
+        gc_full = dec.generate_from_concept(c, max_new=12, use_cache=False, word_embs=w_embs, word_mask=w_mask, start_tok=BOS_FORMAL)
+        self.assertEqual(gc_cached, gc_full, "ConceptDecoder KV-cache mismatch WITH Whole-Word Copy Bank (BOS_FORMAL)!")
         self.assertTrue(any(tid >= cfg.vocab_size for seq in gc_cached for tid in seq), "Copy actions were not exercised!")
 
         # 3. DensePointerBridge MUST contain ZERO SparseMoEFFN modules (v8 lesson!) + exact token generation
@@ -270,6 +274,7 @@ class NeuroSleepV9Test(unittest.TestCase):
             self.assertGreater(len(rep_d["e2e_samples"]), 0)
             self.assertIn("z_shuffled_ablation_acc", rep_d)
             self.assertIn("e2e_autonomous_multistep_acc", rep_d)
+            self.assertIn("formal_translation_eval", rep_d)
 
             rep_b = train_v9_pointer_bridge(
                 data_dir, run_dir / "world_model.pt", run_dir,
@@ -285,6 +290,8 @@ class NeuroSleepV9Test(unittest.TestCase):
         self.assertFalse(_ans_match_strict("risposta: il forno resta tiepido .", "no"))
         self.assertFalse(_ans_match_strict("la quantità risultante vale 199 .", "9"))
         self.assertFalse(_ans_match_strict("la posizione di il serbatoio .", "si"))
+        self.assertFalse(_ans_match_strict("risposta: -9", "9"))
+        self.assertTrue(_ans_match_strict("risposta: -9", "-9"))
 
         # Verify formal query extractor NEVER leaks precomputed answers and prioritizes full equations!
         self.assertEqual(

@@ -33,7 +33,8 @@ def _print_result(query: str, res) -> None:
     for i, th in enumerate(res.thought_verbalizations, start=1):
         print(f"   pensiero {i}: {th}")
     if res.used_coprocessor:
-        print(f"[Co-Processor v7/v8] query='{res.formal_query}' -> final='{res.coprocessor_final}'")
+        src = f" [{res.formal_source}]" if getattr(res, "formal_source", None) else ""
+        print(f"[Co-Processor v7/v8{src}] query='{res.formal_query}' -> final='{res.coprocessor_final}'")
         if res.coprocessor_work:
             print(f"   CoT neurale: {res.coprocessor_work}")
     print(f"--> RISPOSTA FINALE: {res.final_answer}")
@@ -71,6 +72,8 @@ def main() -> None:
             "coprocessor_calls_test": rep["coprocessor_calls_test"],
             "e2e_dual_stream_human_1step_acc": rep["e2e_dual_stream_human_1step_acc"],
             "e2e_dual_stream_human_auto_acc": rep["e2e_dual_stream_human_auto_acc"],
+            "free_prose_test_math_acc": rep.get("free_prose_test_math_acc", 0.0),
+            "free_prose_human_math_acc": rep.get("free_prose_human_math_acc", 0.0),
             "eval_seconds": rep["eval_seconds"],
         }, indent=2, ensure_ascii=False), flush=True)
         return

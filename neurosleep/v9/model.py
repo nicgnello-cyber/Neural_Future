@@ -1,23 +1,26 @@
-"""NeuroSleep v9: Dual-Stream Concept World Model (Next-Concept Prediction + Predictive JEPA).
+"""NeuroSleep v9.4: Multi-Slot Dual-Stream Concept World Model (Next-Concept Prediction + Predictive JEPA).
 
 Strict architectural separation of Ears, Brain, Precision Co-Processor, and Mouth:
   1. ConceptEncoder (E_theta):
-     Maps any Italian sentence, logical rule, or formal equation into ONE continuous concept vector
-     c in R^D via bidirectional RMSNorm+QK-Norm Transformer + Attention Pooling.
-     Trained with Symmetric InfoNCE + VICReg anti-collapse (verified via spectral Effective Rank).
+     Maps any Italian sentence, logical rule, or formal equation into K=3 ORTHOGONAL role-specialized
+     concept vectors `S in R^{K x D}` via bidirectional RMSNorm+QK-Norm Transformer + K learned
+     Cross-Attention Concept Slot Queries. Trained with Symmetric InfoNCE + Global VICReg +
+     Slot Orthogonality Diversity Loss so `[slot_0, slot_1, slot_2]` separate relation/syntax,
+     entity 1, and entity 2 without any hand-crafted role parser!
   2. PredictiveConceptCore (W_theta) — 100% TOKEN-FREE BRAIN:
-     Has ZERO vocabulary, ZERO nn.Embedding, ZERO next-token cross-entropy!
-     Operates strictly on sequences of continuous concept vectors [c_1, ..., c_k] using:
-       - Variable-depth Looped Transformer + SparseMoEFFN (8 experts Top-2)
-       - Strictly causal DifferentiableSlotMemory (16-slot Conceptual RAM for entity/state binding)
-       - Conditional Rectified Flow-Matching Head predicting sharp next concepts c_{k+1} in R^D
-       - Internal Verify Head enabling adaptive extra thinking cycles at test-time!
+     Has ZERO vocabulary, ZERO nn.Embedding(vocab_size), ZERO next-token cross-entropy!
+     Operates strictly on sequences of multi-slot concept states `[S_1, ..., S_L]` (`(B, L, K, D)`) using:
+       - Strictly step-causal block attention over `L * K` slots + Looped SparseMoEFFN (8 experts Top-2)
+       - Strictly step-causal 16-slot DifferentiableSlotMemory binding all K slots independently
+       - Per-slot Direct JEPA Predictor + Conditional Rectified Flow-Matching Head in R^D
+       - Internal Verify Head + Autonomous Stop Head (`think_until_answer`)
   3. ConceptDecoder (D_theta) — Lightweight Outer "Mouth":
-     Translates a finished concept vector c into readable Italian / symbols via AdaLN-conditioned
-     causal Transformer with exact KV-cache (verbalizes only; NEVER reasons).
+     Verbalizes multi-slot concept states `S in R^{K x D}` via:
+       - Dual mode start token: `BOS_TXT` (natural Italian) OR `BOS_FORMAL` (canonical v7/v8 formula!)
+       - Slot-Selective Bounded-Cosine Unordered Whole-Word/Number Copy Pointer (`pi_t @ (S_k · E(w))`)
+       - Strictly Causal Coverage Tracking + bit-exact KV-cache parity
   4. DensePointerBridge — Lesson from v8:
-     100% DENSE (ZERO MoE!) Shift-Attention Dual-Bookmark module for exact arbitrary-length digit
-     operations without MoE routing noise.
+     100% DENSE (ZERO MoE!) Shift-Attention Dual-Bookmark precision module.
 """
 from __future__ import annotations
 
@@ -38,7 +41,7 @@ from neurosleep.models import (
     build_attention_bias,
 )
 from neurosleep.vocab import END, PAD
-from neurosleep.v9.tokenizer import BOS_TXT
+from neurosleep.v9.tokenizer import BOS_FORMAL, BOS_TXT
 
 
 @dataclass
@@ -48,6 +51,7 @@ class ConceptConfig:
     width: int = 256
     heads: int = 8
     enc_layers: int = 4
+    n_concept_slots: int = 3
     enc_pool_heads: int = 4
     core_layers: int = 4
     core_loops: int = 2
@@ -66,20 +70,20 @@ class ConceptConfig:
 
 
 # ---------------------------------------------------------------------------
-# Anti-Collapse Losses & Spectral Effective Rank Telemetry
+# Anti-Collapse, Slot Diversity & Spectral Effective Rank Telemetry
 # ---------------------------------------------------------------------------
 
 def effective_rank(z: torch.Tensor) -> float:
-    """Compute Roy-Vetterli spectral Effective Rank of concept matrix z of shape (N, D).
-    Values near D indicate healthy isotropic utilization; values near 1 indicate collapse.
-    """
+    """Compute Roy-Vetterli spectral Effective Rank of concept matrix z of shape (N, D) or (N, K, D)."""
     with torch.no_grad():
         zf = z.detach().float()
+        if zf.ndim == 3:
+            zf = zf.reshape(-1, zf.size(-1))
         if zf.size(0) < 2:
             return 1.0
         zc = zf - zf.mean(dim=0, keepdim=True)
         s = torch.linalg.svdvals(zc)
-        p = (s * s)
+        p = s * s
         total = p.sum().clamp_min(1e-12)
         p = (p / total).clamp_min(1e-12)
         entropy = -(p * p.log()).sum()
@@ -89,6 +93,8 @@ def effective_rank(z: torch.Tensor) -> float:
 def vicreg_regularization(z: torch.Tensor, eps: float = 1e-4) -> tuple[torch.Tensor, torch.Tensor]:
     """VICReg Variance + Covariance regularization (Bardes et al.) preventing dimensional collapse."""
     zf = z.float()
+    if zf.ndim == 3:
+        zf = zf.reshape(-1, zf.size(-1))
     B, D = zf.shape
     std = torch.sqrt(zf.var(dim=0, unbiased=False) + eps)
     var_loss = F.relu(1.0 - std).mean()
@@ -99,6 +105,25 @@ def vicreg_regularization(z: torch.Tensor, eps: float = 1e-4) -> tuple[torch.Ten
     return var_loss, cov_loss
 
 
+def slot_diversity_loss(c_slots_unit: torch.Tensor) -> torch.Tensor:
+    """Orthogonality loss across K concept slots `(B, K, D)`: forces slots to specialize in distinct roles!"""
+    if c_slots_unit.ndim != 3 or c_slots_unit.size(1) < 2:
+        return torch.zeros((), device=c_slots_unit.device, dtype=torch.float32)
+    u = F.normalize(c_slots_unit.float(), dim=-1)
+    K = u.size(1)
+    gram = torch.bmm(u, u.transpose(1, 2))  # (B, K, K)
+    eye = torch.eye(K, device=u.device, dtype=torch.bool).unsqueeze(0)
+    off = gram.masked_fill(eye, 0.0)
+    return (off.pow(2).sum(dim=(1, 2)) / float(K * (K - 1))).mean()
+
+
+def flatten_concept_slots(c: torch.Tensor) -> torch.Tensor:
+    """Convert `(B, K, D)` (or `(B, D)`) into a single unit-normalized vector `(B, K*D)` for retrieval/InfoNCE."""
+    if c.ndim == 2:
+        return F.normalize(c.float(), dim=-1)
+    return F.normalize(c.float().reshape(c.size(0), -1), dim=-1)
+
+
 def concept_encoder_loss(
     za_unit: torch.Tensor,
     zb_unit: torch.Tensor,
@@ -107,43 +132,46 @@ def concept_encoder_loss(
     tau: float = 0.10,
     var_weight: float = 0.10,
     cov_weight: float = 0.04,
+    slot_div_weight: float = 0.20,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Symmetric InfoNCE across equivalent views + VICReg anti-collapse on pre-normalized vectors."""
-    logits = (za_unit.float() @ zb_unit.float().T) / max(tau, 1e-3)
-    labels = torch.arange(za_unit.size(0), device=logits.device)
+    """Symmetric InfoNCE across equivalent views + VICReg anti-collapse + Slot Orthogonality Diversity."""
+    fa = flatten_concept_slots(za_unit)
+    fb = flatten_concept_slots(zb_unit)
+    logits = (fa @ fb.T) / max(tau, 1e-3)
+    labels = torch.arange(fa.size(0), device=logits.device)
     nce = 0.5 * (F.cross_entropy(logits, labels) + F.cross_entropy(logits.T, labels))
     va, ca = vicreg_regularization(za_raw)
     vb, cb = vicreg_regularization(zb_raw)
     var_l = 0.5 * (va + vb)
     cov_l = 0.5 * (ca + cb)
-    total = nce + var_weight * var_l + cov_weight * cov_l
+    sdiv_l = 0.5 * (slot_diversity_loss(za_unit) + slot_diversity_loss(zb_unit))
+    total = nce + var_weight * var_l + cov_weight * cov_l + slot_div_weight * sdiv_l
     with torch.no_grad():
-        pos_cos = float((za_unit.float() * zb_unit.float()).sum(dim=-1).mean().item())
+        pos_cos = float((fa * fb).sum(dim=-1).mean().item())
         top1 = float((logits.argmax(dim=-1) == labels).float().mean().item())
     return total, dict(
         nce=float(nce.item()),
         var=float(var_l.item()),
         cov=float(cov_l.item()),
+        slot_div=float(sdiv_l.item()),
         pos_cos=pos_cos,
         batch_top1=top1,
     )
 
 
 # ---------------------------------------------------------------------------
-# 1. ConceptEncoder (E_theta): Text/Formula -> Single Continuous Concept Vector
+# 1. ConceptEncoder (E_theta): Text/Formula -> K Orthogonal Concept Slots
 # ---------------------------------------------------------------------------
 
 class ConceptEncoder(nn.Module):
-    """Compresses an entire Italian sentence or formal expression into ONE high-rank concept vector c in R^D."""
+    """Maps any Italian sentence or formal expression into K orthogonal role-specialized concept slots `(B, K, D)`."""
 
     def __init__(self, cfg: ConceptConfig):
         super().__init__()
         self.cfg = cfg
         W = cfg.width
-        K = max(1, cfg.enc_pool_heads)
-        while W % K != 0 and K > 1:
-            K -= 1
-        self.pool_heads = K
+        K = max(1, cfg.n_concept_slots)
+        self.n_slots = K
         self.tok = nn.Embedding(cfg.vocab_size, W)
         self.register_buffer("slopes", alibi_slopes(cfg.heads), persistent=False)
         self.blocks = nn.ModuleList([
@@ -151,7 +179,10 @@ class ConceptEncoder(nn.Module):
             for _ in range(cfg.enc_layers)
         ])
         self.norm = RMSNorm(W)
-        # Multi-aspect attentive pooling (K specialized heads + mean-pool residual) -> high Effective Rank!
+        # K learned Concept Slot Cross-Attention Queries (shared `proj` aligns slots with isolated word embeddings!)
+        self.slot_queries = nn.Parameter(torch.randn(K, W) * (1.0 / math.sqrt(W)))
+        self.slot_k = nn.Linear(W, W, bias=False)
+        self.slot_v = nn.Linear(W, W, bias=False)
         self.pool_score = nn.Linear(W, K)
         self.proj = nn.Sequential(
             nn.Linear(W, W * 2),
@@ -166,8 +197,9 @@ class ConceptEncoder(nn.Module):
 
     @torch.no_grad()
     def encode_word_embs(self, subword_ids: torch.Tensor) -> torch.Tensor:
-        """Encode isolated whole words `(N, L_sub)` into unified `(N, 2*W)` vectors `[mean_tok_emb, E_theta(word)]`.
-        100% context-free & position-free: anchors unseen multi-subword words directly in E_theta's concept geometry!
+        """Encode isolated whole words/numbers `(N, L_sub)` into `(N, W + D)` vectors `[mean_tok_emb, E_word]`.
+        Because `self.proj` is shared across all K slots, a slot attending to word `w` inside a sentence
+        aligns directly by cosine similarity with `E_word(w)` even on 100% unseen test words!
         """
         was_training = self.training
         self.eval()
@@ -175,33 +207,48 @@ class ConceptEncoder(nn.Module):
         valid_f = (~pad_mask).float().unsqueeze(-1)
         tok_e = self.tok(subword_ids).float()
         mean_tok = (tok_e * valid_f).sum(dim=1) / valid_f.sum(dim=1).clamp_min(1.0)  # (N, W)
-        # Run full bidirectional E_theta on each isolated word so unseen multi-subword words align with z_hat!
-        enc_c = self.forward(subword_ids).float()                                    # (N, D)
+
+        # Pass isolated word through E_theta's blocks + mean pool + shared `self.proj` -> exact concept vector!
+        B, T = subword_ids.shape
+        lengths = torch.full((B,), T, dtype=torch.long, device=subword_ids.device)
+        bias = build_attention_bias(B, T, self.cfg.heads, subword_ids.device, lengths, self.slopes, pad_mask=pad_mask)
+        h = self.tok(subword_ids)
+        for blk in self.blocks:
+            h = blk(h, bias)
+        h = self.norm(h).float()
+        h_v = self.slot_v(h) + h
+        word_pool = (h_v * valid_f).sum(dim=1) / valid_f.sum(dim=1).clamp_min(1.0)
+        enc_w = F.normalize(self.proj(word_pool), dim=-1)                            # (N, D)
         self.train(was_training)
-        return torch.cat((mean_tok, enc_c), dim=-1).detach()
+        return torch.cat((mean_tok, enc_w), dim=-1).detach()
 
     def forward(self, x: torch.Tensor, return_raw: bool = False) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Encode token sequence `x (B, T)` -> `(B, K, D)` orthogonal unit concept slots (or `(B, D)` if K==1)."""
         B, T = x.shape
+        W = self.cfg.width
         pad_mask = x == PAD
-        # Full bidirectional attention over the entire sentence/proposition!
         lengths = torch.full((B,), T, dtype=torch.long, device=x.device)
         bias = build_attention_bias(B, T, self.cfg.heads, x.device, lengths, self.slopes, pad_mask=pad_mask)
         h = self.tok(x)
         for blk in self.blocks:
             h = blk(h, bias)
         h = self.norm(h).float()
-        K = self.pool_heads
-        W = self.cfg.width
-        scores = self.pool_score(h)  # (B, T, K)
-        scores = scores.masked_fill(pad_mask.unsqueeze(-1), -1e9)
-        attn_w = F.softmax(scores, dim=1)  # (B, T, K)
-        h_split = h.view(B, T, K, W // K)
-        aspect_pool = (h_split * attn_w.unsqueeze(-1)).sum(dim=1).reshape(B, W)
-        valid_f = (~pad_mask).float().unsqueeze(-1)
-        mean_pool = (h * valid_f).sum(dim=1) / valid_f.sum(dim=1).clamp_min(1.0)
-        pooled = aspect_pool + mean_pool
-        c_raw = self.proj(pooled)                         # (B, D)
+
+        # Cross-attention from K learned slot queries over all valid tokens
+        k_tok = self.slot_k(h)                                        # (B, T, W)
+        v_tok = self.slot_v(h) + h                                    # (B, T, W) residual preserves lexical identity!
+        q_slots = self.slot_queries.float().unsqueeze(0).expand(B, -1, -1)  # (B, K, W)
+        attn_logits = torch.bmm(q_slots, k_tok.transpose(1, 2)) * (1.0 / math.sqrt(W))  # (B, K, T)
+        attn_logits = attn_logits + self.pool_score(h).transpose(1, 2)
+        attn_logits = attn_logits.masked_fill(pad_mask.unsqueeze(1), -1e9)
+        attn_w = F.softmax(attn_logits, dim=-1)                       # (B, K, T)
+        slot_pooled = torch.bmm(attn_w, v_tok)                        # (B, K, W)
+
+        c_raw = self.proj(slot_pooled)                                # (B, K, D)
         c_unit = F.normalize(c_raw, dim=-1)
+        if self.n_slots == 1:
+            c_unit = c_unit.squeeze(1)
+            c_raw = c_raw.squeeze(1)
         if return_raw:
             return c_unit, c_raw
         return c_unit
@@ -232,9 +279,7 @@ class DifferentiableSlotMemory(nn.Module):
         self.out_proj = nn.Linear(width, width)
 
     def forward(self, h: torch.Tensor) -> torch.Tensor:
-        """Causal slot update & readout across concept sequence h of shape (B, L, W).
-        Position t ONLY reads/writes concepts <= t (zero future-concept leakage!).
-        """
+        """Causal slot update & readout across step sequence h of shape (B, L, W)."""
         B, L, W = h.shape
         with torch.autocast("cuda", enabled=False):
             slots = self.init_slots.expand(B, self.n_slots, W).float()
@@ -242,15 +287,14 @@ class DifferentiableSlotMemory(nn.Module):
             outs: list[torch.Tensor] = []
 
             for t in range(L):
-                ht = self.norm_x(h[:, t].float())                # (B, W)
-                sn = self.norm_s(slots)                          # (B, S, W)
-                # 1. Competitive slot write: which slots attend to incoming concept ht?
-                wq = self.write_q(sn)                            # (B, S, W)
-                wk = self.write_k(ht).unsqueeze(1)               # (B, 1, W)
-                wv = self.write_v(ht).unsqueeze(1)               # (B, 1, W)
-                w_logits = (wq * wk).sum(dim=-1) * scale         # (B, S)
-                w_attn = F.softmax(w_logits, dim=-1).unsqueeze(-1)  # (B, S, 1)
-                upd = w_attn * wv                                # (B, S, W)
+                ht = self.norm_x(h[:, t].float())
+                sn = self.norm_s(slots)
+                wq = self.write_q(sn)
+                wk = self.write_k(ht).unsqueeze(1)
+                wv = self.write_v(ht).unsqueeze(1)
+                w_logits = (wq * wk).sum(dim=-1) * scale
+                w_attn = F.softmax(w_logits, dim=-1).unsqueeze(-1)
+                upd = w_attn * wv
                 gate = torch.sigmoid(self.write_gate(torch.cat((sn, upd), dim=-1)))
                 gru_out = self.slot_gru(
                     upd.reshape(B * self.n_slots, W),
@@ -258,13 +302,12 @@ class DifferentiableSlotMemory(nn.Module):
                 ).view(B, self.n_slots, W)
                 slots = slots + gate * (gru_out - slots)
 
-                # 2. Concept readout from updated conceptual RAM
                 sn2 = self.norm_s(slots)
-                rq = self.read_q(ht).unsqueeze(1)                # (B, 1, W)
-                rk = self.read_k(sn2)                            # (B, S, W)
-                rv = self.read_v(sn2)                            # (B, S, W)
-                r_attn = F.softmax(torch.bmm(rq, rk.transpose(1, 2)) * scale, dim=-1)  # (B, 1, S)
-                read = torch.bmm(r_attn, rv).squeeze(1)          # (B, W)
+                rq = self.read_q(ht).unsqueeze(1)
+                rk = self.read_k(sn2)
+                rv = self.read_v(sn2)
+                r_attn = F.softmax(torch.bmm(rq, rk.transpose(1, 2)) * scale, dim=-1)
+                read = torch.bmm(r_attn, rv).squeeze(1)
                 outs.append(self.out_proj(read))
 
             return torch.stack(outs, dim=1).to(h.dtype)
@@ -292,7 +335,7 @@ class _AdaLNBlock(nn.Module):
 
 
 class ConceptFlowHead(nn.Module):
-    """Conditional Rectified Flow velocity predictor v_theta(x_t, t, h_ctx) -> R^D (sharp concepts, no MSE blur!)."""
+    """Conditional Rectified Flow velocity predictor v_theta(x_t, t, h_ctx) -> R^D (works on any leading batch shape!)."""
 
     def __init__(self, concept_dim: int, cond_dim: int, n_blocks: int = 3):
         super().__init__()
@@ -344,6 +387,9 @@ class ConceptFlowHead(nn.Module):
 
         if valid_mask is not None:
             w = valid_mask.float()
+            while w.ndim < mse_per.ndim:
+                w = w.unsqueeze(-1)
+            w = w.expand_as(mse_per)
             denom = w.sum().clamp_min(1.0)
             mse_l = (mse_per * w).sum() / denom
             cos_l = (cos_loss_per * w).sum() / denom
@@ -370,7 +416,6 @@ class ConceptFlowHead(nn.Module):
         for i in range(n_steps):
             t_cur = torch.full(h_ctx.shape[:-1], i * dt, device=h_ctx.device, dtype=torch.float32)
             v1 = self.velocity(x, t_cur, h_ctx)
-            # Midpoint (RK2) integration for sharper concept trajectories in just 8 steps!
             x_mid = x + 0.5 * dt * v1
             t_mid = torch.full(h_ctx.shape[:-1], (i + 0.5) * dt, device=h_ctx.device, dtype=torch.float32)
             v2 = self.velocity(x_mid, t_mid, h_ctx)
@@ -379,17 +424,44 @@ class ConceptFlowHead(nn.Module):
 
 
 # ---------------------------------------------------------------------------
-# 4. PredictiveConceptCore (W_theta): 100% Token-Free Concept World Model!
+# 4. PredictiveConceptCore (W_theta): 100% Token-Free Multi-Slot Brain!
 # ---------------------------------------------------------------------------
 
+def _build_step_causal_bias(
+    B: int,
+    L: int,
+    K: int,
+    heads: int,
+    device: torch.device,
+    slopes: torch.Tensor,
+    pad_step_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Block-causal ALiBi bias `(B, H, L*K, L*K)`: bidirectional within step `t`, strictly causal across `t' <= t`!"""
+    N = L * K
+    step_ids = torch.arange(L, device=device).repeat_interleave(K)  # (N,)
+    rel = step_ids[:, None] - step_ids[None, :]                     # (N, N): >= 0 iff j is in step <= i
+    future = rel < 0
+    dist = rel.clamp_min(0).float()                                 # step distance (0 within same step!)
+    bias = -slopes.view(1, heads, 1, 1) * dist.view(1, 1, N, N)
+    bias = bias.expand(B, heads, N, N).clone()
+    bias.masked_fill_(future.view(1, 1, N, N), float("-inf"))
+    if pad_step_mask is not None:
+        pad_tok = pad_step_mask.repeat_interleave(K, dim=1)         # (B, N)
+        bias.masked_fill_(pad_tok.view(B, 1, 1, N), float("-inf"))
+    return bias
+
+
 class PredictiveConceptCore(nn.Module):
-    """Pure concept-space reasoning core: ZERO vocabulary, ZERO token embeddings, ZERO next-token loss!"""
+    """Pure multi-slot concept-space reasoning core: ZERO vocabulary, ZERO token embeddings, ZERO next-token loss!"""
 
     def __init__(self, cfg: ConceptConfig):
         super().__init__()
         self.cfg = cfg
         W = cfg.width
+        K = max(1, cfg.n_concept_slots)
+        self.n_slots = K
         self.in_proj = nn.Linear(cfg.concept_dim, W)
+        self.slot_id_emb = nn.Embedding(K, W)
         self.register_buffer("slopes", alibi_slopes(cfg.heads), persistent=False)
         self.blocks = nn.ModuleList([
             TransformerBlock(
@@ -399,26 +471,28 @@ class PredictiveConceptCore(nn.Module):
             )
             for _ in range(cfg.core_layers)
         ])
+        self.mem_in = nn.Linear(K * W, W)
         self.slot_memory = DifferentiableSlotMemory(W, n_slots=cfg.n_memory_slots)
+        self.mem_out = nn.Linear(W, K * W)
         self.cycle_emb = nn.Embedding(8, W)
         self.core_alpha = nn.Parameter(torch.full((W,), 0.15))
         self.norm = RMSNorm(W)
-        # Direct JEPA Latent Predictor (sharp deterministic c_hat trained with Cosine + Concept InfoNCE!)
+        # Per-slot Direct JEPA Predictor + Conditional Rectified Flow Head
         self.direct_head = nn.Sequential(
             nn.Linear(W, W * 2),
             nn.SiLU(),
             nn.Linear(W * 2, cfg.concept_dim),
         )
         self.flow_head = ConceptFlowHead(cfg.concept_dim, W, n_blocks=3)
-        # Internal Verify Head: scores coherence of (context, candidate_next_concept) for adaptive test-time loops!
+        # Step-level Verify & Stop Heads operating on ALL K slots simultaneously (ZERO tokens!)
+        step_dim = K * (W + cfg.concept_dim)
         self.verify_head = nn.Sequential(
-            nn.Linear(W + cfg.concept_dim, W),
+            nn.Linear(step_dim, W),
             nn.SiLU(),
             nn.Linear(W, 1),
         )
-        # Autonomous Stop Head (ZERO tokens!): predicts whether candidate next concept is the terminal answer!
         self.stop_head = nn.Sequential(
-            nn.Linear(W + cfg.concept_dim, W // 2),
+            nn.Linear(step_dim, W // 2),
             nn.SiLU(),
             nn.Linear(W // 2, 1),
         )
@@ -430,12 +504,24 @@ class PredictiveConceptCore(nn.Module):
             if getattr(blk, "moe", None) is not None:
                 blk.moe.last_aux_loss = None
 
-    def encode_context(self, c_seq: torch.Tensor, n_cycles: int | None = None,
-                       pad_mask: torch.Tensor | None = None) -> torch.Tensor:
-        """Process continuous concept sequence c_seq (B, L, D) strictly causally -> context h_ctx (B, L, W)."""
-        B, L, _ = c_seq.shape
-        bias = build_attention_bias(B, L, self.cfg.heads, c_seq.device, None, self.slopes, pad_mask=pad_mask)
-        h_anchor = self.in_proj(c_seq)
+    def _to_4d(self, c_seq: torch.Tensor) -> tuple[torch.Tensor, bool]:
+        if c_seq.ndim == 3:
+            return c_seq.unsqueeze(2), True
+        return c_seq, False
+
+    def encode_context(
+        self,
+        c_seq: torch.Tensor,
+        n_cycles: int | None = None,
+        pad_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Process multi-slot concept sequence `(B, L, K, D)` strictly step-causally -> `(B, L, K, W)`."""
+        c4, was_3d = self._to_4d(c_seq)
+        B, L, K, _ = c4.shape
+        W = self.cfg.width
+        bias = _build_step_causal_bias(B, L, K, self.cfg.heads, c4.device, self.slopes, pad_step_mask=pad_mask)
+        slot_e = self.slot_id_emb.weight[:K].view(1, 1, K, W).to(c4.dtype)
+        h_anchor = (self.in_proj(c4) + slot_e).reshape(B, L * K, W)
         h = h_anchor
         loops = max(1, min(n_cycles if n_cycles is not None else self.cfg.core_loops, 8))
         mid_idx = max(0, len(self.blocks) // 2 - 1)
@@ -450,20 +536,42 @@ class PredictiveConceptCore(nn.Module):
                 if getattr(blk, "moe", None) is not None and blk.moe.last_aux_loss is not None:
                     moe_losses.append(blk.moe.last_aux_loss)
                 if idx == mid_idx:
-                    h = h + self.slot_memory(h)
+                    # Strictly step-causal 16-slot RAM reading & writing ALL K slots independently!
+                    h_step_in = self.mem_in(h.view(B, L, K * W))
+                    mem_read = self.slot_memory(h_step_in)
+                    h = h + self.mem_out(mem_read).view(B, L * K, W)
 
         self._last_moe_loss = (
             torch.stack(moe_losses).mean() if (moe_losses and torch.is_grad_enabled()) else None
         )
-        return self.norm(h)
+        out = self.norm(h).view(B, L, K, W)
+        return out.squeeze(2) if was_3d else out
+
+    def _step_pair_feat(self, h_ctx: torch.Tensor, c_cand: torch.Tensor) -> torch.Tensor:
+        if h_ctx.ndim == 2:
+            h_f = h_ctx.float()
+            c_f = c_cand.float()
+        elif h_ctx.ndim == 3:
+            # Either (B, K, W) single step OR (B, L, W) when K==1
+            if self.n_slots > 1 and h_ctx.size(1) == self.n_slots:
+                h_f = h_ctx.float().reshape(h_ctx.size(0), -1)
+                c_f = c_cand.float().reshape(c_cand.size(0), -1)
+            else:
+                h_f = h_ctx.float()
+                c_f = c_cand.float()
+        else:
+            # (B, L, K, W) -> (B, L, K*W)
+            h_f = h_ctx.float().reshape(h_ctx.size(0), h_ctx.size(1), -1)
+            c_f = c_cand.float().reshape(c_cand.size(0), c_cand.size(1), -1)
+        return torch.cat((h_f, c_f), dim=-1)
 
     def verify_score(self, h_ctx: torch.Tensor, c_cand: torch.Tensor) -> torch.Tensor:
-        """Return verification logit for `(h_ctx, c_cand)` (higher = more coherent next concept)."""
-        return self.verify_head(torch.cat((h_ctx.float(), c_cand.float()), dim=-1)).squeeze(-1)
+        """Return verification logit for `(h_ctx, c_cand)` across all K slots."""
+        return self.verify_head(self._step_pair_feat(h_ctx, c_cand)).squeeze(-1)
 
     def stop_logit(self, h_ctx: torch.Tensor, c_cand: torch.Tensor) -> torch.Tensor:
         """Return terminal-answer logit for `(h_ctx, c_cand)` (pure concept space, ZERO tokens!)."""
-        return self.stop_head(torch.cat((h_ctx.float(), c_cand.float()), dim=-1)).squeeze(-1)
+        return self.stop_head(self._step_pair_feat(h_ctx, c_cand)).squeeze(-1)
 
     def forward_loss(
         self,
@@ -475,25 +583,22 @@ class PredictiveConceptCore(nn.Module):
         stop_weight: float = 0.15,
         rollout_prob: float = 0.25,
     ) -> tuple[torch.Tensor, dict[str, float]]:
-        """Pure Next-Concept Prediction training loss (Direct JEPA + Rectified Flow + Verify + Stop + MoE).
-        Predicts c_seq[:, t+1] from c_seq[:, :t+1] for all valid transitions (ZERO tokens involved!).
-        Includes scheduled latent self-conditioning (`rollout_prob`) to eliminate multi-step rollout drift!
-        """
-        B, L, D = c_seq.shape
+        """Pure Multi-Slot Next-Concept Prediction training loss (ZERO vocabulary, ZERO tokens!)."""
+        c4, _ = self._to_4d(c_seq)
+        B, L, K, D = c4.shape
         assert L >= 2, "Concept chain needs at least 2 steps"
-        c_in = c_seq[:, :-1]      # (B, L-1, D)
-        c_tgt = c_seq[:, 1:]      # (B, L-1, D)
-        pos = torch.arange(L - 1, device=c_seq.device)[None, :]
+        c_in = c4[:, :-1]         # (B, L-1, K, D)
+        c_tgt = c4[:, 1:]         # (B, L-1, K, D)
+        pos = torch.arange(L - 1, device=c4.device)[None, :]
         valid_mask = pos < (valid_lens[:, None] - 1)
         pad_in = pos >= (valid_lens[:, None] - 1)
 
-        # Scheduled pure-concept rollout self-conditioning: feed 1 own predicted concept back into input!
-        if self.training and rollout_prob > 0.0 and L >= 3 and torch.rand((), device=c_seq.device).item() < rollout_prob:
+        # Scheduled pure-concept rollout self-conditioning
+        if self.training and rollout_prob > 0.0 and L >= 3 and torch.rand((), device=c4.device).item() < rollout_prob:
             with torch.no_grad():
                 h_pre = self.encode_context(c_in, n_cycles=n_cycles, pad_mask=pad_in)
                 c_pred_pre = F.normalize(self.direct_head(h_pre.float()), dim=-1).to(c_in.dtype)
             c_in = c_in.clone()
-            # Replace intermediate step t in [1 .. len-2] with model's own predicted concept from t-1!
             for bi in range(B):
                 vl = int(valid_lens[bi].item())
                 if vl >= 3:
@@ -501,31 +606,31 @@ class PredictiveConceptCore(nn.Module):
                     c_in[bi, t_sub] = c_pred_pre[bi, t_sub - 1]
             self.clear_aux_cache()
 
-        h_ctx = self.encode_context(c_in, n_cycles=n_cycles, pad_mask=pad_in)
+        h_ctx = self.encode_context(c_in, n_cycles=n_cycles, pad_mask=pad_in)  # (B, L-1, K, W)
         fl_loss, metrics = self.flow_head.flow_loss(h_ctx, c_tgt, valid_mask=valid_mask)
 
-        # Direct JEPA Latent Predictor loss: Cosine + Concept-Space InfoNCE on valid transitions (ZERO tokens!)
-        c_dir = F.normalize(self.direct_head(h_ctx.float()), dim=-1)
+        # Per-slot Direct JEPA Cosine + Full-State Concept-Space InfoNCE (ZERO tokens!)
+        c_dir = F.normalize(self.direct_head(h_ctx.float()), dim=-1)           # (B, L-1, K, D)
         c_tgt_u = F.normalize(c_tgt.float(), dim=-1)
         w = valid_mask.float()
         w_denom = w.sum().clamp_min(1.0)
-        dir_cos_per = (c_dir * c_tgt_u).sum(dim=-1)
-        dir_cos_loss = ((1.0 - dir_cos_per) * w).sum() / w_denom
-        # Concept-space InfoNCE across all valid transitions in batch (sharp discriminative targets, no blur!)
+        slot_cos_per = (c_dir * c_tgt_u).sum(dim=-1).mean(dim=-1)              # (B, L-1)
+        dir_cos_loss = ((1.0 - slot_cos_per) * w).sum() / w_denom
+
         flat_mask = valid_mask.reshape(-1)
-        pred_v = c_dir.reshape(-1, D)[flat_mask]
-        tgt_v = c_tgt_u.reshape(-1, D)[flat_mask]
+        pred_v = F.normalize(c_dir.reshape(-1, K * D)[flat_mask], dim=-1)
+        tgt_v = F.normalize(c_tgt_u.reshape(-1, K * D)[flat_mask], dim=-1)
         if pred_v.size(0) >= 2:
             if pred_v.size(0) > 256:
                 pred_v, tgt_v = pred_v[:256], tgt_v[:256]
             c_logits = (pred_v @ tgt_v.T) / 0.08
             c_nce = F.cross_entropy(c_logits, torch.arange(pred_v.size(0), device=c_logits.device))
         else:
-            c_nce = torch.zeros((), device=c_seq.device)
-        metrics["dir_cos"] = float(((dir_cos_per.detach() * w).sum() / w_denom).item())
+            c_nce = torch.zeros((), device=c4.device)
+        metrics["dir_cos"] = float(((slot_cos_per.detach() * w).sum() / w_denom).item())
         metrics["c_nce"] = float(c_nce.item())
 
-        # Verify Head contrastive loss: true next concept vs shifted hard-negative concept in batch!
+        # Verify Head contrastive loss (true multi-slot state vs hard-negative shifted state)
         neg_tgt = torch.roll(c_tgt_u, shifts=1, dims=0)
         pos_logit = self.verify_score(h_ctx.detach(), c_tgt_u)
         neg_logit = self.verify_score(h_ctx.detach(), neg_tgt)
@@ -533,7 +638,7 @@ class PredictiveConceptCore(nn.Module):
         v_neg = F.binary_cross_entropy_with_logits(neg_logit, torch.zeros_like(neg_logit), reduction="none")
         ver_l = (0.5 * (v_pos + v_neg) * w).sum() / w_denom
 
-        # Autonomous Stop Head loss: 1.0 strictly at the final transition (pos == valid_len - 2), 0.0 earlier!
+        # Autonomous Stop Head loss
         is_term = (pos == (valid_lens[:, None] - 2)).float()
         st_logit = self.stop_logit(h_ctx.detach(), c_dir.detach())
         st_l = (F.binary_cross_entropy_with_logits(st_logit, is_term, reduction="none") * w).sum() / w_denom
@@ -561,24 +666,27 @@ class PredictiveConceptCore(nn.Module):
         verify_threshold: float = 0.70,
         deterministic: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, int]:
-        """Predict next concept vector c_{L+1} purely in concept space, choosing best of Direct JEPA vs Flow ODE via verify_head."""
+        """Predict next multi-slot concept state `(B, K, D)` purely in concept space via verify_head."""
+        c4, was_3d = self._to_4d(c_seq)
         c_min = min_cycles if min_cycles is not None else self.cfg.core_loops
         best_c = None
         best_conf = None
         used_cycles = c_min
         for k in range(c_min, max(c_min, max_cycles) + 1):
-            h_ctx = self.encode_context(c_seq, n_cycles=k)
-            h_last = h_ctx[:, -1]  # (B, W)
+            h_ctx = self.encode_context(c4, n_cycles=k)
+            h_last = h_ctx[:, -1]                                     # (B, K, W)
             c_dir = F.normalize(self.direct_head(h_last.float()), dim=-1)
             c_flw = self.flow_head.sample(h_last, n_steps=n_flow_steps, deterministic=deterministic)
             conf_dir = torch.sigmoid(self.verify_score(h_last, c_dir))
             conf_flw = torch.sigmoid(self.verify_score(h_last, c_flw))
-            pick_flw = (conf_flw > conf_dir).unsqueeze(-1)
+            pick_flw = (conf_flw > conf_dir).view(-1, 1, 1)
             c_hat = torch.where(pick_flw, c_flw, c_dir)
             conf = torch.maximum(conf_dir, conf_flw)
             best_c, best_conf, used_cycles = c_hat, conf, k
             if float(conf.mean().item()) >= verify_threshold:
                 break
+        if was_3d:
+            best_c = best_c.squeeze(1)  # type: ignore[union-attr]
         return best_c, best_conf, used_cycles  # type: ignore[return-value]
 
     @torch.no_grad()
@@ -589,7 +697,7 @@ class PredictiveConceptCore(nn.Module):
         n_flow_steps: int = 8,
         deterministic: bool = True,
     ) -> list[torch.Tensor]:
-        """Multi-step pure-latent thinking rollout: generates `n_thought_steps` concepts without emitting any token!"""
+        """Multi-step pure-latent thinking rollout without emitting any token!"""
         cur = c_seq
         generated: list[torch.Tensor] = []
         for _ in range(n_thought_steps):
@@ -610,15 +718,14 @@ class PredictiveConceptCore(nn.Module):
         verify_threshold: float = 0.70,
         deterministic: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, int, int, list[torch.Tensor]]:
-        """Autonomous multi-step concept thinking: rolls out pure latent concepts until `stop_head` fires!
-        Returns `(final_c, final_conf, total_cycles, n_thoughts, thought_trace)` — ZERO tokens emitted!
-        """
-        cur = c_seq
+        """Autonomous multi-step concept thinking until `stop_head` fires — ZERO tokens emitted!"""
+        c4, was_3d = self._to_4d(c_seq)
+        cur = c4
         thoughts: list[torch.Tensor] = []
         total_cycles = 0
         final_c = None
         final_conf = None
-        for step_idx in range(1, max(1, max_thought_steps) + 1):
+        for _ in range(max(1, max_thought_steps)):
             c_next, conf, cyc = self.predict_next_concept(
                 cur, n_flow_steps=n_flow_steps, min_cycles=min_cycles,
                 max_cycles=max_cycles, verify_threshold=verify_threshold, deterministic=deterministic,
@@ -626,8 +733,8 @@ class PredictiveConceptCore(nn.Module):
             h_last = self.encode_context(cur, n_cycles=cyc)[:, -1]
             sp = float(torch.sigmoid(self.stop_logit(h_last, c_next)).mean().item())
             total_cycles += cyc
-            thoughts.append(c_next)
-            final_c, final_conf = c_next, conf
+            thoughts.append(c_next.squeeze(1) if was_3d else c_next)
+            final_c, final_conf = (c_next.squeeze(1) if was_3d else c_next), conf
             cur = torch.cat((cur, c_next.unsqueeze(1)), dim=1)
             if sp >= stop_threshold:
                 break
@@ -635,15 +742,15 @@ class PredictiveConceptCore(nn.Module):
 
 
 # ---------------------------------------------------------------------------
-# 5. Unordered Position-Free Whole-Word Copy Bank + ConceptDecoder (D_theta)
+# 5. Unordered Whole-Word/Number Copy Bank + Multi-Slot ConceptDecoder (D_theta)
 # ---------------------------------------------------------------------------
 
 _ALPHA_WORD_RE = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ]+(?:'[A-Za-zÀ-ÖØ-öø-ÿ]+)?")
-_HYBRID_TOKEN_RE = re.compile(
-    r"[0-9]|[A-Za-zÀ-ÖØ-öø-ÿ]+(?:'[A-Za-zÀ-ÖØ-öø-ÿ]+)?|>=|<=|!=|->|●|[^\s]"
+_WORD_NUM_EXTRACT_RE = re.compile(r"-?\d+|[A-Za-zÀ-ÖØ-öø-ÿ]+(?:'[A-Za-zÀ-ÖØ-öø-ÿ]+)?")
+_WORD_NUM_TOKEN_RE = re.compile(
+    r"-?\d+|[A-Za-zÀ-ÖØ-öø-ÿ]+(?:'[A-Za-zÀ-ÖØ-öø-ÿ]+)?|>=|<=|!=|->|●|[^\s]"
 )
 
-# Structural/template Italian words emitted from D_theta's normal vocabulary (NOT copied from word bank)
 _COPY_STOPWORDS: frozenset[str] = frozenset({
     "risposta", "trova", "non", "determinabile", "equivalente", "che", "per", "tra", "con",
     "del", "dei", "della", "dello", "delle", "degli", "nel", "nei", "nella", "nello", "nelle",
@@ -666,7 +773,7 @@ def build_unordered_copy_bank(
     context_id_seqs: list[list[int]],
     max_bank: int = 96,
 ) -> tuple[list[int], list[int]]:
-    """Legacy v9.2 permutation-invariant token-pair copy bank (kept for backward compatibility)."""
+    """Legacy v9.2 permutation-invariant token-pair copy bank."""
     pairs: set[tuple[int, int]] = set()
     for seq in context_id_seqs:
         prev = BOS_TXT
@@ -685,21 +792,25 @@ def build_unordered_word_bank(
     context_steps: list[str],
     base_sym_to_id: dict[str, int] | None = None,
     max_words: int = 48,
+    include_numbers: bool = True,
 ) -> list[str]:
-    """Build a 100% PERMUTATION-INVARIANT, POSITION-FREE Whole-Word Copy Bank.
-    - Extracts unique alphabetic content words (`len >= 3`, not stopwords/symbols) across context steps.
+    """Build a 100% PERMUTATION-INVARIANT, POSITION-FREE Whole-Word (+ optional Whole-Number) Copy Bank.
+    - Extracts unique alphabetic content words (`len >= 3`, not stopwords/symbols) AND integer operands.
     - Deduplicates into a set and SORTS ALPHABETICALLY -> destroys ALL sentence, step & word order!
-    - Atomic whole-word emission eliminates syllable loops (`planserserser...`) & truncation (`la per`)!
     """
-    words: set[str] = set()
+    items: set[str] = set()
     syms = base_sym_to_id or {}
+    rx = _WORD_NUM_EXTRACT_RE if include_numbers else _ALPHA_WORD_RE
     for s in context_steps:
-        for w in _ALPHA_WORD_RE.findall(s):
+        for w in rx.findall(s):
             low = w.lower()
+            if low.lstrip("-").isdigit():
+                items.add(low)
+                continue
             if len(low) < 3 or low in _COPY_STOPWORDS or low in syms:
                 continue
-            words.add(low)
-    return sorted(words)[:max_words]
+            items.add(low)
+    return sorted(items)[:max_words]
 
 
 def encode_target_with_word_bank(
@@ -707,17 +818,18 @@ def encode_target_with_word_bank(
     bank_words: list[str],
     tok: Any,
     add_bos: bool = True,
+    start_tok: int = BOS_TXT,
     add_end: bool = True,
 ) -> list[int]:
-    """Encode target sentence into hybrid action IDs: `0..V-1` (vocab tokens) + `V..V+M-1` (whole-word copy)."""
+    """Encode target sentence into hybrid action IDs: `0..V-1` (vocab tokens) + `V..V+M-1` (whole-word/number copy)."""
     V = tok.vocab_size
     word_to_idx = {w: i for i, w in enumerate(bank_words)}
     actions: list[int] = []
     if add_bos:
-        actions.append(BOS_TXT)
-    for m in _HYBRID_TOKEN_RE.findall(text.strip()):
+        actions.append(start_tok)
+    for m in _WORD_NUM_TOKEN_RE.findall(text.strip()):
         low = m.lower()
-        if any(ch.isalpha() for ch in low) and low in word_to_idx:
+        if low in word_to_idx:
             actions.append(V + word_to_idx[low])
         else:
             actions.extend(tok.encode(m, add_end=False))
@@ -731,34 +843,55 @@ def decode_actions_with_word_bank(
     bank_words: list[str],
     tok: Any,
 ) -> str:
-    """Expand hybrid action IDs (`0..V-1` + `V..V+M-1` whole-word copy) back into clean Italian text."""
+    """Expand hybrid action IDs (`0..V-1` + `V..V+M-1` whole-word/number copy) cleanly preserving spaces between copied items."""
     V = tok.vocab_size
-    tok_ids: list[int] = []
+    segments: list[str] = []
+    cur_buf: list[int] = []
+
+    def _flush() -> None:
+        if cur_buf:
+            s = tok.decode(cur_buf).strip()
+            if s:
+                segments.append(s)
+            cur_buf.clear()
+
     for aid in action_ids:
         if aid == END:
             break
         if aid >= V:
+            _flush()
             w_idx = aid - V
             if 0 <= w_idx < len(bank_words):
-                tok_ids.extend(tok.encode(bank_words[w_idx], add_end=False))
+                segments.append(bank_words[w_idx])
         else:
-            tok_ids.append(aid)
-    return tok.decode(tok_ids)
+            cur_buf.append(aid)
+    _flush()
+    out = " ".join(segments)
+    out = re.sub(r"\s+([.,!?;:])", r"\1", out)
+    # Re-attach unary minus right after '=' or at start (e.g. "= - 13" -> "= -13")
+    out = re.sub(r"([=:,]|^)\s*-\s+(\d+)", r"\1 -\2", out)
+    return out.strip()
 
 
 class ConceptDecoder(nn.Module):
-    """Outer 'Mouth': verbalizes concept vector c in R^D via 4 Concept Slots + Unordered Whole-Word Copy Pointer."""
+    """Outer 'Mouth': verbalizes K orthogonal concept slots `(B, K, D)` via Slot-Selective Bounded-Cosine Copy Pointer.
+    Supports dual verbalization modes: `start_tok=BOS_TXT` (Italian) or `start_tok=BOS_FORMAL` (canonical v7 formula!).
+    """
 
     def __init__(self, cfg: ConceptConfig):
         super().__init__()
         self.cfg = cfg
         W = cfg.width
         D = cfg.concept_dim
-        S = max(1, cfg.dec_concept_slots)
-        self.n_concept_slots = S
+        K = max(1, cfg.n_concept_slots)
+        self.n_slots = K
+        # Prefix consists of K per-slot concept tokens + 1 global summary token -> S = K + 1 tokens!
+        self.n_concept_slots = K + 1
         self.tok = nn.Embedding(cfg.vocab_size, W)
-        self.concept_prefix = nn.Linear(D, S * W)
-        self.concept_cond = nn.Linear(D, W)
+        self.slot_prefix_proj = nn.Linear(D, W)
+        self.slot_prefix_emb = nn.Embedding(K, W)
+        self.global_prefix = nn.Linear(K * D, W)
+        self.concept_cond = nn.Linear(K * D, W)
         self.register_buffer("slopes", alibi_slopes(cfg.heads), persistent=False)
         self.blocks = nn.ModuleList([
             TransformerBlock(W, cfg.heads, cfg.dropout, use_rmsnorm=True, qk_norm=True)
@@ -767,24 +900,28 @@ class ConceptDecoder(nn.Module):
         self.norm = RMSNorm(W)
         self.head = nn.Linear(W, cfg.vocab_size, bias=False)
 
-        # Unordered Position-Free Whole-Word Copy Pointer (bounded cosine + role matching -> zero OOV overfit!)
+        # Slot-Selective Bounded-Cosine Whole-Word/Number Copy Pointer + Causal Coverage!
         self.use_copy_pointer = bool(cfg.use_copy_pointer)
         if self.use_copy_pointer:
             self.word_in_proj = nn.Linear(W + D, W)
             self.word_key_proj = nn.Linear(W + D, D, bias=False)
             self.word_query_proj = nn.Linear(W, D, bias=False)
-            # Per-step scalar gates weighting direct `z_hat · E(w)` vs role-specific `q_role(h_t) · k_role(w)` + copy bias
+            # Softmax over K concept slots: chooses WHICH role slot queries the unordered word bank at each step t!
+            self.slot_selector = nn.Linear(W, K)
             self.copy_scales = nn.Linear(W, 3)
             self.copy_bias = nn.Parameter(torch.zeros(1))
-            # Causal Coverage / Repetition penalty (See et al., 2017): discourages copying the same word twice!
-            self.repeat_penalty = nn.Parameter(torch.tensor(2.0))
+            self.repeat_penalty = nn.Parameter(torch.tensor(4.0))
+
+    def _norm_c_slots(self, c: torch.Tensor) -> torch.Tensor:
+        if c.ndim == 2:
+            return c.unsqueeze(1).expand(-1, self.n_slots, -1)
+        return c
 
     def _embed_actions(
         self,
         action_ids: torch.Tensor,
         word_embs: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Embed hybrid action IDs (`< V` via `self.tok`, `>= V` via `self.word_in_proj(word_embs[aid - V])`)."""
         V = self.cfg.vocab_size
         safe_tok = action_ids.clamp(0, V - 1)
         emb = self.tok(safe_tok)
@@ -795,11 +932,19 @@ class ConceptDecoder(nn.Module):
             return emb
         M = word_embs.size(1)
         w_idx = (action_ids - V).clamp(0, max(M - 1, 0))
-        # Gather word embeddings per batch item: (B, T, W+D)
         gather_idx = w_idx.unsqueeze(-1).expand(-1, -1, word_embs.size(-1))
         w_vec = torch.gather(word_embs.to(emb.dtype), dim=1, index=gather_idx)
         w_proj = self.word_in_proj(w_vec.float()).to(emb.dtype)
         return torch.where(is_copy.unsqueeze(-1), w_proj, emb)
+
+    def _build_prefix(self, c3: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        B, K, _ = c3.shape
+        c_flat = c3.float().reshape(B, -1)
+        s_tok = self.slot_prefix_proj(c3.float()) + self.slot_prefix_emb.weight[:K].unsqueeze(0)  # (B, K, W)
+        g_tok = self.global_prefix(c_flat).unsqueeze(1)                                            # (B, 1, W)
+        prefix = torch.cat((g_tok, s_tok), dim=1)                                                  # (B, K+1, W)
+        c_bias = self.concept_cond(c_flat).unsqueeze(1)                                            # (B, 1, W)
+        return prefix, c_bias
 
     def _encode_hidden(
         self,
@@ -808,12 +953,11 @@ class ConceptDecoder(nn.Module):
         word_embs: torch.Tensor | None = None,
     ) -> torch.Tensor:
         B, T = x_tok.shape
+        c3 = self._norm_c_slots(c)
         S = self.n_concept_slots
-        W = self.cfg.width
-        c_slots = self.concept_prefix(c.float()).view(B, S, W)        # (B, S, W)
-        c_bias = self.concept_cond(c.float()).unsqueeze(1)            # (B, 1, W)
+        c_prefix, c_bias = self._build_prefix(c3)
         h_tok = self._embed_actions(x_tok, word_embs=word_embs) + c_bias.to(self.tok.weight.dtype)
-        h = torch.cat((c_slots.to(h_tok.dtype), h_tok), dim=1)        # (B, S+T, W)
+        h = torch.cat((c_prefix.to(h_tok.dtype), h_tok), dim=1)       # (B, S+T, W)
         pad_mask = torch.cat((torch.zeros((B, S), dtype=torch.bool, device=x_tok.device), x_tok == PAD), dim=1)
         bias = build_attention_bias(B, S + T, self.cfg.heads, x_tok.device, None, self.slopes, pad_mask=pad_mask)
         for blk in self.blocks:
@@ -827,21 +971,25 @@ class ConceptDecoder(nn.Module):
         word_embs: torch.Tensor | None = None,
         word_mask: torch.Tensor | None = None,
         copied_mask: torch.Tensor | None = None,
+        hard_no_repeat: bool = False,
     ) -> torch.Tensor:
-        """Compute unified logits: `(B, T, V)` without word bank, or `(B, T, V + M)` with bounded-cosine Whole-Word Copy."""
+        """Unified logits: `(B, T, V)` or `(B, T, V + M)` with Slot-Selective Bounded-Cosine Copy Pointer."""
         vocab_logits = self.head(h_norm).float()
         if (not self.use_copy_pointer) or word_embs is None or word_mask is None:
             return vocab_logits
 
         W = self.cfg.width
         D = self.cfg.concept_dim
+        c3 = F.normalize(self._norm_c_slots(c).float(), dim=-1)       # (B, K, D)
         we = word_embs.float()                                        # (B, M, W + D)
-        # 1. Exact parameter-free concept cosine: z_hat · E_theta(w) in [-1, 1] (zero OOV overfit!)
         w_enc = F.normalize(we[..., W:W + D], dim=-1)                 # (B, M, D)
-        c_unit = F.normalize(c.float(), dim=-1).unsqueeze(1)          # (B, 1, D)
-        direct_cos = torch.bmm(c_unit, w_enc.transpose(1, 2))         # (B, 1, M)
 
-        # 2. Bounded cosine role matching: disambiguates slot role (e.g. object vs place) without memorizing train words!
+        # 1. Slot-Selective Parameter-Free Cosine: pi_t(k) selects WHICH concept slot queries the word bank!
+        slot_cos = torch.bmm(c3, w_enc.transpose(1, 2))               # (B, K, M) in [-1, 1]
+        slot_pi = F.softmax(self.slot_selector(h_norm.float()), dim=-1)  # (B, T, K)
+        direct_cos = torch.bmm(slot_pi, slot_cos)                     # (B, T, M) in [-1, 1]
+
+        # 2. Bounded cosine role matching (zero exploding OOV dot products!)
         delta_k = self.word_key_proj(we)
         if self.training:
             delta_k = F.dropout(delta_k, p=0.30, training=True)
@@ -849,29 +997,29 @@ class ConceptDecoder(nn.Module):
         q_role = F.normalize(self.word_query_proj(h_norm.float()), dim=-1)  # (B, T, D)
         role_cos = torch.bmm(q_role, k_role.transpose(1, 2))          # (B, T, M)
 
-        # Per-position positive temperatures + dynamic copy bias + causal coverage penalty on already-copied words
         sc = self.copy_scales(h_norm.float())                         # (B, T, 3)
-        g_dir = F.softplus(sc[..., 0:1]) * 4.0                        # >= 0
-        g_role = F.softplus(sc[..., 1:2]) * 4.0                       # >= 0
+        g_dir = F.softplus(sc[..., 0:1]) * 4.0
+        g_role = F.softplus(sc[..., 1:2]) * 4.0
         b_dyn = sc[..., 2:3] + self.copy_bias.float()
         copy_logits = g_dir * direct_cos + g_role * role_cos + b_dyn  # (B, T, M)
+
         if copied_mask is not None:
-            # copied_mask: (B, T, M) bool — True iff word m was ALREADY copied at a strictly earlier position < t!
-            copy_logits = copy_logits - F.softplus(self.repeat_penalty.float()) * copied_mask.float()
+            if hard_no_repeat:
+                copy_logits = copy_logits.masked_fill(copied_mask, -1e9)
+            else:
+                copy_logits = copy_logits - F.softplus(self.repeat_penalty.float()) * copied_mask.float()
         copy_logits = copy_logits.masked_fill(~word_mask.unsqueeze(1), -1e9)
         return torch.cat((vocab_logits, copy_logits), dim=-1)
 
     @staticmethod
     def _build_causal_copied_mask(action_ids: torch.Tensor, vocab_size: int, M: int) -> torch.Tensor:
         """Strictly causal coverage mask `(B, T, M)`: True at `(b, t, m)` iff word `m` appeared in `action_ids[b, :t+1]`."""
-        B, T = action_ids.shape
         is_copy = (action_ids >= vocab_size) & (action_ids < vocab_size + M)
         w_idx = (action_ids - vocab_size).clamp(0, max(M - 1, 0))
         one_hot = F.one_hot(w_idx, num_classes=M).to(torch.int32) * is_copy.unsqueeze(-1).to(torch.int32)
         return one_hot.cumsum(dim=1) > 0
 
     def forward(self, c: torch.Tensor, x_tok: torch.Tensor) -> torch.Tensor:
-        """Teacher-forced forward returning raw vocabulary logits (B, T, V) for backward compatibility."""
         return self.head(self._encode_hidden(c, x_tok))
 
     def log_probs(
@@ -881,7 +1029,6 @@ class ConceptDecoder(nn.Module):
         word_embs: torch.Tensor | None = None,
         word_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Teacher-forced forward returning exact log-probabilities `(B, T, V)` or `(B, T, V+M)`."""
         h_norm = self._encode_hidden(c, x_tok, word_embs=word_embs)
         copied_mask = (
             self._build_causal_copied_mask(x_tok, self.cfg.vocab_size, word_embs.size(1))
@@ -901,19 +1048,29 @@ class ConceptDecoder(nn.Module):
         use_cache: bool = True,
         word_embs: torch.Tensor | None = None,
         word_mask: torch.Tensor | None = None,
+        start_tok: int = BOS_TXT,
+        hard_no_repeat: bool = False,
     ) -> list[list[int]]:
-        """Greedy verbalization of concept vectors `c (B, D)` into hybrid action IDs (bit-exact KV-cache!)."""
+        """Greedy verbalization of multi-slot concepts `(B, K, D)` with bit-exact KV-cache (BOS_TXT or BOS_FORMAL!)."""
         was_training = self.training
         self.eval()
         B = c.size(0)
         dev = c.device
+        V = self.cfg.vocab_size
+        M = word_embs.size(1) if (self.use_copy_pointer and word_embs is not None) else 0
+
         if not use_cache:
-            seq = torch.full((B, 1), BOS_TXT, dtype=torch.long, device=dev)
+            seq = torch.full((B, 1), start_tok, dtype=torch.long, device=dev)
             done = [False] * B
             out: list[list[int]] = [[] for _ in range(B)]
             for _ in range(max_new):
-                lp = self.log_probs(c, seq, word_embs=word_embs, word_mask=word_mask)[:, -1]
-                nxt = lp.argmax(dim=-1)
+                h_n = self._encode_hidden(c, seq, word_embs=word_embs)
+                cm = self._build_causal_copied_mask(seq, V, M) if M > 0 else None
+                logits = self._readout_logits(
+                    h_n, c, word_embs=word_embs, word_mask=word_mask,
+                    copied_mask=cm, hard_no_repeat=hard_no_repeat,
+                )[:, -1]
+                nxt = logits.argmax(dim=-1)
                 seq = torch.cat((seq, nxt.unsqueeze(1)), dim=1)
                 for i in range(B):
                     if not done[i]:
@@ -926,17 +1083,13 @@ class ConceptDecoder(nn.Module):
             self.train(was_training)
             return out
 
-        # Bit-exact KV-cache decode: prefill [concept_slots (S), BOS_TXT] then step action-by-action!
+        c3 = self._norm_c_slots(c)
         S = self.n_concept_slots
-        W = self.cfg.width
-        V = self.cfg.vocab_size
-        M = word_embs.size(1) if (self.use_copy_pointer and word_embs is not None) else 0
         copied_state = torch.zeros((B, 1, M), dtype=torch.bool, device=dev) if M > 0 else None
 
-        c_slots = self.concept_prefix(c.float()).view(B, S, W)
-        c_bias = self.concept_cond(c.float()).unsqueeze(1)
-        bos = torch.full((B, 1), BOS_TXT, dtype=torch.long, device=dev)
-        h0 = torch.cat((c_slots, self.tok(bos).float() + c_bias), dim=1).to(self.tok.weight.dtype)
+        c_prefix, c_bias = self._build_prefix(c3)
+        bos = torch.full((B, 1), start_tok, dtype=torch.long, device=dev)
+        h0 = torch.cat((c_prefix, self.tok(bos).float() + c_bias), dim=1).to(self.tok.weight.dtype)
         bias0 = build_attention_bias(B, S + 1, self.cfg.heads, dev, None, self.slopes)
         caches: list[dict[str, torch.Tensor]] = []
         h = h0
@@ -944,7 +1097,8 @@ class ConceptDecoder(nn.Module):
             h, bc = blk.forward_prefill(h, bias0, max_len=S + 1 + max_new)
             caches.append(bc)
         logits = self._readout_logits(
-            self.norm(h[:, -1:]), c, word_embs=word_embs, word_mask=word_mask, copied_mask=copied_state,
+            self.norm(h[:, -1:]), c, word_embs=word_embs, word_mask=word_mask,
+            copied_mask=copied_state, hard_no_repeat=hard_no_repeat,
         )[:, 0]
         done = [False] * B
         out = [[] for _ in range(B)]
@@ -967,7 +1121,8 @@ class ConceptDecoder(nn.Module):
             for blk, bc in zip(self.blocks, caches):
                 hx = blk.forward_step(hx, bc, self.slopes)
             logits = self._readout_logits(
-                self.norm(hx[:, -1:]), c, word_embs=word_embs, word_mask=word_mask, copied_mask=copied_state,
+                self.norm(hx[:, -1:]), c, word_embs=word_embs, word_mask=word_mask,
+                copied_mask=copied_state, hard_no_repeat=hard_no_repeat,
             )[:, 0]
         self.train(was_training)
         return out
@@ -984,6 +1139,8 @@ class DensePointerBridge(nn.Module):
         super().__init__()
         self.cfg = cfg
         W = cfg.width
+        K = max(1, cfg.n_concept_slots)
+        self.n_slots = K
         self.tok = nn.Embedding(cfg.vocab_size, W)
         self.concept_gate = nn.Linear(cfg.concept_dim, W)
         self.register_buffer("slopes", alibi_slopes(cfg.heads), persistent=False)
@@ -992,7 +1149,7 @@ class DensePointerBridge(nn.Module):
                 W, cfg.heads, cfg.dropout,
                 closed_loop=True, gated_reset=True, dual_bookmark=True,
                 use_rmsnorm=True, qk_norm=True, logit_cap=30.0,
-                moe_experts=0,  # STRICTLY DENSE: preserves 20-digit OOD pointer stability!
+                moe_experts=0,
             ) if i % 2 == 0
             else TransformerBlock(W, cfg.heads, cfg.dropout, use_rmsnorm=True, qk_norm=True, moe_experts=0)
             for i in range(max(2, cfg.pointer_layers))
@@ -1003,7 +1160,8 @@ class DensePointerBridge(nn.Module):
     def forward(self, h: torch.Tensor, prefix_lens: torch.Tensor, concept_cond: torch.Tensor | None = None) -> torch.Tensor:
         B, T, _ = h.shape
         if concept_cond is not None:
-            h = h + self.concept_gate(concept_cond.float()).unsqueeze(1).to(h.dtype)
+            cc = concept_cond.float().mean(dim=1) if concept_cond.ndim == 3 else concept_cond.float()
+            h = h + self.concept_gate(cc).unsqueeze(1).to(h.dtype)
         shift_bias = build_attention_bias(B, T, self.cfg.heads, h.device, prefix_lens, None)
         alibi_bias = build_attention_bias(B, T, self.cfg.heads, h.device, prefix_lens, self.slopes)
         for blk in self.blocks:
@@ -1016,7 +1174,6 @@ class DensePointerBridge(nn.Module):
         prefix_lens: torch.Tensor,
         concept_cond: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Prefix-LM token-level forward returning exact logits (B, T, V) using 100% dense Shift-Pointers."""
         h = self.tok(x_ids)
         return self.head(self.forward(h, prefix_lens, concept_cond=concept_cond))
 
@@ -1028,7 +1185,6 @@ class DensePointerBridge(nn.Module):
         max_new: int = 32,
         device: str | torch.device | None = None,
     ) -> list[int]:
-        """Autoregressively execute a formal expression (e.g. `somma 46 36 =`) digit-by-digit with Shift-Pointers."""
         was_training = self.training
         self.eval()
         dev = device or next(self.parameters()).device
@@ -1049,11 +1205,11 @@ class DensePointerBridge(nn.Module):
 
 
 # ---------------------------------------------------------------------------
-# 7. Full Dual-Stream ConceptWorldModel v9 Wrapper
+# 7. Full Multi-Slot Dual-Stream ConceptWorldModel v9.4 Wrapper
 # ---------------------------------------------------------------------------
 
 class ConceptWorldModel(nn.Module):
-    """Unified NeuroSleep v9 container bundling E_theta, W_theta (zero-token brain), D_theta, and DensePointerBridge."""
+    """Unified NeuroSleep v9.4 container bundling E_theta, W_theta (100% token-free), D_theta, and DensePointerBridge."""
 
     def __init__(self, cfg: ConceptConfig):
         super().__init__()

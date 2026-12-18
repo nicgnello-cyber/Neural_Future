@@ -21,6 +21,7 @@ from neurosleep.vocab import END, ID_TO_TOKEN, PAD, TOKEN_TO_ID, VOCAB_SIZE as B
 
 BOS_TXT = BASE_VOCAB_SIZE          # 117
 CLS_CONCEPT = BASE_VOCAB_SIZE + 1  # 118
+BOS_FORMAL = CLS_CONCEPT           # 118: Formal translation mode (Italian prose -> canonical v7/v8 command)
 UNK_TXT = BASE_VOCAB_SIZE + 2      # 119
 BPE_START = BASE_VOCAB_SIZE + 3    # 120
 
