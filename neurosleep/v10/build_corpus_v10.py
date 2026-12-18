@@ -32,6 +32,10 @@ from typing import Any
 from neurosleep.v9.build_corpus_it import (
     _clean_text,
     _contains_forbidden,
+    _extract_pdf_text,
+    _is_clean_prose_sentence,
+    _looks_like_drama_or_archaic_verse,
+    _normalize_book_text,
     _split_sentences,
     _test_only_forbidden_tokens,
     convert_gsm8k_italian,
@@ -39,7 +43,6 @@ from neurosleep.v9.build_corpus_it import (
     convert_squad_italian,
     convert_xnli_italian,
     fetch_hf_rows,
-    ingest_local_txt_folder,
 )
 from neurosleep.v9.dataset import (
     STARTER_HUMAN_OOD,
@@ -59,8 +62,91 @@ from neurosleep.v10.math_prose_v10 import (
     sample_uncertain_item,
 )
 from neurosleep.v10.modes import MODE_TO_ID, V10_FORMAL_PREFIXES, infer_mode_from_domain
+from neurosleep.v10.roles import annotate_chain_roles, extract_italian_semantic_roles
+from neurosleep.v10.verifier_v10 import verify_formal_answer
 
 _MD_STRIP_RE = re.compile(r"[`*_#]+")
+
+RECOMMENDED_MODE_SAMPLING_WEIGHTS: dict[str, float] = {
+    "MATE": 0.30,
+    "RAGIONAMENTO": 0.28,
+    "CHAT": 0.22,
+    "CONOSCENZA": 0.12,
+    "NARRATIVA": 0.05,
+    "INCERTO": 0.03,
+}
+
+
+def _parse_book_metadata(filename: str) -> tuple[str, str]:
+    """Parse `(title, author)` cleanly from PDF/TXT filenames like `Uno, nessuno e centomila - Luigi Pirandello - PDF.pdf`."""
+    stem = Path(filename).stem
+    stem = re.sub(r"\s*-\s*(?:PDF|FACSIMIL)\b", "", stem, flags=re.IGNORECASE).strip()
+    parts = [p.strip() for p in stem.split(" - ") if p.strip()]
+    title = parts[0] if parts else stem
+    author = parts[1] if len(parts) >= 2 else "Sconosciuto"
+    author = re.sub(r"Resultados de la b[uú]squeda\s+Resultados web\s+", "", author, flags=re.IGNORECASE).strip()
+    return title, author
+
+
+def ingest_full_books_6sent_tagged(
+    raw_dir: Path,
+    span_len: int = 6,
+    stride: int = 3,
+    skip_drama_and_archaic: bool = True,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Ingest ALL clean `span_len`-sentence paragraphs from local `.pdf/.txt/.md` books with full metadata!
+
+    Uses 100% of every clean prose book (instead of throwing away 83%!) and isolates them strictly under
+    `mode='NARRATIVA'` with `source_book`, `author`, `style='prosa_classica'`. The v10 trainer samples
+    `NARRATIVA` at a controlled 5% batch weight so the model reads ALL books without ever hijacking chat!
+    """
+    if not raw_dir.exists():
+        return [], [], []
+    files = sorted(
+        p for p in raw_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in (".txt", ".md", ".pdf")
+    )
+    tr_chains: list[dict[str, Any]] = []
+    te_chains: list[dict[str, Any]] = []
+    book_catalog: list[dict[str, Any]] = []
+
+    for doc_path in files:
+        if doc_path.suffix.lower() == ".pdf":
+            raw = _extract_pdf_text(doc_path)
+            if not raw.strip():
+                print(f"  [warn] {doc_path.name}: nessun testo estraibile", flush=True)
+                continue
+        else:
+            raw = _normalize_book_text(doc_path.read_text(encoding="utf-8", errors="ignore"))
+
+        raw_sents = _split_sentences(raw, min_len=20, max_len=220)
+        if skip_drama_and_archaic:
+            is_bad, reason = _looks_like_drama_or_archaic_verse(raw_sents)
+            if is_bad:
+                print(f"  [skip] {doc_path.name}: escluso automaticamente ({reason})", flush=True)
+                continue
+        sents = [s for s in raw_sents if _is_clean_prose_sentence(s)]
+        eff_len = span_len if len(sents) >= span_len else min(len(sents), 4)
+        if eff_len < 4:
+            continue
+        blocks = [sents[i:i + eff_len] for i in range(0, len(sents) - eff_len + 1, stride)]
+        if not blocks:
+            continue
+        title, author = _parse_book_metadata(doc_path.name)
+        cut = max(1, int(len(blocks) * 0.95))
+        for b in blocks[:cut]:
+            tr_chains.append(_tag_record(dict(
+                domain="custom_text_it", split="train", steps=b, answer=b[-1],
+                source_book=title, author=author, style="prosa_classica",
+            ), "NARRATIVA"))
+        for b in blocks[cut:]:
+            te_chains.append(_tag_record(dict(
+                domain="custom_text_it", split="test", steps=b, answer=b[-1],
+                source_book=title, author=author, style="prosa_classica",
+            ), "NARRATIVA"))
+        book_catalog.append(dict(title=title, author=author, n_train=cut, n_test=len(blocks) - cut, span_len=eff_len))
+        print(f"  [book-full] {title} ({author}): {cut} train + {len(blocks)-cut} test ({eff_len}-sent blocks!)", flush=True)
+    return tr_chains, te_chains, book_catalog
 
 
 def _compact_reply(s: str, max_chars: int = 240) -> str:
@@ -185,7 +271,7 @@ def build_v10_corpus(
     gsm8k_test: int = 500,
     redix_train: int = 2300,
     redix_test: int = 200,
-    max_local_books_chains: int = 3000,
+    book_span_len: int = 6,
     offline_only: bool = False,
     seed: int = 10001,
 ) -> dict[str, Any]:
@@ -214,24 +300,41 @@ def build_v10_corpus(
     v10_tr_ch: list[dict[str, Any]] = []
     v10_te_ch: list[dict[str, Any]] = []
 
+    oracle_checked = 0
     for _ in range(n_math_v10_train):
         cl, ch, (pr, fm) = sample_math_v10_item(rng, "train")
+        vr = verify_formal_answer(fm, ch["answer"])
+        if not vr.ok:
+            raise RuntimeError(f"Oracle audit failed on generated math_v10 train sample {fm}: {vr}")
+        oracle_checked += 1
         v10_tr_cl.append(_tag_record(cl, "MATE"))
         v10_tr_ch.append(_tag_record(ch, "MATE"))
         fp_tr_pos.append(dict(prose=pr, formal=fm, mode="MATE", domain="math_v10"))
     for _ in range(n_math_v10_test):
         cl, ch, (pr, fm) = sample_math_v10_item(rng, "test")
+        vr = verify_formal_answer(fm, ch["answer"])
+        if not vr.ok:
+            raise RuntimeError(f"Oracle audit failed on generated math_v10 test sample {fm}: {vr}")
+        oracle_checked += 1
         v10_te_cl.append(_tag_record(cl, "MATE"))
         v10_te_ch.append(_tag_record(ch, "MATE"))
         fp_te_pos.append(dict(prose=pr, formal=fm, mode="MATE", domain="math_v10"))
 
     for _ in range(n_verify_train):
         cl, ch, (pr, fm) = sample_math_verify_item(rng, "train")
+        vr = verify_formal_answer(fm, ch["answer"])
+        if not vr.ok:
+            raise RuntimeError(f"Oracle audit failed on generated math_verify train sample {fm}: {vr}")
+        oracle_checked += 1
         v10_tr_cl.append(_tag_record(cl, "MATE"))
         v10_tr_ch.append(_tag_record(ch, "MATE"))
         fp_tr_pos.append(dict(prose=pr, formal=fm, mode="MATE", domain="math_verify"))
     for _ in range(n_verify_test):
         cl, ch, (pr, fm) = sample_math_verify_item(rng, "test")
+        vr = verify_formal_answer(fm, ch["answer"])
+        if not vr.ok:
+            raise RuntimeError(f"Oracle audit failed on generated math_verify test sample {fm}: {vr}")
+        oracle_checked += 1
         v10_te_cl.append(_tag_record(cl, "MATE"))
         v10_te_ch.append(_tag_record(ch, "MATE"))
         fp_te_pos.append(dict(prose=pr, formal=fm, mode="MATE", domain="math_verify"))
@@ -387,13 +490,14 @@ def build_v10_corpus(
         ext_te_ch.extend(gch_te)
         ext_stats["gsm8k_it"] = dict(tr_ch=len(gch_tr), te_ch=len(gch_te))
 
-    # 4. [NARRATIVA] Local books strictly isolated under `mode='NARRATIVA'`!
-    if max_local_books_chains > 0:
-        loc_tr, loc_te = ingest_local_txt_folder(raw_dir, max_total_chains=max_local_books_chains, seed=seed + 10)
-        ext_tr_ch.extend(_tag_record(c, "NARRATIVA") for c in loc_tr)
-        ext_te_ch.extend(_tag_record(c, "NARRATIVA") for c in loc_te)
+    # 4. [NARRATIVA] ALL clean 6-sentence blocks from local books, tagged with source_book/author & isolated!
+    book_catalog: list[dict[str, Any]] = []
+    if book_span_len > 0:
+        loc_tr, loc_te, book_catalog = ingest_full_books_6sent_tagged(raw_dir, span_len=book_span_len, stride=3)
+        ext_tr_ch.extend(loc_tr)
+        ext_te_ch.extend(loc_te)
         if loc_tr or loc_te:
-            ext_stats["local_books_narrativa"] = dict(tr_ch=len(loc_tr), te_ch=len(loc_te))
+            ext_stats["local_books_narrativa_full"] = dict(tr_ch=len(loc_tr), te_ch=len(loc_te), n_books=len(book_catalog))
 
     # Add real non-math chat/knowledge queries as hard negative formal pairs (`formal = 'non'`)!
     for ch in ext_tr_ch:
@@ -437,6 +541,17 @@ def build_v10_corpus(
     all_tr_ch = tr_ch + v10_tr_ch + ext_tr_ch
     rng.shuffle(all_tr_cl)
     rng.shuffle(all_tr_ch)
+
+    # 5b. Annotate structured Semantic Roles (`agent / action / target / polarity`) on EVERY chain & cluster!
+    #     Used during training for 4-slot semantic role grounding (zero inline tags needed in user chat!)
+    for ch in all_tr_ch:
+        annotate_chain_roles(ch)
+    for ch in all_te_ch:
+        annotate_chain_roles(ch)
+    for cl in all_tr_cl:
+        cl["view_roles"] = [extract_italian_semantic_roles(v, mode=cl.get("mode", "RAGIONAMENTO")) for v in cl["views"]]
+    for cl in all_te_cl:
+        cl["view_roles"] = [extract_italian_semantic_roles(v, mode=cl.get("mode", "RAGIONAMENTO")) for v in cl["views"]]
 
     # Balance formal pairs (~65% positive math commands / ~35% negative traps+chat+knowledge+uncertain!)
     te_fp_surface = {p["prose"].strip().lower() for p in fp_te_pos + fp_te_neg}
@@ -505,10 +620,14 @@ def build_v10_corpus(
         n_test_chains=len(all_te_ch),
         n_formal_pairs_train=len(fp_tr_all),
         n_formal_pairs_test=len(fp_te_all),
+        oracle_verified_math_samples=oracle_checked,
+        semantic_roles_annotated=True,
+        recommended_mode_sampling_weights=RECOMMENDED_MODE_SAMPLING_WEIGHTS,
         train_chains_by_mode=mode_counts_tr,
         test_chains_by_mode=mode_counts_te,
         train_chains_by_domain=domain_counts_tr,
         external_datasets=ext_stats,
+        local_book_catalog=book_catalog,
         synthetic_audit=audit,
         full_leaked_test_entities=leaked_full,
         human_ood_path=str(human_path),
@@ -522,7 +641,7 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=Path("data_v10"))
     ap.add_argument("--raw-dir", type=Path, default=Path("data_raw_it"))
     ap.add_argument("--vocab-size", type=int, default=8192)
-    ap.add_argument("--max-local-books-chains", type=int, default=3000)
+    ap.add_argument("--book-span-len", type=int, default=6)
     ap.add_argument("--offline-only", action="store_true")
     ap.add_argument("--seed", type=int, default=10001)
     args = ap.parse_args()
@@ -531,7 +650,7 @@ def main() -> None:
         out_dir=args.out,
         raw_dir=args.raw_dir,
         vocab_size=args.vocab_size,
-        max_local_books_chains=args.max_local_books_chains,
+        book_span_len=args.book_span_len,
         offline_only=args.offline_only,
         seed=args.seed,
     )
