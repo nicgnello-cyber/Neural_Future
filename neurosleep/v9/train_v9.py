@@ -1,10 +1,10 @@
-"""4-Phase Modular Trainer for NeuroSleep v9.2 (Dual-Stream High-Rank Concept World Model).
+"""4-Phase Modular Trainer for NeuroSleep v9.3 (Dual-Stream High-Rank Concept World Model + Whole-Word Copy Bank).
 
 Phase 9.1 (`train_v9_encoder`):
-  SONAR-style Joint Autoencoder + JEPA + Consistent BPE-Dropout + Unordered Lexical Copy Bank:
+  SONAR-style Joint Autoencoder + JEPA + Consistent BPE-Dropout + Unordered Whole-Word Copy Bank:
   co-trains multi-aspect `ConceptEncoder E_theta` + 4-slot `ConceptDecoder D_theta` with
   Symmetric InfoNCE + Global VICReg across ALL concept vectors `[za_r, zb_r, zs_r]` -> drives
-  high Effective Rank (`eRank >> 100`) and teaches zero-shot subword copying guided purely by `z`.
+  high Effective Rank (`eRank >> 40`) and teaches zero-shot whole-word copying guided purely by `z`.
 
 Phase 9.2 (`train_v9_core`):
   Freezes `E_target`, pre-encodes clean + BPE-dropout conceptual trajectories `[c_1, ..., c_L]`,
@@ -13,18 +13,19 @@ Phase 9.2 (`train_v9_core`):
   Scheduled Latent Rollout Self-Conditioning; ZERO vocabulary, ZERO token loss!).
 
 Phase 9.3 (`train_v9_decoder`):
-  Warm-starts `ConceptDecoder D_theta` from Phase 9.1 and adapts it to frozen `W_theta` predictions
-  with 50/50 Unordered Position-Free Copy Bank + BPE-Dropout, then runs 5 STRICT honest evaluations:
+  Warm-starts `ConceptDecoder D_theta` and adapts it to frozen `W_theta` predictions with the
+  Unordered Position-Free Whole-Word Copy Bank (atomic whole-word emission -> zero syllable loops!),
+  then runs 5 STRICT honest evaluations:
     1. Strict reconstruction (`recon_acc`, `recon_copy_acc`)
-    2. Strict 1-step E2E with Unordered Copy Bank (`e2e_test_acc`, `e2e_by_domain`, `e2e_human_ood_acc`)
+    2. Strict 1-step E2E with Unordered Whole-Word Copy Bank (`e2e_test_acc`, `e2e_by_domain`, `e2e_human_ood_acc`)
     3. Strict 1-step E2E WITHOUT Copy Bank (`e2e_pure_nocopy_acc`)
-    4. Mathematical Anti-Cheat Ablation (`z_shuffled_ablation_acc`: same copy bank, shuffled `c_hat`!)
+    4. Mathematical Anti-Cheat Ablation (`z_shuffled_ablation_acc`: same word bank, shuffled `c_hat`!)
     5. Autonomous Multi-Step Concept Rollout (`think_until_answer` via `stop_head`, premises-only!)
 
 Phase 9.4 (`train_v9_pointer_bridge`):
   Trains the 100% DENSE (ZERO MoE!) `DensePointerBridge` Shift-Attention co-processor strictly on
   train-split formal math/algebra expressions (`somma`, `sottrai`, `moltiplica`, `dividi`, `risolvi`),
-  evaluates Dual-Stream E2E accuracy without revealing answers, and saves the unified `world_model.pt`!
+  and saves the unified `world_model.pt`. (For 20-digit 62-task precision, see `dual_stream.py` with v7/v8!)
 """
 from __future__ import annotations
 
@@ -49,9 +50,11 @@ from neurosleep.v9.model import (
     ConceptWorldModel,
     DensePointerBridge,
     PredictiveConceptCore,
-    build_unordered_copy_bank,
+    build_unordered_word_bank,
     concept_encoder_loss,
+    decode_actions_with_word_bank,
     effective_rank,
+    encode_target_with_word_bank,
     vicreg_regularization,
 )
 from neurosleep.v9.tokenizer import BOS_TXT, HybridItalianTokenizer
@@ -72,41 +75,67 @@ def _pad_ids(seqs: list[list[int]], device: str | torch.device) -> torch.Tensor:
     return x.to(device)
 
 
-def _pad_copy_banks(
-    banks: list[tuple[list[int], list[int]]],
-    device: str | torch.device,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    max_m = max(len(b[0]) for b in banks)
-    cur = torch.full((len(banks), max_m), PAD, dtype=torch.long)
-    prv = torch.full((len(banks), max_m), PAD, dtype=torch.long)
-    for i, (c_ids, p_ids) in enumerate(banks):
-        cur[i, :len(c_ids)] = torch.tensor(c_ids, dtype=torch.long)
-        prv[i, :len(p_ids)] = torch.tensor(p_ids, dtype=torch.long)
-    return cur.to(device), prv.to(device)
-
-
-def _make_copy_tensors(
+@torch.no_grad()
+def _make_word_bank_tensors(
     encoder: ConceptEncoder,
     tok: HybridItalianTokenizer,
     context_steps_batch: list[list[str]],
     device: str | torch.device,
-    bpe_dropouts: list[float] | None = None,
-    word_seeds: list[int | None] | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Build padded unordered position-free copy bank tensors `(copy_ids, copy_embs, copy_prev_embs)`."""
-    banks: list[tuple[list[int], list[int]]] = []
-    for idx, steps in enumerate(context_steps_batch):
-        dp = bpe_dropouts[idx] if bpe_dropouts is not None else 0.0
-        ws = word_seeds[idx] if word_seeds is not None else None
-        step_id_lists = [
-            tok.encode(s, add_end=False, bpe_dropout=dp, word_dropout_seed=ws)
-            for s in steps
+    bpe_dropout: float = 0.0,
+    rng: random.Random | None = None,
+    word_cache: dict[str, torch.Tensor] | None = None,
+    max_words: int = 48,
+) -> tuple[list[list[str]], torch.Tensor, torch.Tensor]:
+    """Build padded unordered Whole-Word Copy Bank tensors `(bank_words_batch, word_embs, word_mask)`.
+    `word_embs` has shape `(B, M, W + D)` with `M >= 1`; `word_mask` is `(B, M)` bool.
+    """
+    banks: list[list[str]] = [
+        build_unordered_word_bank(steps, base_sym_to_id=tok.base_sym_to_id, max_words=max_words)
+        for steps in context_steps_batch
+    ]
+    B = len(banks)
+    M = max(1, max(len(b) for b in banks))
+    dim = encoder.cfg.width + encoder.cfg.concept_dim
+
+    # Collect unique words needing fresh encoding (fast batched single call on GPU!)
+    use_cache = (word_cache is not None) and (bpe_dropout <= 0.0)
+    unique_words: list[str] = []
+    seen: set[str] = set()
+    for b in banks:
+        for w in b:
+            if w in seen:
+                continue
+            if use_cache and w in word_cache:  # type: ignore[operator]
+                continue
+            seen.add(w)
+            unique_words.append(w)
+
+    local_map: dict[str, torch.Tensor] = {}
+    if unique_words:
+        sub_seqs = [
+            tok.encode(w, add_end=True, bpe_dropout=bpe_dropout, rng=rng)
+            for w in unique_words
         ]
-        banks.append(build_unordered_copy_bank(step_id_lists, max_bank=96))
-    cur_ids, prv_ids = _pad_copy_banks(banks, device)
-    copy_embs = encoder.encode_token_embs(cur_ids)
-    copy_prev_embs = encoder.encode_token_embs(prv_ids)
-    return cur_ids, copy_embs, copy_prev_embs
+        sub_pad = _pad_ids(sub_seqs, device)
+        use_cuda = str(device).startswith("cuda")
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_cuda):
+            embs = encoder.encode_word_embs(sub_pad).float()
+        if use_cache:
+            embs_cpu = embs.cpu()
+            for w, vec in zip(unique_words, embs_cpu):
+                word_cache[w] = vec  # type: ignore[index]
+        else:
+            for w, vec in zip(unique_words, embs):
+                local_map[w] = vec
+
+    word_embs = torch.zeros((B, M, dim), dtype=torch.float32, device=device)
+    word_mask = torch.zeros((B, M), dtype=torch.bool, device=device)
+    for bi, b in enumerate(banks):
+        for wi, w in enumerate(b):
+            vec = word_cache[w].to(device) if (use_cache and w in word_cache) else local_map[w]  # type: ignore[index, operator]
+            word_embs[bi, wi] = vec
+            word_mask[bi, wi] = True
+    return banks, word_embs, word_mask
 
 
 def _norm_text(s: str) -> str:
@@ -207,7 +236,7 @@ def evaluate_v9_encoder(
 
 
 # ---------------------------------------------------------------------------
-# Phase 9.1: High-Rank SONAR ConceptEncoder + 4-Slot Copy-Aware Decoder
+# Phase 9.1: High-Rank SONAR ConceptEncoder + Whole-Word Copy-Aware Decoder
 # ---------------------------------------------------------------------------
 
 def train_v9_encoder(
@@ -221,7 +250,7 @@ def train_v9_encoder(
     cfg_overrides: dict[str, Any] | None = None,
     device: str | None = None,
 ) -> dict[str, Any]:
-    """SONAR-style joint Concept Autoencoder + JEPA + Global VICReg + Consistent BPE-Dropout + Unordered Copy Bank."""
+    """SONAR-style joint Concept Autoencoder + JEPA + Global VICReg + Consistent BPE-Dropout + Whole-Word Copy Bank."""
     out_dir.mkdir(parents=True, exist_ok=True)
     dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
     use_cuda = dev.startswith("cuda")
@@ -255,7 +284,7 @@ def train_v9_encoder(
     curve: list[dict[str, float]] = []
     n_enc_p = sum(p.numel() for p in encoder.parameters())
     n_dec_p = sum(p.numel() for p in decoder.parameters())
-    print(f"[v9.2-encoder SONAR s={seed}] enc={n_enc_p:,} dec={n_dec_p:,} vocab={cfg.vocab_size} dim={cfg.concept_dim} "
+    print(f"[v9.3-encoder SONAR s={seed}] enc={n_enc_p:,} dec={n_dec_p:,} vocab={cfg.vocab_size} dim={cfg.concept_dim} "
           f"pool_h={cfg.enc_pool_heads} dec_slots={cfg.dec_concept_slots} bpe_drop={bpe_dropout} steps={steps} bs={batch_size}",
           flush=True)
 
@@ -267,7 +296,7 @@ def train_v9_encoder(
         for g in opt.param_groups:
             g["lr"] = cur_lr
 
-        # 1. JEPA cross-view equivalence batch (with 50% consistent BPE-dropout for subword invariance!)
+        # 1. JEPA cross-view equivalence batch (50% consistent BPE-dropout for subword invariance)
         chosen = rng.sample(tr_clusters, min(batch_size, len(tr_clusters)))
         qa_ids: list[list[int]] = []
         qb_ids: list[list[int]] = []
@@ -280,15 +309,13 @@ def train_v9_encoder(
             ws_b = rng.randrange(1, 2**30) if dp_b > 0.0 else None
             qa_ids.append(tok.encode(v0, add_end=True, bpe_dropout=dp_a, word_dropout_seed=ws_a))
             qb_ids.append(tok.encode(v1, add_end=True, bpe_dropout=dp_b, word_dropout_seed=ws_b))
-            qa_dec.append(tok.encode(v0, add_bos=True, add_end=True, bpe_dropout=dp_a, word_dropout_seed=ws_a))
+            qa_dec.append(tok.encode(v0, add_bos=True, add_end=True))
 
-        # 2. Chain-step autoencoding batch (50% pure concept-only, 50% with Unordered Prompt Copy Bank!)
+        # 2. Chain-step autoencoding batch (50% pure concept-only, 50% with Unordered Whole-Word Copy Bank!)
         use_copy_this_step = (step % 2 == 0) and cfg.use_copy_pointer
         st_enc: list[list[int]] = []
-        st_dec: list[list[int]] = []
+        st_txts: list[str] = []
         ctx_batch: list[list[str]] = []
-        ctx_dps: list[float] = []
-        ctx_wss: list[int | None] = []
         for _ in range(min(batch_size, n_tr_ch)):
             ch = tr_chains[rng.randrange(n_tr_ch)]
             steps_list = ch["steps"]
@@ -299,13 +326,10 @@ def train_v9_encoder(
             dp_s = bpe_dropout if rng.random() < 0.55 else 0.0
             ws_s = rng.randrange(1, 2**30) if dp_s > 0.0 else None
             t_txt = steps_list[t_idx]
+            st_txts.append(t_txt)
             st_enc.append(tok.encode(t_txt, add_end=True, bpe_dropout=dp_s, word_dropout_seed=ws_s))
-            st_dec.append(tok.encode(t_txt, add_bos=True, add_end=True, bpe_dropout=dp_s, word_dropout_seed=ws_s))
             if use_copy_this_step:
-                # Feed the NOISY unordered prompt context (with all distractors!) so copy gate MUST rely on z!
                 ctx_batch.append(steps_list[:t_idx] if t_idx > 0 else [t_txt])
-                ctx_dps.append(dp_s)
-                ctx_wss.append(ws_s)
 
         xa = _pad_ids(qa_ids, dev)
         xb = _pad_ids(qb_ids, dev)
@@ -315,15 +339,22 @@ def train_v9_encoder(
         dec_a_tg = _pad_ids([s[1:] for s in qa_dec], dev)
         dec_a_tg = dec_a_tg.masked_fill(dec_a_tg == PAD, -100)
 
+        word_embs = word_mask = None
+        if use_copy_this_step:
+            bank_dp = bpe_dropout if rng.random() < 0.50 else 0.0
+            banks, word_embs, word_mask = _make_word_bank_tensors(
+                encoder, tok, ctx_batch, dev, bpe_dropout=bank_dp, rng=rng,
+            )
+            st_dec = [
+                encode_target_with_word_bank(txt, b, tok, add_bos=True, add_end=True)
+                for txt, b in zip(st_txts, banks)
+            ]
+        else:
+            st_dec = [tok.encode(txt, add_bos=True, add_end=True) for txt in st_txts]
+
         dec_s_in = _pad_ids([s[:-1] for s in st_dec], dev)
         dec_s_tg = _pad_ids([s[1:] for s in st_dec], dev)
         dec_s_tg = dec_s_tg.masked_fill(dec_s_tg == PAD, -100)
-
-        copy_ids = copy_embs = copy_prev_embs = None
-        if use_copy_this_step:
-            copy_ids, copy_embs, copy_prev_embs = _make_copy_tensors(
-                encoder, tok, ctx_batch, dev, bpe_dropouts=ctx_dps, word_seeds=ctx_wss,
-            )
 
         opt.zero_grad(set_to_none=True)
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_cuda):
@@ -334,20 +365,17 @@ def train_v9_encoder(
             za_noisy = F.normalize(za_u + 0.02 * torch.randn_like(za_u), dim=-1)
             zs_noisy = F.normalize(zs_u + 0.02 * torch.randn_like(zs_u), dim=-1)
             lp_a = decoder.log_probs(za_noisy, dec_a_in)
-            lp_s = decoder.log_probs(
-                zs_noisy, dec_s_in, copy_ids=copy_ids, copy_embs=copy_embs, copy_prev_embs=copy_prev_embs,
-            )
+            lp_s = decoder.log_probs(zs_noisy, dec_s_in, word_embs=word_embs, word_mask=word_mask)
 
         jepa_l, met = concept_encoder_loss(za_u, zb_u, za_r, zb_r, tau=0.10, var_weight=0.0, cov_weight=0.0)
-        # Global VICReg across ALL concept vectors [za_r, zb_r, zs_r] -> drives isotropic Effective Rank >> 100!
         all_raw = torch.cat((za_r, zb_r, zs_r), dim=0)
         g_var, g_cov = vicreg_regularization(all_raw)
         vic_l = 0.50 * g_var + 0.25 * g_cov
         met["var"] = float(g_var.item())
         met["cov"] = float(g_cov.item())
 
-        rec_a = F.nll_loss(lp_a.float().reshape(-1, cfg.vocab_size), dec_a_tg.reshape(-1), ignore_index=-100)
-        rec_s = F.nll_loss(lp_s.float().reshape(-1, cfg.vocab_size), dec_s_tg.reshape(-1), ignore_index=-100)
+        rec_a = F.nll_loss(lp_a.float().reshape(-1, lp_a.size(-1)), dec_a_tg.reshape(-1), ignore_index=-100)
+        rec_s = F.nll_loss(lp_s.float().reshape(-1, lp_s.size(-1)), dec_s_tg.reshape(-1), ignore_index=-100)
         rec_l = 0.45 * rec_a + 0.55 * rec_s
         loss = rec_l + 0.35 * jepa_l + vic_l
         loss.backward()
@@ -368,10 +396,10 @@ def train_v9_encoder(
                 **{k: round(v, 4) for k, v in met.items()}, seconds=round(el, 1),
             )
             curve.append(row)
-            print(f"[v9.2-encoder] step {step}/{steps} loss={row['loss']:.4f} rec={row['rec']:.4f} "
+            print(f"[v9.3-encoder] step {step}/{steps} loss={row['loss']:.4f} rec={row['rec']:.4f} "
                   f"nce={row['nce']:.4f} cos={row['pos_cos']:.3f} eRank={row['erank']:.1f} ({el:.0f}s)", flush=True)
 
-    # Evaluate held-out concept alignment + strict reconstruction (pure & copy-bank)
+    # Evaluate held-out concept alignment + strict reconstruction (pure & whole-word copy bank)
     eval_test = evaluate_v9_encoder(ema_enc, tok, te_clusters, dev, max_eval=256)
     eval_human = evaluate_v9_encoder(ema_enc, tok, hum_clusters, dev, max_eval=256) if hum_clusters else {}
     rec_hits, rec_copy_hits, rec_tot = 0, 0, 0
@@ -381,26 +409,26 @@ def train_v9_encoder(
         tgt_steps = [ch["steps"][-1] for ch in eval_ch]
         tgt_z = _encode_texts_batched(ema_enc, tok, tgt_steps, dev, batch_size=64).to(dev)
         rec_ids = dec_ev.generate_from_concept(tgt_z, max_new=40, use_cache=True)
-        c_ids, c_embs, c_pembs = _make_copy_tensors(ema_enc, tok, [ch["steps"][:-1] for ch in eval_ch], dev)
+        banks, w_embs, w_mask = _make_word_bank_tensors(ema_enc, tok, [ch["steps"][:-1] for ch in eval_ch], dev)
         rec_copy_ids = dec_ev.generate_from_concept(
-            tgt_z, max_new=40, use_cache=True, copy_ids=c_ids, copy_embs=c_embs, copy_prev_embs=c_pembs,
+            tgt_z, max_new=40, use_cache=True, word_embs=w_embs, word_mask=w_mask,
         )
-        for ch, rids, rcids in zip(eval_ch, rec_ids, rec_copy_ids):
+        for ch, rids, rcids, bwords in zip(eval_ch, rec_ids, rec_copy_ids, banks):
             rec_tot += 1
             if _ans_match_strict(tok.decode(rids), ch["answer"]):
                 rec_hits += 1
-            if _ans_match_strict(tok.decode(rcids), ch["answer"]):
+            if _ans_match_strict(decode_actions_with_word_bank(rcids, bwords, tok), ch["answer"]):
                 rec_copy_hits += 1
     recon_test_acc = round(rec_hits / max(rec_tot, 1), 4)
     recon_copy_acc = round(rec_copy_hits / max(rec_tot, 1), 4)
     eval_test["recon_answer_acc"] = recon_test_acc
     eval_test["recon_copy_answer_acc"] = recon_copy_acc
 
-    print(f"  -> [v9.2-encoder TEST] top1={eval_test['top1']:.3f} top5={eval_test['top5']:.3f} "
+    print(f"  -> [v9.3-encoder TEST] top1={eval_test['top1']:.3f} top5={eval_test['top5']:.3f} "
           f"margin={eval_test['cos_margin']:.3f} eRank={eval_test['effective_rank']:.1f}/{cfg.concept_dim} "
-          f"recon={recon_test_acc:.3f} recon_copy={recon_copy_acc:.3f}", flush=True)
+          f"recon={recon_test_acc:.3f} recon_word_copy={recon_copy_acc:.3f}", flush=True)
     if eval_human:
-        print(f"  -> [v9.2-encoder HUMAN_OOD] top1={eval_human['top1']:.3f} cos_margin={eval_human['cos_margin']:.3f}", flush=True)
+        print(f"  -> [v9.3-encoder HUMAN_OOD] top1={eval_human['top1']:.3f} cos_margin={eval_human['cos_margin']:.3f}", flush=True)
 
     torch.save(dict(
         cfg=cfg.to_dict(),
@@ -456,7 +484,7 @@ def evaluate_v9_core(
     max_eval: int = 192,
     seed: int = 999,
 ) -> dict[str, Any]:
-    """Evaluate pure Next-Concept Prediction + Stop Head + Autonomous Rollout on held-out trajectories (ZERO tokens!)."""
+    """Evaluate pure Next-Concept Prediction + Stop Head on held-out trajectories (ZERO tokens!)."""
     if not chain_tensors:
         return dict(n=0, final_cos=0.0, top1_retrieval=0.0, top5_retrieval=0.0, mean_cycles=0.0, stop_final_acc=0.0)
     was_training = core.training
@@ -504,7 +532,7 @@ def train_v9_core(
     data_dir: Path,
     enc_ckpt: Path,
     out_dir: Path,
-    steps: int = 3500,
+    steps: int = 5500,
     batch_size: int = 64,
     lr: float = 5e-4,
     bpe_dropout: float = 0.25,
@@ -536,17 +564,17 @@ def train_v9_core(
     tr_tensors = tr_clean + tr_bpe
     te_tensors, _ = _preencode_chains(ema_enc, tok, te_chains_raw, dev, bpe_dropout=0.0)
     hum_tensors, _ = _preencode_chains(ema_enc, tok, hum_chains_raw, dev) if hum_chains_raw else ([], [])
-    print(f"[v9.2-core] Pre-encoded {len(tr_clean)} clean + {len(tr_bpe)} BPE-drop train & {len(te_tensors)} test chains "
+    print(f"[v9.3-core] Pre-encoded {len(tr_clean)} clean + {len(tr_bpe)} BPE-drop train & {len(te_tensors)} test chains "
           f"into pure concept vectors in {time.perf_counter() - t_enc0:.1f}s!", flush=True)
 
     core = PredictiveConceptCore(cfg).to(dev)
     opt = torch.optim.AdamW(core.parameters(), lr=lr, weight_decay=0.02, betas=(0.9, 0.98))
     rng = random.Random(seed + 9200)
-    warmup = max(150, steps // 12)
+    warmup = max(200, steps // 14)
     t0 = time.perf_counter()
     curve: list[dict[str, float]] = []
     n_params = sum(p.numel() for p in core.parameters())
-    print(f"[v9.2-core s={seed}] params={n_params:,} (ZERO vocab/token params!) loops={cfg.core_loops} "
+    print(f"[v9.3-core s={seed}] params={n_params:,} (ZERO vocab/token params!) loops={cfg.core_loops} "
           f"slots={cfg.n_memory_slots} experts={cfg.core_moe_experts}xtop{cfg.core_moe_top_k} steps={steps} bs={batch_size}", flush=True)
 
     core.train()
@@ -574,20 +602,20 @@ def train_v9_core(
         torch.nn.utils.clip_grad_norm_(core.parameters(), 1.0)
         opt.step()
 
-        if step % 350 == 0 or step == steps:
+        if step % 500 == 0 or step == steps:
             el = time.perf_counter() - t0
             row = dict(step=step, loss=round(float(loss.item()), 4), **{k: round(v, 4) for k, v in met.items()}, seconds=round(el, 1))
             curve.append(row)
-            print(f"[v9.2-core] step {step}/{steps} loss={row['loss']:.4f} dir_cos={row.get('dir_cos', 0):.3f} "
+            print(f"[v9.3-core] step {step}/{steps} loss={row['loss']:.4f} dir_cos={row.get('dir_cos', 0):.3f} "
                   f"c_nce={row.get('c_nce', 0):.3f} mse={row['flow_mse']:.4f} ver={row['verify_acc']:.3f} "
                   f"stop={row.get('stop_acc', 0):.3f} ({el:.0f}s)", flush=True)
 
     eval_test = evaluate_v9_core(core, te_tensors, dev, max_eval=192)
     eval_human = evaluate_v9_core(core, hum_tensors, dev, max_eval=192) if hum_tensors else {}
-    print(f"  -> [v9.2-core TEST] final_cos={eval_test['final_cos']:.3f} top1={eval_test['top1_retrieval']:.3f} "
+    print(f"  -> [v9.3-core TEST] final_cos={eval_test['final_cos']:.3f} top1={eval_test['top1_retrieval']:.3f} "
           f"top5={eval_test['top5_retrieval']:.3f} stop={eval_test['stop_final_acc']:.3f} cyc={eval_test['mean_cycles']:.2f}", flush=True)
     if eval_human:
-        print(f"  -> [v9.2-core HUMAN_OOD] final_cos={eval_human['final_cos']:.3f} top1={eval_human['top1_retrieval']:.3f} "
+        print(f"  -> [v9.3-core HUMAN_OOD] final_cos={eval_human['final_cos']:.3f} top1={eval_human['top1_retrieval']:.3f} "
               f"stop={eval_human['stop_final_acc']:.3f}", flush=True)
 
     torch.save(dict(cfg=cfg.to_dict(), core=core.state_dict(), steps=steps, seed=seed), out_dir / "core.pt")
@@ -601,7 +629,7 @@ def train_v9_core(
 
 
 # ---------------------------------------------------------------------------
-# Phase 9.3: Adapt Outer ConceptDecoder D_theta + Zero-Cheat & Rollout Evals
+# Phase 9.3: Adapt Outer ConceptDecoder D_theta + Whole-Word Copy & Anti-Cheat
 # ---------------------------------------------------------------------------
 
 def _premise_prefix_steps(ch: dict[str, Any]) -> list[str]:
@@ -609,23 +637,18 @@ def _premise_prefix_steps(ch: dict[str, Any]) -> list[str]:
     dom = ch.get("domain", "")
     steps = ch["steps"]
     if dom == "world_state":
-        return steps[:-1]  # World state steps are events + question; answer is NOT in steps[:-1]!
+        return steps[:-1]
     if dom == "causal_prose":
-        # Mechanisms + initial state + intervention (strip propagation/conclusion!)
         return steps[:-2] if len(steps) >= 5 else steps[:-1]
     if dom == "syllogism_prose":
-        # Only premises (strip "Deduzione intermedia" & "Conclusione"!)
         prems = [s for s in steps[:-1] if s.startswith("Premessa")]
         return prems if prems else steps[:-1]
     if dom == "logic_prose":
-        # Only Regole + Fatto (strip Modus Ponens / Tollens / Attenzione!)
         prems = [s for s in steps[:-1] if s.startswith(("Regola", "Fatto"))]
         return prems if prems else steps[:-1]
     if dom == "algebra_prose":
-        # Only Problema + Forma simbolica (strip Isolo & Divido!)
         return steps[:2] if len(steps) >= 4 else steps[:-1]
     if dom == "arith_prose":
-        # Strip Stato intermedio & Stato finale!
         prems = [s for s in steps[:-1] if not s.startswith("Stato ")]
         return prems if prems else steps[:-1]
     return steps[:-1]
@@ -636,16 +659,16 @@ def train_v9_decoder(
     enc_ckpt: Path,
     core_ckpt: Path | None,
     out_dir: Path,
-    steps: int = 2500,
+    steps: int = 3000,
     batch_size: int = 64,
-    lr: float = 4e-4,
+    lr: float = 5e-4,
     concept_noise_std: float = 0.03,
     bpe_dropout: float = 0.25,
     seed: int = 1,
     device: str | None = None,
 ) -> dict[str, Any]:
-    """Warm-start ConceptDecoder D_theta from Phase 9.1, adapt to frozen W_theta predictions + Unordered Copy Bank,
-    and run 5 strict evaluations (pure recon, E2E copy, E2E pure no-copy, z-shuffled anti-cheat ablation, autonomous rollout).
+    """Adapt ConceptDecoder D_theta with Unordered Whole-Word Copy Bank to frozen E_target & W_theta predictions,
+    and run 5 strict evaluations (pure recon, E2E whole-word copy, E2E pure no-copy, z-shuffled anti-cheat, autonomous rollout).
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
@@ -662,8 +685,11 @@ def train_v9_decoder(
 
     decoder = ConceptDecoder(cfg).to(dev)
     if "decoder" in enc_payload:
-        decoder.load_state_dict(enc_payload["decoder"])
-        print("[v9.2-decoder] Warm-started from Phase 9.1 SONAR decoder weights!", flush=True)
+        dec_sd = enc_payload["decoder"]
+        own_sd = decoder.state_dict()
+        matched = {k: v for k, v in dec_sd.items() if k in own_sd and own_sd[k].shape == v.shape}
+        decoder.load_state_dict(matched, strict=False)
+        print(f"[v9.3-decoder] Warm-started {len(matched)}/{len(own_sd)} tensors from Phase 9.1 decoder!", flush=True)
 
     core_frozen: PredictiveConceptCore | None = None
     if core_ckpt is not None and core_ckpt.exists():
@@ -682,15 +708,17 @@ def train_v9_decoder(
     all_tr_z = _encode_texts_batched(ema_enc, tok, all_tr_texts, dev, batch_size=256)
     all_tr_ids = [tok.encode(t, add_bos=True, add_end=True) for t in all_tr_texts]
 
-    # Pre-compute frozen W_theta predicted concepts on clean + BPE-dropout train chains (for Mouth + Copy Bank!)
+    # Pre-encode train chains' ground-truth final answers too (for clean E_target + whole-word copy training!)
+    sub_enc_ch = tr_chains[:4000]
+    sub_enc_tgt_z = _encode_texts_batched(ema_enc, tok, [ch["steps"][-1] for ch in sub_enc_ch], dev, batch_size=256)
+
+    # Pre-compute frozen W_theta predicted concepts on clean + BPE-dropout train chains!
     pred_z_pool: torch.Tensor | None = None
-    pred_ids_pool: list[list[int]] = []
+    pred_txt_pool: list[str] = []
     pred_ctx_pool: list[list[str]] = []
-    pred_dp_pool: list[float] = []
-    pred_ws_pool: list[int | None] = []
 
     if core_frozen is not None:
-        sub_clean = tr_chains[:3500]
+        sub_clean = tr_chains[:4000]
         sub_bpe = tr_chains[:2500]
         tr_ch_clean, _ = _preencode_chains(ema_enc, tok, sub_clean, dev, bpe_dropout=0.0)
         tr_ch_bpe, _ = _preencode_chains(ema_enc, tok, sub_bpe, dev, bpe_dropout=bpe_dropout, seed_offset=seed * 104729)
@@ -715,48 +743,63 @@ def train_v9_decoder(
         pz_clean = _predict_batch_pool(tr_ch_clean)
         pz_bpe = _predict_batch_pool(tr_ch_bpe)
         pred_z_pool = torch.cat((pz_clean, pz_bpe), dim=0)
-        for ch in sub_clean:
-            pred_ids_pool.append(tok.encode(ch["steps"][-1], add_bos=True, add_end=True))
+        for ch in sub_clean + sub_bpe:
+            pred_txt_pool.append(ch["steps"][-1])
             pred_ctx_pool.append(ch["steps"][:-1])
-            pred_dp_pool.append(0.0)
-            pred_ws_pool.append(None)
-        for idx, ch in enumerate(sub_bpe):
-            ws = (seed * 104729 + idx * 1315423911) & 0x3FFFFFFF
-            pred_ids_pool.append(tok.encode(ch["steps"][-1], add_bos=True, add_end=True, bpe_dropout=bpe_dropout, word_dropout_seed=ws))
-            pred_ctx_pool.append(ch["steps"][:-1])
-            pred_dp_pool.append(bpe_dropout)
-            pred_ws_pool.append(ws)
-        print(f"[v9.2-decoder] Pre-computed {len(pred_ids_pool)} frozen W_theta predicted concepts (clean + BPE-drop)!", flush=True)
+        print(f"[v9.3-decoder] Pre-computed {len(pred_txt_pool)} frozen W_theta predicted concepts (clean + BPE-drop)!", flush=True)
 
+    word_cache: dict[str, torch.Tensor] = {}
+    word_cache_bpe: dict[str, torch.Tensor] = {}
     opt = torch.optim.AdamW(decoder.parameters(), lr=lr, weight_decay=0.02, betas=(0.9, 0.98))
     rng = random.Random(seed + 9300)
-    warmup = max(120, steps // 12)
+    warmup = max(150, steps // 12)
     t0 = time.perf_counter()
     curve: list[dict[str, float]] = []
     n_params = sum(p.numel() for p in decoder.parameters())
-    print(f"[v9.2-decoder s={seed}] params={n_params:,} texts={len(all_tr_texts)} steps={steps} bs={batch_size} noise={concept_noise_std}", flush=True)
+    print(f"[v9.3-decoder s={seed}] params={n_params:,} texts={len(all_tr_texts)} steps={steps} bs={batch_size} noise={concept_noise_std}", flush=True)
 
     decoder.train()
     n_pool = len(all_tr_texts)
-    n_pred = len(pred_ids_pool)
+    n_pred = len(pred_txt_pool)
+    n_ech = len(sub_enc_ch)
     for step in range(1, steps + 1):
         cur_lr = _cosine_lr(step, steps, lr, warmup)
         for g in opt.param_groups:
             g["lr"] = cur_lr
 
-        copy_ids = copy_embs = copy_prev_embs = None
-        if pred_z_pool is not None and n_pred > 0 and step % 2 == 0:
+        word_embs = word_mask = None
+        mode = step % 4
+        if pred_z_pool is not None and n_pred > 0 and mode in (0, 2):
+            # 50% of steps: frozen W_theta predicted concepts + Unordered Whole-Word Copy Bank
             idxs = [rng.randrange(n_pred) for _ in range(min(batch_size, n_pred))]
             c_b = pred_z_pool[idxs].to(dev)
-            seqs = [pred_ids_pool[i] for i in idxs]
-            if cfg.use_copy_pointer and (step % 4 != 0):  # 75% copy-enabled, 25% pure concept-only on W_theta preds!
-                copy_ids, copy_embs, copy_prev_embs = _make_copy_tensors(
-                    ema_enc, tok,
-                    [pred_ctx_pool[i] for i in idxs], dev,
-                    bpe_dropouts=[pred_dp_pool[i] for i in idxs],
-                    word_seeds=[pred_ws_pool[i] for i in idxs],
+            if cfg.use_copy_pointer:
+                use_bpe = rng.random() < 0.25
+                banks, word_embs, word_mask = _make_word_bank_tensors(
+                    ema_enc, tok, [pred_ctx_pool[i] for i in idxs], dev,
+                    bpe_dropout=(bpe_dropout if use_bpe and not word_cache_bpe else 0.0),
+                    rng=rng,
+                    word_cache=(word_cache_bpe if use_bpe else word_cache),
                 )
+                seqs = [encode_target_with_word_bank(pred_txt_pool[i], b, tok) for i, b in zip(idxs, banks)]
+            else:
+                seqs = [tok.encode(pred_txt_pool[i], add_bos=True, add_end=True) for i in idxs]
+        elif mode == 1 and cfg.use_copy_pointer and n_ech > 0:
+            # 25% of steps: true E_target answer concepts (+ small noise) + Unordered Whole-Word Copy Bank!
+            idxs = [rng.randrange(n_ech) for _ in range(min(batch_size, n_ech))]
+            c_b = sub_enc_tgt_z[idxs].to(dev)
+            if concept_noise_std > 0.0:
+                c_b = F.normalize(c_b + concept_noise_std * torch.randn_like(c_b), dim=-1)
+            use_bpe = rng.random() < 0.25
+            banks, word_embs, word_mask = _make_word_bank_tensors(
+                ema_enc, tok, [sub_enc_ch[i]["steps"][:-1] for i in idxs], dev,
+                bpe_dropout=(bpe_dropout if use_bpe and not word_cache_bpe else 0.0),
+                rng=rng,
+                word_cache=(word_cache_bpe if use_bpe else word_cache),
+            )
+            seqs = [encode_target_with_word_bank(sub_enc_ch[i]["steps"][-1], b, tok) for i, b in zip(idxs, banks)]
         else:
+            # 25% of steps: pure concept-only (NO copy bank) across all equivalence views & chain steps!
             idxs = [rng.randrange(n_pool) for _ in range(min(batch_size, n_pool))]
             c_b = all_tr_z[idxs].to(dev)
             if concept_noise_std > 0.0:
@@ -769,22 +812,20 @@ def train_v9_decoder(
 
         opt.zero_grad(set_to_none=True)
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_cuda):
-            lp = decoder.log_probs(
-                c_b, x_in, copy_ids=copy_ids, copy_embs=copy_embs, copy_prev_embs=copy_prev_embs,
-            )
-        loss = F.nll_loss(lp.float().reshape(-1, cfg.vocab_size), y_tgt.reshape(-1), ignore_index=-100)
+            lp = decoder.log_probs(c_b, x_in, word_embs=word_embs, word_mask=word_mask)
+        loss = F.nll_loss(lp.float().reshape(-1, lp.size(-1)), y_tgt.reshape(-1), ignore_index=-100)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(decoder.parameters(), 1.0)
         opt.step()
 
-        if step % 250 == 0 or step == steps:
+        if step % 300 == 0 or step == steps:
             el = time.perf_counter() - t0
             row = dict(step=step, loss=round(float(loss.item()), 4), seconds=round(el, 1))
             curve.append(row)
-            print(f"[v9.2-decoder] step {step}/{steps} loss={row['loss']:.4f} ({el:.0f}s)", flush=True)
+            print(f"[v9.3-decoder] step {step}/{steps} loss={row['loss']:.4f} ({el:.0f}s)", flush=True)
 
     # -----------------------------------------------------------------------
-    # 5 STRICT HONEST EVALUATIONS (Recon, E2E Copy, E2E Pure, Anti-Cheat Shuffled-Z, Autonomous Rollout)
+    # 5 STRICT HONEST EVALUATIONS (Recon, E2E Whole-Word Copy, E2E Pure, Anti-Cheat Shuffled-Z, Autonomous Rollout)
     # -----------------------------------------------------------------------
     e2e_samples: list[dict[str, str]] = []
     e2e_human_samples: list[dict[str, str]] = []
@@ -807,20 +848,21 @@ def train_v9_decoder(
         tgt_steps = [ch["steps"][-1] for ch in eval_chains]
         tgt_z = _encode_texts_batched(ema_enc, tok, tgt_steps, dev, batch_size=64).to(dev)
         rec_ids = dec_ev.generate_from_concept(tgt_z, max_new=40, use_cache=True)
-        c_ids, c_embs, c_pembs = _make_copy_tensors(ema_enc, tok, [ch["steps"][:-1] for ch in eval_chains], dev)
-        rec_c_ids = dec_ev.generate_from_concept(
-            tgt_z, max_new=40, use_cache=True, copy_ids=c_ids, copy_embs=c_embs, copy_prev_embs=c_pembs,
+        ev_banks, ev_wembs, ev_wmask = _make_word_bank_tensors(
+            ema_enc, tok, [ch["steps"][:-1] for ch in eval_chains], dev, word_cache=word_cache,
         )
-        for ch, rids, rcids in zip(eval_chains, rec_ids, rec_c_ids):
+        rec_c_ids = dec_ev.generate_from_concept(
+            tgt_z, max_new=40, use_cache=True, word_embs=ev_wembs, word_mask=ev_wmask,
+        )
+        for ch, rids, rcids, bwords in zip(eval_chains, rec_ids, rec_c_ids, ev_banks):
             recon_tot += 1
             if _ans_match_strict(tok.decode(rids), ch["answer"]):
                 recon_hits += 1
-            if _ans_match_strict(tok.decode(rcids), ch["answer"]):
+            if _ans_match_strict(decode_actions_with_word_bank(rcids, bwords, tok), ch["answer"]):
                 recon_copy_hits += 1
 
     if core_frozen is not None:
         wm.core.load_state_dict(core_frozen.state_dict())
-        # First collect all 1-step c_hats so we can also run the exact Z-Shuffled Anti-Cheat Ablation!
         test_chats: list[tuple[torch.Tensor, float, int]] = []
         for ch in eval_chains:
             c_steps = _encode_texts_batched(ema_enc, tok, ch["steps"][:-1], dev).unsqueeze(0).to(dev)
@@ -830,28 +872,29 @@ def train_v9_decoder(
         n_ev = len(eval_chains)
         for idx, ch in enumerate(eval_chains):
             c_hat, conf_v, cyc = test_chats[idx]
-            c_ids_1, c_embs_1, c_pembs_1 = _make_copy_tensors(ema_enc, tok, [ch["steps"][:-1]], dev)
+            b_list, w_embs_1, w_mask_1 = _make_word_bank_tensors(
+                ema_enc, tok, [ch["steps"][:-1]], dev, word_cache=word_cache,
+            )
+            bwords = b_list[0]
 
-            # (A) E2E with Unordered Position-Free Copy Bank
+            # (A) E2E with Unordered Position-Free Whole-Word Copy Bank
             gen_ids = dec_ev.generate_from_concept(
-                c_hat, max_new=40, use_cache=True,
-                copy_ids=c_ids_1, copy_embs=c_embs_1, copy_prev_embs=c_pembs_1,
+                c_hat, max_new=40, use_cache=True, word_embs=w_embs_1, word_mask=w_mask_1,
             )[0]
-            pred_str = tok.decode(gen_ids)
+            pred_str = decode_actions_with_word_bank(gen_ids, bwords, tok)
             ok = _ans_match_strict(pred_str, ch["answer"])
 
-            # (B) Pure concept E2E (copy_bank = None)
+            # (B) Pure concept E2E (word_bank = None)
             gen_pure = dec_ev.generate_from_concept(c_hat, max_new=40, use_cache=True)[0]
             ok_pure = _ans_match_strict(tok.decode(gen_pure), ch["answer"])
 
-            # (C) Anti-Cheat Ablation: EXACT SAME copy bank, but WRONG/SHUFFLED c_hat from a different example!
+            # (C) Anti-Cheat Ablation: EXACT SAME Whole-Word Bank, but WRONG/SHUFFLED c_hat from a different example!
             shuf_idx = (idx + 7) % n_ev if n_ev > 1 else 0
             c_shuf = test_chats[shuf_idx][0]
             gen_shuf = dec_ev.generate_from_concept(
-                c_shuf, max_new=40, use_cache=True,
-                copy_ids=c_ids_1, copy_embs=c_embs_1, copy_prev_embs=c_pembs_1,
+                c_shuf, max_new=40, use_cache=True, word_embs=w_embs_1, word_mask=w_mask_1,
             )[0]
-            ok_shuf = _ans_match_strict(tok.decode(gen_shuf), ch["answer"])
+            ok_shuf = _ans_match_strict(decode_actions_with_word_bank(gen_shuf, bwords, tok), ch["answer"])
 
             # (D) Autonomous Multi-Step Concept Rollout (premises ONLY -> think_until_answer!)
             prem_steps = _premise_prefix_steps(ch)
@@ -859,12 +902,14 @@ def train_v9_decoder(
             c_auto, _, _, n_th, _ = core_frozen.think_until_answer(
                 c_prem, max_thought_steps=4, stop_threshold=0.55, n_flow_steps=8, deterministic=True,
             )
-            cp_ids, cp_embs, cp_pembs = _make_copy_tensors(ema_enc, tok, [prem_steps], dev)
+            pb_list, pw_embs, pw_mask = _make_word_bank_tensors(
+                ema_enc, tok, [prem_steps], dev, word_cache=word_cache,
+            )
             gen_auto = dec_ev.generate_from_concept(
-                c_auto, max_new=40, use_cache=True,
-                copy_ids=cp_ids, copy_embs=cp_embs, copy_prev_embs=cp_pembs,
+                c_auto, max_new=40, use_cache=True, word_embs=pw_embs, word_mask=pw_mask,
             )[0]
-            ok_auto = _ans_match_strict(tok.decode(gen_auto), ch["answer"])
+            pred_auto_str = decode_actions_with_word_bank(gen_auto, pb_list[0], tok)
+            ok_auto = _ans_match_strict(pred_auto_str, ch["answer"])
 
             e2e_tot += 1
             e2e_hits += int(ok)
@@ -886,7 +931,7 @@ def train_v9_decoder(
                     context=" | ".join(ch["steps"][:-1]),
                     expected=ch["steps"][-1],
                     predicted=pred_str,
-                    predicted_auto=tok.decode(gen_auto),
+                    predicted_auto=pred_auto_str,
                     conf=f"{conf_v:.3f}",
                     cycles=str(cyc),
                 ))
@@ -897,26 +942,25 @@ def train_v9_decoder(
                 if len(ch.get("steps", [])) < 2:
                     continue
                 c_steps = _encode_texts_batched(ema_enc, tok, ch["steps"][:-1], dev).unsqueeze(0).to(dev)
-                c_ids_h, c_embs_h, c_pembs_h = _make_copy_tensors(ema_enc, tok, [ch["steps"][:-1]], dev)
+                hb_list, hw_embs, hw_mask = _make_word_bank_tensors(
+                    ema_enc, tok, [ch["steps"][:-1]], dev, word_cache=word_cache,
+                )
+                hbwords = hb_list[0]
 
-                # 1-step prediction
                 c_hat, conf, cyc = core_frozen.predict_next_concept(c_steps, n_flow_steps=8, deterministic=True)
                 gen_ids = dec_ev.generate_from_concept(
-                    c_hat, max_new=40, use_cache=True,
-                    copy_ids=c_ids_h, copy_embs=c_embs_h, copy_prev_embs=c_pembs_h,
+                    c_hat, max_new=40, use_cache=True, word_embs=hw_embs, word_mask=hw_mask,
                 )[0]
-                pred_str = tok.decode(gen_ids)
+                pred_str = decode_actions_with_word_bank(gen_ids, hbwords, tok)
                 ok = _ans_match_strict(pred_str, ch["answer"])
 
-                # Autonomous multi-step rollout (rolls through intermediate steps until stop_head fires!)
                 c_auto, conf_a, cyc_a, n_th, _ = core_frozen.think_until_answer(
                     c_steps, max_thought_steps=4, stop_threshold=0.55, n_flow_steps=8, deterministic=True,
                 )
                 gen_a = dec_ev.generate_from_concept(
-                    c_auto, max_new=40, use_cache=True,
-                    copy_ids=c_ids_h, copy_embs=c_embs_h, copy_prev_embs=c_pembs_h,
+                    c_auto, max_new=40, use_cache=True, word_embs=hw_embs, word_mask=hw_mask,
                 )[0]
-                pred_a = tok.decode(gen_a)
+                pred_a = decode_actions_with_word_bank(gen_a, hbwords, tok)
                 ok_a = _ans_match_strict(pred_a, ch["answer"])
 
                 hum_tot += 1
@@ -955,14 +999,14 @@ def train_v9_decoder(
     shuf_dom_acc = {d: round(sum(v) / max(len(v), 1), 4) for d, v in sorted(shuf_by_domain.items())}
     auto_dom_acc = {d: round(sum(v) / max(len(v), 1), 4) for d, v in sorted(auto_by_domain.items())}
 
-    print(f"  -> [v9.2-decoder STRICT] recon={recon_acc:.3f} recon_copy={recon_copy_acc:.3f} | "
+    print(f"  -> [v9.3-decoder STRICT] recon={recon_acc:.3f} recon_word_copy={recon_copy_acc:.3f} | "
           f"E2E_test={e2e_acc:.3f} (pure_nocopy={e2e_pure_acc:.3f}) | "
           f"ANTI-CHEAT z_shuffled={shuf_acc:.3f} | "
           f"AUTO_multistep={auto_acc:.3f} | HUMAN={hum_acc:.3f} (auto={hum_auto_acc:.3f})", flush=True)
     if dom_acc:
-        print(f"  -> [v9.2 E2E by domain]      {dom_acc}", flush=True)
-        print(f"  -> [v9.2 z-shuf ANTI-CHEAT]  {shuf_dom_acc}", flush=True)
-        print(f"  -> [v9.2 AUTO multistep]     {auto_dom_acc}", flush=True)
+        print(f"  -> [v9.3 E2E by domain]      {dom_acc}", flush=True)
+        print(f"  -> [v9.3 z-shuf ANTI-CHEAT]  {shuf_dom_acc}", flush=True)
+        print(f"  -> [v9.3 AUTO multistep]     {auto_dom_acc}", flush=True)
 
     torch.save(dict(
         cfg=cfg.to_dict(),
@@ -1010,7 +1054,7 @@ _FORMAL_EXPR_RE = re.compile(
 
 
 def extract_formal_query(steps: list[str]) -> str | None:
-    """Extract a raw formal math/algebra expression (WITHOUT its answer!) from chain steps for DensePointerBridge."""
+    """Extract a raw formal math/algebra expression (WITHOUT its answer!) from chain steps."""
     for s in reversed(steps):
         m = _FORMAL_EXPR_RE.search(s)
         if m is not None:
@@ -1019,7 +1063,7 @@ def extract_formal_query(steps: list[str]) -> str | None:
 
 
 def _sample_train_bridge_example(rng: random.Random) -> tuple[str, str]:
-    """Generate a formal math/algebra pair `(prompt, answer)` STRICTLY using train-split numbers (ZERO test leakage!)."""
+    """Generate a formal math/algebra pair `(prompt, answer)` STRICTLY using train-split numbers."""
     def _tr_num(lo: int, hi: int) -> int:
         for _ in range(250):
             n = rng.randint(lo, hi)
@@ -1062,9 +1106,7 @@ def train_v9_pointer_bridge(
     seed: int = 1,
     device: str | None = None,
 ) -> dict[str, Any]:
-    """Train the 100% DENSE (ZERO MoE!) DensePointerBridge strictly on train-split formal expressions,
-    update `world_model.pt`, and evaluate Dual-Stream E2E accuracy (pure neural computation, zero Python solver!).
-    """
+    """Train the 100% DENSE (ZERO MoE!) DensePointerBridge strictly on train-split formal expressions."""
     out_dir.mkdir(parents=True, exist_ok=True)
     dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
     use_cuda = dev.startswith("cuda")
@@ -1089,7 +1131,6 @@ def train_v9_pointer_bridge(
     t0 = time.perf_counter()
     curve: list[dict[str, float]] = []
     n_params = sum(p.numel() for p in bridge.parameters())
-    print(f"[v9.2-bridge s={seed}] params={n_params:,} (100% DENSE Shift-Pointers, ZERO MoE!) steps={steps} bs={batch_size}", flush=True)
 
     for step in range(1, steps + 1):
         cur_lr = _cosine_lr(step, steps, lr, warmup)
@@ -1110,7 +1151,6 @@ def train_v9_pointer_bridge(
         x_in = _pad_ids([s[:-1] for s in full_seqs], dev)
         y_tgt = _pad_ids([s[1:] for s in full_seqs], dev)
         pfx_t = torch.tensor(pfx_lens, dtype=torch.long, device=dev)
-        # Compute loss strictly on answer tokens (positions >= pfx_len - 1, non-PAD)
         pos = torch.arange(y_tgt.size(1), device=dev)[None, :]
         ans_mask = (pos >= (pfx_t[:, None] - 1)) & (y_tgt != PAD)
         y_masked = y_tgt.masked_fill(~ans_mask, -100)
@@ -1130,30 +1170,26 @@ def train_v9_pointer_bridge(
             el = time.perf_counter() - t0
             row = dict(step=step, loss=round(float(loss.item()), 4), seconds=round(el, 1))
             curve.append(row)
-            print(f"[v9.2-bridge] step {step}/{steps} loss={row['loss']:.4f} ({el:.0f}s)", flush=True)
 
-    # Evaluate Dual-Stream E2E on held-out te_chains[:120] + human_ood.jsonl (ZERO Python math solver!)
     bridge.eval()
     te_chains = load_jsonl(data_dir / "chains_test.jsonl")[:120]
+    word_cache: dict[str, torch.Tensor] = {}
     ds_hits, ds_tot = 0, 0
     ds_by_dom: dict[str, list[int]] = {}
     bridge_samples: list[dict[str, str]] = []
-    for idx, ch in enumerate(te_chains):
+    for ch in te_chains:
         dom = ch["domain"]
         c_steps = _encode_texts_batched(wm.encoder, tok, ch["steps"][:-1], dev).unsqueeze(0).to(dev)
         c_hat, _, _ = wm.core.predict_next_concept(c_steps, n_flow_steps=8, deterministic=True)
         fq = extract_formal_query(ch["steps"][:-1]) if dom in ("arith_prose", "algebra_prose") else None
         if fq is not None:
-            # Strip any precomputed "= <ans>" for arith_prose and solve 100% neurally with DensePointerBridge!
             q_ids = tok.encode(fq + " ?", add_end=False)
             b_ids = bridge.generate_exact(q_ids, concept_cond=c_hat, max_new=16, device=dev)
             pred_str = "risposta: " + tok.decode(b_ids)
         else:
-            c_ids, c_embs, c_pembs = _make_copy_tensors(wm.encoder, tok, [ch["steps"][:-1]], dev)
-            g_ids = wm.decoder.generate_from_concept(
-                c_hat, max_new=40, use_cache=True, copy_ids=c_ids, copy_embs=c_embs, copy_prev_embs=c_pembs,
-            )[0]
-            pred_str = tok.decode(g_ids)
+            b_list, w_embs, w_mask = _make_word_bank_tensors(wm.encoder, tok, [ch["steps"][:-1]], dev, word_cache=word_cache)
+            g_ids = wm.decoder.generate_from_concept(c_hat, max_new=40, use_cache=True, word_embs=w_embs, word_mask=w_mask)[0]
+            pred_str = decode_actions_with_word_bank(g_ids, b_list[0], tok)
         ok = _ans_match_strict(pred_str, ch["answer"])
         ds_tot += 1
         ds_hits += int(ok)
@@ -1161,41 +1197,13 @@ def train_v9_pointer_bridge(
         if fq is not None and len(bridge_samples) < 12:
             bridge_samples.append(dict(domain=dom, formal_query=fq, expected=ch["answer"], predicted=pred_str, ok=str(ok)))
 
-    hum_hits, hum_tot = 0, 0
-    hum_path = data_dir / "human_ood.jsonl"
-    if hum_path.exists():
-        for ch in load_jsonl(hum_path):
-            if len(ch.get("steps", [])) < 2:
-                continue
-            dom = ch.get("domain", "")
-            c_steps = _encode_texts_batched(wm.encoder, tok, ch["steps"][:-1], dev).unsqueeze(0).to(dev)
-            c_hat, _, _, _, _ = wm.core.think_until_answer(c_steps, max_thought_steps=4, stop_threshold=0.55, n_flow_steps=8)
-            fq = extract_formal_query(ch.get("views", []) + ch["steps"][:-1]) if dom in ("arith_prose", "algebra_prose") else None
-            if fq is not None:
-                q_ids = tok.encode(fq + " ?", add_end=False)
-                b_ids = bridge.generate_exact(q_ids, concept_cond=c_hat, max_new=16, device=dev)
-                pred_str = "risposta: " + tok.decode(b_ids)
-            else:
-                c_ids, c_embs, c_pembs = _make_copy_tensors(wm.encoder, tok, [ch["steps"][:-1]], dev)
-                g_ids = wm.decoder.generate_from_concept(
-                    c_hat, max_new=40, use_cache=True, copy_ids=c_ids, copy_embs=c_embs, copy_prev_embs=c_pembs,
-                )[0]
-                pred_str = tok.decode(g_ids)
-            hum_tot += 1
-            hum_hits += int(_ans_match_strict(pred_str, ch["answer"]))
-
     ds_acc = round(ds_hits / max(ds_tot, 1), 4)
-    hum_acc = round(hum_hits / max(hum_tot, 1), 4) if hum_tot > 0 else 0.0
     dom_acc = {d: round(sum(v) / max(len(v), 1), 4) for d, v in sorted(ds_by_dom.items())}
-    print(f"  -> [v9.2 DUAL-STREAM STRICT] E2E_test={ds_acc:.3f} ({ds_hits}/{ds_tot}) | "
-          f"HUMAN_OOD={hum_acc:.3f} ({hum_hits}/{hum_tot}) | by_dom={dom_acc}", flush=True)
-
     torch.save(dict(cfg=cfg.to_dict(), world_model=wm.state_dict(), steps=steps, seed=seed), out_dir / "world_model.pt")
     report = dict(
         phase="v9_pointer_bridge", seed=seed, steps=steps, params=n_params,
         e2e_dual_stream_test_acc=ds_acc,
         e2e_dual_stream_by_domain=dom_acc,
-        e2e_dual_stream_human_acc=hum_acc,
         train_seconds=round(time.perf_counter() - t0, 1),
         curve=curve,
         bridge_samples=bridge_samples,

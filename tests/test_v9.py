@@ -25,8 +25,11 @@ from neurosleep.v9.model import (
     DensePointerBridge,
     PredictiveConceptCore,
     build_unordered_copy_bank,
+    build_unordered_word_bank,
     concept_encoder_loss,
+    decode_actions_with_word_bank,
     effective_rank,
+    encode_target_with_word_bank,
 )
 from neurosleep.v9.dual_stream import extract_clean_formal_prompt
 from neurosleep.v9.tokenizer import BOS_TXT, HybridItalianTokenizer
@@ -182,17 +185,40 @@ class NeuroSleepV9Test(unittest.TestCase):
         g_full = dec.generate_from_concept(c, max_new=12, use_cache=False)
         self.assertEqual(g_cached, g_full, "ConceptDecoder KV-cache mismatch (no copy)!")
 
-        # 2b. Unordered Copy Bank is 100% permutation-invariant across sentence order + bit-exact KV-cache parity!
-        b1_cur, b1_prv = build_unordered_copy_bank([[10, 20, 30], [40, 50, 60]])
-        b2_cur, b2_prv = build_unordered_copy_bank([[40, 50, 60], [10, 20, 30]])
-        self.assertEqual((b1_cur, b1_prv), (b2_cur, b2_prv), "Copy bank leaked sentence order!")
-        cp_cur = torch.tensor([b1_cur, b1_cur], dtype=torch.long)
-        cp_prv = torch.tensor([b1_prv, b1_prv], dtype=torch.long)
-        cp_embs = enc.encode_token_embs(cp_cur)
-        cp_pembs = enc.encode_token_embs(cp_prv)
-        gc_cached = dec.generate_from_concept(c, max_new=12, use_cache=True, copy_ids=cp_cur, copy_embs=cp_embs, copy_prev_embs=cp_pembs)
-        gc_full = dec.generate_from_concept(c, max_new=12, use_cache=False, copy_ids=cp_cur, copy_embs=cp_embs, copy_prev_embs=cp_pembs)
-        self.assertEqual(gc_cached, gc_full, "ConceptDecoder KV-cache mismatch WITH Copy Bank!")
+        # 2b. Unordered Whole-Word Copy Bank is 100% permutation-invariant + lossless roundtrip + bit-exact KV-cache!
+        wb1 = build_unordered_word_bank([
+            "Edoardo entra in osservatorio portando la lanterna.",
+            "Edoardo va in serra.",
+        ])
+        wb2 = build_unordered_word_bank([
+            "Edoardo va in serra.",
+            "Edoardo entra in osservatorio portando la lanterna.",
+        ])
+        self.assertEqual(wb1, wb2, "Whole-Word Copy Bank leaked sentence order!")
+        self.assertIn("osservatorio", wb1)
+        self.assertIn("lanterna", wb1)
+        self.assertIn("serra", wb1)
+
+        tok_mini = HybridItalianTokenizer.fit([
+            "Risposta: la lanterna si trova in osservatorio.",
+            "Edoardo va in serra.",
+        ] * 3, target_vocab=256, min_freq=2)
+        acts = encode_target_with_word_bank("Risposta: la lanterna si trova in osservatorio.", wb1, tok_mini)
+        self.assertTrue(any(a >= tok_mini.vocab_size for a in acts), "Expected whole-word COPY action!")
+        dec_txt = decode_actions_with_word_bank(acts[1:], wb1, tok_mini)
+        self.assertIn("lanterna", dec_txt)
+        self.assertIn("osservatorio", dec_txt)
+
+        # Bit-exact KV-cache parity WITH Whole-Word Copy Bank (including COPY_WORD action feedback!)
+        w_embs = torch.randn(2, 5, cfg.width + cfg.concept_dim)
+        w_mask = torch.tensor([[True, True, True, False, False], [True, True, False, False, False]])
+        # Force high copy_bias so decoder genuinely picks COPY_WORD actions during KV-cache parity test!
+        with torch.no_grad():
+            dec.copy_bias.fill_(8.0)
+        gc_cached = dec.generate_from_concept(c, max_new=12, use_cache=True, word_embs=w_embs, word_mask=w_mask)
+        gc_full = dec.generate_from_concept(c, max_new=12, use_cache=False, word_embs=w_embs, word_mask=w_mask)
+        self.assertEqual(gc_cached, gc_full, "ConceptDecoder KV-cache mismatch WITH Whole-Word Copy Bank!")
+        self.assertTrue(any(tid >= cfg.vocab_size for seq in gc_cached for tid in seq), "Copy actions were not exercised!")
 
         # 3. DensePointerBridge MUST contain ZERO SparseMoEFFN modules (v8 lesson!) + exact token generation
         bridge = DensePointerBridge(cfg).eval()

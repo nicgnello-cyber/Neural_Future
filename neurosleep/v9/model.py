@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import math
+import re
 from typing import Any
 
 import torch
@@ -160,8 +161,24 @@ class ConceptEncoder(nn.Module):
 
     @torch.no_grad()
     def encode_token_embs(self, ids: torch.Tensor) -> torch.Tensor:
-        """Return static token embeddings in E_theta's lexical geometry (for Decoder's unordered copy bank)."""
+        """Return static token embeddings in E_theta's lexical geometry."""
         return self.tok(ids).detach()
+
+    @torch.no_grad()
+    def encode_word_embs(self, subword_ids: torch.Tensor) -> torch.Tensor:
+        """Encode isolated whole words `(N, L_sub)` into unified `(N, 2*W)` vectors `[mean_tok_emb, E_theta(word)]`.
+        100% context-free & position-free: anchors unseen multi-subword words directly in E_theta's concept geometry!
+        """
+        was_training = self.training
+        self.eval()
+        pad_mask = subword_ids == PAD
+        valid_f = (~pad_mask).float().unsqueeze(-1)
+        tok_e = self.tok(subword_ids).float()
+        mean_tok = (tok_e * valid_f).sum(dim=1) / valid_f.sum(dim=1).clamp_min(1.0)  # (N, W)
+        # Run full bidirectional E_theta on each isolated word so unseen multi-subword words align with z_hat!
+        enc_c = self.forward(subword_ids).float()                                    # (N, D)
+        self.train(was_training)
+        return torch.cat((mean_tok, enc_c), dim=-1).detach()
 
     def forward(self, x: torch.Tensor, return_raw: bool = False) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         B, T = x.shape
@@ -527,7 +544,7 @@ class PredictiveConceptCore(nn.Module):
             metrics["verify_acc"] = float(ver_acc.item())
             metrics["stop_acc"] = float(stop_acc.item())
 
-        total = 0.5 * fl_loss + dir_cos_loss + 0.25 * c_nce + verify_weight * ver_l + stop_weight * st_l
+        total = 0.5 * fl_loss + 1.5 * dir_cos_loss + 0.35 * c_nce + verify_weight * ver_l + stop_weight * st_l
         if self._last_moe_loss is not None:
             total = total + moe_weight * self._last_moe_loss
             metrics["moe_loss"] = float(self._last_moe_loss.item())
@@ -618,19 +635,38 @@ class PredictiveConceptCore(nn.Module):
 
 
 # ---------------------------------------------------------------------------
-# 5. Unordered Position-Free Lexical Copy Bank + ConceptDecoder (D_theta)
+# 5. Unordered Position-Free Whole-Word Copy Bank + ConceptDecoder (D_theta)
 # ---------------------------------------------------------------------------
+
+_ALPHA_WORD_RE = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ]+(?:'[A-Za-zÀ-ÖØ-öø-ÿ]+)?")
+_HYBRID_TOKEN_RE = re.compile(
+    r"[0-9]|[A-Za-zÀ-ÖØ-öø-ÿ]+(?:'[A-Za-zÀ-ÖØ-öø-ÿ]+)?|>=|<=|!=|->|●|[^\s]"
+)
+
+# Structural/template Italian words emitted from D_theta's normal vocabulary (NOT copied from word bank)
+_COPY_STOPWORDS: frozenset[str] = frozenset({
+    "risposta", "trova", "non", "determinabile", "equivalente", "che", "per", "tra", "con",
+    "del", "dei", "della", "dello", "delle", "degli", "nel", "nei", "nella", "nello", "nelle",
+    "sul", "sui", "sulla", "sullo", "sulle", "una", "uno", "sono", "tutti", "nessun", "ogni",
+    "quindi", "allora", "domanda", "dove", "premessa", "regola", "fatto", "stato", "problema",
+    "forma", "simbolica", "meccanismo", "intervento", "esterno", "conclusione", "deduzione",
+    "intermedia", "attenzione", "analisi", "propagazione", "finale", "iniziale", "isolo",
+    "divido", "coefficiente", "termine", "somma", "sottrai", "moltiplica", "dividi", "risolvi",
+    "confronta", "valuta", "deduci", "logica", "sillogismo", "causa", "forziamo", "osserviamo",
+    "soltanto", "vale", "poi", "altri", "inizia", "regala", "consegna", "porta", "entra",
+    "prende", "appoggia", "posa", "lascia", "deposita", "sposta", "cammina", "raggiunge",
+    "tenendo", "portando", "frattempo", "entrambi", "passa", "torna", "esce", "raccoglie",
+    "numero", "doppio", "triplo", "quadruplo", "quintuplo", "diminuito", "aumentato",
+    "affermare", "conseguente", "fallacia", "spezza", "catena", "causale", "attiva",
+    "nessuno", "nessuna", "inclusione", "garantita", "medio", "distribuito",
+})
+
 
 def build_unordered_copy_bank(
     context_id_seqs: list[list[int]],
     max_bank: int = 96,
 ) -> tuple[list[int], list[int]]:
-    """Build a 100% PERMUTATION-INVARIANT, POSITION-FREE lexical copy bank `(cur_ids, prev_ids)`.
-    - Extracts unique `(cur_tid, prev_tid)` pairs across context steps (excluding PAD/END/BOS_TXT).
-    - Sorts strictly by `(cur_tid, prev_tid)` -> destroys ALL sentence order, step order & global syntax!
-    - Information-theoretically IMPOSSIBLE to solve world_state/logic/math without `z_hat` from W_theta,
-      yet allows zero-shot copying of unseen multi-subword words (`os-ser-va-to-rio`) guided by `z_hat`!
-    """
+    """Legacy v9.2 permutation-invariant token-pair copy bank (kept for backward compatibility)."""
     pairs: set[tuple[int, int]] = set()
     for seq in context_id_seqs:
         prev = BOS_TXT
@@ -645,18 +681,84 @@ def build_unordered_copy_bank(
     return [p[0] for p in sorted_pairs], [p[1] for p in sorted_pairs]
 
 
+def build_unordered_word_bank(
+    context_steps: list[str],
+    base_sym_to_id: dict[str, int] | None = None,
+    max_words: int = 48,
+) -> list[str]:
+    """Build a 100% PERMUTATION-INVARIANT, POSITION-FREE Whole-Word Copy Bank.
+    - Extracts unique alphabetic content words (`len >= 3`, not stopwords/symbols) across context steps.
+    - Deduplicates into a set and SORTS ALPHABETICALLY -> destroys ALL sentence, step & word order!
+    - Atomic whole-word emission eliminates syllable loops (`planserserser...`) & truncation (`la per`)!
+    """
+    words: set[str] = set()
+    syms = base_sym_to_id or {}
+    for s in context_steps:
+        for w in _ALPHA_WORD_RE.findall(s):
+            low = w.lower()
+            if len(low) < 3 or low in _COPY_STOPWORDS or low in syms:
+                continue
+            words.add(low)
+    return sorted(words)[:max_words]
+
+
+def encode_target_with_word_bank(
+    text: str,
+    bank_words: list[str],
+    tok: Any,
+    add_bos: bool = True,
+    add_end: bool = True,
+) -> list[int]:
+    """Encode target sentence into hybrid action IDs: `0..V-1` (vocab tokens) + `V..V+M-1` (whole-word copy)."""
+    V = tok.vocab_size
+    word_to_idx = {w: i for i, w in enumerate(bank_words)}
+    actions: list[int] = []
+    if add_bos:
+        actions.append(BOS_TXT)
+    for m in _HYBRID_TOKEN_RE.findall(text.strip()):
+        low = m.lower()
+        if any(ch.isalpha() for ch in low) and low in word_to_idx:
+            actions.append(V + word_to_idx[low])
+        else:
+            actions.extend(tok.encode(m, add_end=False))
+    if add_end:
+        actions.append(END)
+    return actions
+
+
+def decode_actions_with_word_bank(
+    action_ids: list[int],
+    bank_words: list[str],
+    tok: Any,
+) -> str:
+    """Expand hybrid action IDs (`0..V-1` + `V..V+M-1` whole-word copy) back into clean Italian text."""
+    V = tok.vocab_size
+    tok_ids: list[int] = []
+    for aid in action_ids:
+        if aid == END:
+            break
+        if aid >= V:
+            w_idx = aid - V
+            if 0 <= w_idx < len(bank_words):
+                tok_ids.extend(tok.encode(bank_words[w_idx], add_end=False))
+        else:
+            tok_ids.append(aid)
+    return tok.decode(tok_ids)
+
+
 class ConceptDecoder(nn.Module):
-    """Outer 'Mouth': verbalizes concept vector c in R^D via 4 Concept Prefix Slots + optional Unordered Copy Pointer."""
+    """Outer 'Mouth': verbalizes concept vector c in R^D via 4 Concept Slots + Unordered Whole-Word Copy Pointer."""
 
     def __init__(self, cfg: ConceptConfig):
         super().__init__()
         self.cfg = cfg
         W = cfg.width
+        D = cfg.concept_dim
         S = max(1, cfg.dec_concept_slots)
         self.n_concept_slots = S
         self.tok = nn.Embedding(cfg.vocab_size, W)
-        self.concept_prefix = nn.Linear(cfg.concept_dim, S * W)
-        self.concept_cond = nn.Linear(cfg.concept_dim, W)
+        self.concept_prefix = nn.Linear(D, S * W)
+        self.concept_cond = nn.Linear(D, W)
         self.register_buffer("slopes", alibi_slopes(cfg.heads), persistent=False)
         self.blocks = nn.ModuleList([
             TransformerBlock(W, cfg.heads, cfg.dropout, use_rmsnorm=True, qk_norm=True)
@@ -665,24 +767,52 @@ class ConceptDecoder(nn.Module):
         self.norm = RMSNorm(W)
         self.head = nn.Linear(W, cfg.vocab_size, bias=False)
 
-        # Unordered Position-Free Copy Pointer (anchors keys directly in E_theta's frozen subword geometry!)
+        # Unordered Position-Free Whole-Word Copy Pointer (bounded cosine + role matching -> zero OOV overfit!)
         self.use_copy_pointer = bool(cfg.use_copy_pointer)
         if self.use_copy_pointer:
-            self.copy_q = nn.Linear(W, W, bias=False)
-            self.copy_k = nn.Linear(W * 2, W, bias=False)
-            self.copy_gate = nn.Sequential(
-                nn.Linear(W * 3, W // 2),
-                nn.SiLU(),
-                nn.Linear(W // 2, 1),
-            )
+            self.word_in_proj = nn.Linear(W + D, W)
+            self.word_key_proj = nn.Linear(W + D, D, bias=False)
+            self.word_query_proj = nn.Linear(W, D, bias=False)
+            # Per-step scalar gates weighting direct `z_hat · E(w)` vs role-specific `q_role(h_t) · k_role(w)` + copy bias
+            self.copy_scales = nn.Linear(W, 3)
+            self.copy_bias = nn.Parameter(torch.zeros(1))
+            # Causal Coverage / Repetition penalty (See et al., 2017): discourages copying the same word twice!
+            self.repeat_penalty = nn.Parameter(torch.tensor(2.0))
 
-    def _encode_hidden(self, c: torch.Tensor, x_tok: torch.Tensor) -> torch.Tensor:
+    def _embed_actions(
+        self,
+        action_ids: torch.Tensor,
+        word_embs: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Embed hybrid action IDs (`< V` via `self.tok`, `>= V` via `self.word_in_proj(word_embs[aid - V])`)."""
+        V = self.cfg.vocab_size
+        safe_tok = action_ids.clamp(0, V - 1)
+        emb = self.tok(safe_tok)
+        if (not self.use_copy_pointer) or word_embs is None:
+            return emb
+        is_copy = action_ids >= V
+        if not bool(is_copy.any().item()):
+            return emb
+        M = word_embs.size(1)
+        w_idx = (action_ids - V).clamp(0, max(M - 1, 0))
+        # Gather word embeddings per batch item: (B, T, W+D)
+        gather_idx = w_idx.unsqueeze(-1).expand(-1, -1, word_embs.size(-1))
+        w_vec = torch.gather(word_embs.to(emb.dtype), dim=1, index=gather_idx)
+        w_proj = self.word_in_proj(w_vec.float()).to(emb.dtype)
+        return torch.where(is_copy.unsqueeze(-1), w_proj, emb)
+
+    def _encode_hidden(
+        self,
+        c: torch.Tensor,
+        x_tok: torch.Tensor,
+        word_embs: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         B, T = x_tok.shape
         S = self.n_concept_slots
         W = self.cfg.width
         c_slots = self.concept_prefix(c.float()).view(B, S, W)        # (B, S, W)
         c_bias = self.concept_cond(c.float()).unsqueeze(1)            # (B, 1, W)
-        h_tok = self.tok(x_tok) + c_bias.to(self.tok.weight.dtype)
+        h_tok = self._embed_actions(x_tok, word_embs=word_embs) + c_bias.to(self.tok.weight.dtype)
         h = torch.cat((c_slots.to(h_tok.dtype), h_tok), dim=1)        # (B, S+T, W)
         pad_mask = torch.cat((torch.zeros((B, S), dtype=torch.bool, device=x_tok.device), x_tok == PAD), dim=1)
         bias = build_attention_bias(B, S + T, self.cfg.heads, x_tok.device, None, self.slopes, pad_mask=pad_mask)
@@ -690,40 +820,55 @@ class ConceptDecoder(nn.Module):
             h = blk(h, bias)
         return self.norm(h[:, S:])
 
-    def _readout_log_probs(
+    def _readout_logits(
         self,
         h_norm: torch.Tensor,
         c: torch.Tensor,
-        copy_ids: torch.Tensor | None = None,
-        copy_embs: torch.Tensor | None = None,
-        copy_prev_embs: torch.Tensor | None = None,
+        word_embs: torch.Tensor | None = None,
+        word_mask: torch.Tensor | None = None,
+        copied_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Compute (B, T, V) log-probabilities, mixing vocabulary distribution with Unordered Copy Pointer."""
-        logits = self.head(h_norm).float()
-        if (not self.use_copy_pointer) or copy_ids is None or copy_embs is None or copy_prev_embs is None:
-            return F.log_softmax(logits, dim=-1)
+        """Compute unified logits: `(B, T, V)` without word bank, or `(B, T, V + M)` with bounded-cosine Whole-Word Copy."""
+        vocab_logits = self.head(h_norm).float()
+        if (not self.use_copy_pointer) or word_embs is None or word_mask is None:
+            return vocab_logits
 
-        B, T, W = h_norm.shape
-        M = copy_ids.size(1)
-        valid_bank = copy_ids != PAD                                  # (B, M)
-        has_bank = valid_bank.any(dim=-1).float().view(B, 1, 1)       # (B, 1, 1)
+        W = self.cfg.width
+        D = self.cfg.concept_dim
+        we = word_embs.float()                                        # (B, M, W + D)
+        # 1. Exact parameter-free concept cosine: z_hat · E_theta(w) in [-1, 1] (zero OOV overfit!)
+        w_enc = F.normalize(we[..., W:W + D], dim=-1)                 # (B, M, D)
+        c_unit = F.normalize(c.float(), dim=-1).unsqueeze(1)          # (B, 1, D)
+        direct_cos = torch.bmm(c_unit, w_enc.transpose(1, 2))         # (B, 1, M)
 
-        # Residual anchor `+ copy_embs.float()` preserves exact zero-shot geometry for unseen test subwords!
-        k_feat = self.copy_k(torch.cat((copy_embs.float(), copy_prev_embs.float()), dim=-1)) + copy_embs.float()
-        q = self.copy_q(h_norm.float())                               # (B, T, W)
-        attn_logits = torch.bmm(q, k_feat.transpose(1, 2)) * (1.0 / math.sqrt(W))  # (B, T, M)
-        attn_logits = attn_logits.masked_fill(~valid_bank.unsqueeze(1), -1e9)
-        attn = F.softmax(attn_logits, dim=-1) * valid_bank.unsqueeze(1).float()    # (B, T, M)
-        ctx = torch.bmm(attn, k_feat)                                 # (B, T, W)
-        c_cond = self.concept_cond(c.float()).unsqueeze(1).expand(B, T, W)
-        gate = torch.sigmoid(self.copy_gate(torch.cat((h_norm.float(), ctx, c_cond), dim=-1))) * has_bank
+        # 2. Bounded cosine role matching: disambiguates slot role (e.g. object vs place) without memorizing train words!
+        delta_k = self.word_key_proj(we)
+        if self.training:
+            delta_k = F.dropout(delta_k, p=0.30, training=True)
+        k_role = F.normalize(w_enc + 0.25 * torch.tanh(delta_k), dim=-1)  # (B, M, D)
+        q_role = F.normalize(self.word_query_proj(h_norm.float()), dim=-1)  # (B, T, D)
+        role_cos = torch.bmm(q_role, k_role.transpose(1, 2))          # (B, T, M)
 
-        p_vocab = F.softmax(logits, dim=-1)                           # (B, T, V)
-        p_copy = torch.zeros_like(p_vocab)
-        safe_ids = copy_ids.clamp(0, self.cfg.vocab_size - 1).unsqueeze(1).expand(B, T, M)
-        p_copy.scatter_add_(-1, safe_ids, attn)
-        probs = (1.0 - gate) * p_vocab + gate * p_copy
-        return torch.log(probs.clamp_min(1e-8))
+        # Per-position positive temperatures + dynamic copy bias + causal coverage penalty on already-copied words
+        sc = self.copy_scales(h_norm.float())                         # (B, T, 3)
+        g_dir = F.softplus(sc[..., 0:1]) * 4.0                        # >= 0
+        g_role = F.softplus(sc[..., 1:2]) * 4.0                       # >= 0
+        b_dyn = sc[..., 2:3] + self.copy_bias.float()
+        copy_logits = g_dir * direct_cos + g_role * role_cos + b_dyn  # (B, T, M)
+        if copied_mask is not None:
+            # copied_mask: (B, T, M) bool — True iff word m was ALREADY copied at a strictly earlier position < t!
+            copy_logits = copy_logits - F.softplus(self.repeat_penalty.float()) * copied_mask.float()
+        copy_logits = copy_logits.masked_fill(~word_mask.unsqueeze(1), -1e9)
+        return torch.cat((vocab_logits, copy_logits), dim=-1)
+
+    @staticmethod
+    def _build_causal_copied_mask(action_ids: torch.Tensor, vocab_size: int, M: int) -> torch.Tensor:
+        """Strictly causal coverage mask `(B, T, M)`: True at `(b, t, m)` iff word `m` appeared in `action_ids[b, :t+1]`."""
+        B, T = action_ids.shape
+        is_copy = (action_ids >= vocab_size) & (action_ids < vocab_size + M)
+        w_idx = (action_ids - vocab_size).clamp(0, max(M - 1, 0))
+        one_hot = F.one_hot(w_idx, num_classes=M).to(torch.int32) * is_copy.unsqueeze(-1).to(torch.int32)
+        return one_hot.cumsum(dim=1) > 0
 
     def forward(self, c: torch.Tensor, x_tok: torch.Tensor) -> torch.Tensor:
         """Teacher-forced forward returning raw vocabulary logits (B, T, V) for backward compatibility."""
@@ -733,13 +878,20 @@ class ConceptDecoder(nn.Module):
         self,
         c: torch.Tensor,
         x_tok: torch.Tensor,
-        copy_ids: torch.Tensor | None = None,
-        copy_embs: torch.Tensor | None = None,
-        copy_prev_embs: torch.Tensor | None = None,
+        word_embs: torch.Tensor | None = None,
+        word_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Teacher-forced forward returning exact log-probabilities (B, T, V) with optional Unordered Copy Bank."""
-        h_norm = self._encode_hidden(c, x_tok)
-        return self._readout_log_probs(h_norm, c, copy_ids=copy_ids, copy_embs=copy_embs, copy_prev_embs=copy_prev_embs)
+        """Teacher-forced forward returning exact log-probabilities `(B, T, V)` or `(B, T, V+M)`."""
+        h_norm = self._encode_hidden(c, x_tok, word_embs=word_embs)
+        copied_mask = (
+            self._build_causal_copied_mask(x_tok, self.cfg.vocab_size, word_embs.size(1))
+            if (self.use_copy_pointer and word_embs is not None)
+            else None
+        )
+        logits = self._readout_logits(
+            h_norm, c, word_embs=word_embs, word_mask=word_mask, copied_mask=copied_mask,
+        )
+        return F.log_softmax(logits, dim=-1)
 
     @torch.no_grad()
     def generate_from_concept(
@@ -747,11 +899,10 @@ class ConceptDecoder(nn.Module):
         c: torch.Tensor,
         max_new: int = 64,
         use_cache: bool = True,
-        copy_ids: torch.Tensor | None = None,
-        copy_embs: torch.Tensor | None = None,
-        copy_prev_embs: torch.Tensor | None = None,
+        word_embs: torch.Tensor | None = None,
+        word_mask: torch.Tensor | None = None,
     ) -> list[list[int]]:
-        """Greedy verbalization of batch of concept vectors c (B, D) with bit-exact KV-cache (with or without Copy Bank!)."""
+        """Greedy verbalization of concept vectors `c (B, D)` into hybrid action IDs (bit-exact KV-cache!)."""
         was_training = self.training
         self.eval()
         B = c.size(0)
@@ -761,9 +912,7 @@ class ConceptDecoder(nn.Module):
             done = [False] * B
             out: list[list[int]] = [[] for _ in range(B)]
             for _ in range(max_new):
-                lp = self.log_probs(
-                    c, seq, copy_ids=copy_ids, copy_embs=copy_embs, copy_prev_embs=copy_prev_embs,
-                )[:, -1]
+                lp = self.log_probs(c, seq, word_embs=word_embs, word_mask=word_mask)[:, -1]
                 nxt = lp.argmax(dim=-1)
                 seq = torch.cat((seq, nxt.unsqueeze(1)), dim=1)
                 for i in range(B):
@@ -777,9 +926,13 @@ class ConceptDecoder(nn.Module):
             self.train(was_training)
             return out
 
-        # Exact KV-cache decode: prefill [concept_slots (S), BOS_TXT] then step token-by-token!
+        # Bit-exact KV-cache decode: prefill [concept_slots (S), BOS_TXT] then step action-by-action!
         S = self.n_concept_slots
         W = self.cfg.width
+        V = self.cfg.vocab_size
+        M = word_embs.size(1) if (self.use_copy_pointer and word_embs is not None) else 0
+        copied_state = torch.zeros((B, 1, M), dtype=torch.bool, device=dev) if M > 0 else None
+
         c_slots = self.concept_prefix(c.float()).view(B, S, W)
         c_bias = self.concept_cond(c.float()).unsqueeze(1)
         bos = torch.full((B, 1), BOS_TXT, dtype=torch.long, device=dev)
@@ -790,26 +943,31 @@ class ConceptDecoder(nn.Module):
         for blk in self.blocks:
             h, bc = blk.forward_prefill(h, bias0, max_len=S + 1 + max_new)
             caches.append(bc)
-        lp = self._readout_log_probs(
-            self.norm(h[:, -1:]), c, copy_ids=copy_ids, copy_embs=copy_embs, copy_prev_embs=copy_prev_embs,
+        logits = self._readout_logits(
+            self.norm(h[:, -1:]), c, word_embs=word_embs, word_mask=word_mask, copied_mask=copied_state,
         )[:, 0]
         done = [False] * B
         out = [[] for _ in range(B)]
         for _ in range(max_new):
-            nxt = lp.argmax(dim=-1)
+            nxt = logits.argmax(dim=-1)
             for i in range(B):
                 if not done[i]:
                     tid = int(nxt[i].item())
                     out[i].append(tid)
                     if tid == END:
                         done[i] = True
+                if copied_state is not None:
+                    tid_i = int(nxt[i].item())
+                    if V <= tid_i < V + M:
+                        copied_state[i, 0, tid_i - V] = True
             if all(done):
                 break
-            hx = (self.tok(nxt.unsqueeze(1)).float() + c_bias).to(self.tok.weight.dtype)
+            nxt_emb = self._embed_actions(nxt.unsqueeze(1), word_embs=word_embs).float()
+            hx = (nxt_emb + c_bias).to(self.tok.weight.dtype)
             for blk, bc in zip(self.blocks, caches):
                 hx = blk.forward_step(hx, bc, self.slopes)
-            lp = self._readout_log_probs(
-                self.norm(hx[:, -1:]), c, copy_ids=copy_ids, copy_embs=copy_embs, copy_prev_embs=copy_prev_embs,
+            logits = self._readout_logits(
+                self.norm(hx[:, -1:]), c, word_embs=word_embs, word_mask=word_mask, copied_mask=copied_state,
             )[:, 0]
         self.train(was_training)
         return out

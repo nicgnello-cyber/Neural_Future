@@ -12,6 +12,9 @@ from neurosleep.v9.model import (
     DifferentiableSlotMemory,
     PredictiveConceptCore,
     build_unordered_copy_bank,
+    build_unordered_word_bank,
+    decode_actions_with_word_bank,
+    encode_target_with_word_bank,
 )
 
 __all__ = [
@@ -24,4 +27,7 @@ __all__ = [
     "DensePointerBridge",
     "ConceptWorldModel",
     "build_unordered_copy_bank",
+    "build_unordered_word_bank",
+    "encode_target_with_word_bank",
+    "decode_actions_with_word_bank",
 ]

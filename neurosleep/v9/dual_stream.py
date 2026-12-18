@@ -27,17 +27,21 @@ from neurosleep.tasks import TaskConfig
 from neurosleep.train import load_checkpoint
 from neurosleep.vocab import decode_tokens, encode_prompt
 from neurosleep.v9.dataset import load_jsonl
-from neurosleep.v9.model import ConceptConfig, ConceptWorldModel
+from neurosleep.v9.model import (
+    ConceptConfig,
+    ConceptWorldModel,
+    decode_actions_with_word_bank,
+)
 from neurosleep.v9.tokenizer import HybridItalianTokenizer
 from neurosleep.v9.train_v9 import (
     _ans_match_strict,
     _encode_texts_batched,
-    _make_copy_tensors,
+    _make_word_bank_tensors,
     _premise_prefix_steps,
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_V9_CKPT = PROJECT_ROOT / "runs" / "v9_concept_wm" / "seed-1_v92" / "world_model.pt"
+DEFAULT_V9_CKPT = PROJECT_ROOT / "runs" / "v9_concept_wm" / "seed-1_v93" / "world_model.pt"
 DEFAULT_V9_DATA = PROJECT_ROOT / "data_v9"
 # Lesson from v8: v7 Stage 5 is 100% DENSE Shift-Pointers (best 20-digit precision co-processor!)
 DEFAULT_MATH_CKPT = PROJECT_ROOT / "runs" / "v7_compositional" / "seed-1" / "stage5_unified_all62" / "model.pt"
@@ -120,6 +124,7 @@ class DualStreamWorldModel:
         self.cfg = ConceptConfig(**payload["cfg"])
         self.wm = ConceptWorldModel(self.cfg).to(self.device).eval().requires_grad_(False)
         self.wm.load_state_dict(payload["world_model"])
+        self._word_cache: dict[str, torch.Tensor] = {}
 
         self.math_model: MathNet | None = None
         self.math_task_cfg: TaskConfig | None = None
@@ -179,16 +184,21 @@ class DualStreamWorldModel:
             trace = [c_hat]
 
         if use_copy_bank:
-            cp_ids, cp_embs, cp_pembs = _make_copy_tensors(self.wm.encoder, self.tok, [clean_steps], self.device)
+            b_list, w_embs, w_mask = _make_word_bank_tensors(
+                self.wm.encoder, self.tok, [clean_steps], self.device, word_cache=self._word_cache,
+            )
+            bwords = b_list[0]
         else:
-            cp_ids = cp_embs = cp_pembs = None
+            bwords = []
+            w_embs = w_mask = None
 
         thought_txts: list[str] = []
         for z_t in trace:
             g_ids = self.wm.decoder.generate_from_concept(
-                z_t, max_new=40, use_cache=True, copy_ids=cp_ids, copy_embs=cp_embs, copy_prev_embs=cp_pembs,
+                z_t, max_new=40, use_cache=True, word_embs=w_embs, word_mask=w_mask,
             )[0]
-            thought_txts.append(self.tok.decode(g_ids))
+            txt = decode_actions_with_word_bank(g_ids, bwords, self.tok) if use_copy_bank else self.tok.decode(g_ids)
+            thought_txts.append(txt)
         concept_reply = thought_txts[-1]
 
         # Stream 2: Neural Precision Co-Processor (v7/v8) for exact formal computations
