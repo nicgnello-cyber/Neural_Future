@@ -11,7 +11,7 @@ Supported real Italian datasets:
   2. `maximoss/lingnli-multi`    -> Italian Natural Language Inference (`si / no / non determinabile`, `nli_it`)
   3. `crux82/squad_it`           -> Italian Wikipedia Reading Comprehension QA (`reading_qa_it`)
   4. `s-conia/gsm8k_italian`     -> Real Italian school math word problems (`gsm8k_it`, fallback `massimilianowosz/gsm8k-it`)
-  5. `data_raw_it/*.txt`         -> Any local Italian `.txt` books/articles placed by the user (`custom_text_it`)
+  5. `data_raw_it/*.{txt,md,pdf}` -> Any local Italian books/articles/PDFs placed by the user (`custom_text_it`)
 
 Usage:
   python -m neurosleep.v9.build_corpus_it --out data_v95_real --vocab-size 4096
@@ -320,22 +320,160 @@ def convert_gsm8k_italian(
     return chains
 
 
-def ingest_local_txt_folder(raw_dir: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Ingest any user-placed `.txt` files in `raw_dir` into 4-sentence Italian narrative chains (95% train / 5% test)."""
+_HYPHEN_BREAK_RE = re.compile(r"([A-Za-zÀ-ÖØ-öø-ÿ])-\s*\n\s*([A-Za-zÀ-ÖØ-öø-ÿ])")
+_PAGE_NUM_LINE_RE = re.compile(r"^\s*(?:pag\.?\s*)?(?:\d{1,4}|[IVXLCDM]{1,6})\s*$", re.IGNORECASE)
+_DRAMA_SPEAKER_RE = re.compile(r"^(?:[A-ZÀ-Ö]{3,}(?:\s+[A-ZÀ-Ö]{2,}){0,2})\s*(?:[-—:.,]|\s+[A-ZÀ-Öa-zà-ö])")
+_ARCHAIC_OR_VERSE_RE = re.compile(
+    r"\b(?:cittade|virtude|etade|pietade|fia|desso|dannaggio|pria|perocché|imperocché|poscia|veggio|sì\s+che|ch['’]io|ch['’]ei|guisa|aere|pelago|l['’]inimico)\b",
+    re.IGNORECASE,
+)
+_NOISE_MARKER_RE = re.compile(
+    r"(?:torna\s+all['’]indice|www\.|http[s]?://|isbn|liber\s*liber|progetto\s+manuzio|ebook|copyright|diritti\s+riservati|capitolo\s+[ivxlcdm\d]+|atto\s+[ivxlcdm\d]+|scena\s+[ivxlcdm\d]+)",
+    re.IGNORECASE,
+)
+
+
+def _normalize_book_text(s: str) -> str:
+    """Normalize typographic punctuation & common PDF/OCR artifacts into clean Italian text."""
+    if not s:
+        return ""
+    s = (
+        s.replace("\u2019", "'")
+        .replace("\u2018", "'")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"')
+        .replace("\u00ab", '"')
+        .replace("\u00bb", '"')
+        .replace("\u2014", " - ")
+        .replace("\u2013", " - ")
+        .replace("\u2026", "...")
+        .replace("\u201a", "")   # stray low-9 comma OCR artifact (e.g. "perché‚")
+        .replace("\u2022", " ")  # bullet
+        .replace("\u00ad", "")   # soft hyphen
+    )
+    return s
+
+
+def _is_clean_prose_sentence(s: str) -> bool:
+    """Return True iff `s` is clean modern/narrative Italian prose (not drama cue, index, or OCR junk)."""
+    if _NOISE_MARKER_RE.search(s):
+        return False
+    if _DRAMA_SPEAKER_RE.match(s):
+        return False
+    alpha = [ch for ch in s if ch.isalpha()]
+    if len(alpha) < 16:
+        return False
+    upper_ratio = sum(1 for ch in alpha if ch.isupper()) / len(alpha)
+    if upper_ratio > 0.28:
+        return False
+    if "_" in s or "  " in s:
+        return False
+    return True
+
+
+def _looks_like_drama_or_archaic_verse(sents: list[str]) -> tuple[bool, str]:
+    """Detect theater scripts, poetry anthologies, or 14th-16th century archaic verse automatically."""
+    if len(sents) < 40:
+        return False, ""
+    sample = sents[:min(len(sents), 1200)]
+    n = len(sample)
+    drama_ratio = sum(1 for s in sample if _DRAMA_SPEAKER_RE.match(s)) / n
+    if drama_ratio >= 0.15:
+        return True, f"teatro/dialoghi ({drama_ratio:.0%} battute)"
+    noise_ratio = sum(1 for s in sample if _NOISE_MARKER_RE.search(s)) / n
+    if noise_ratio >= 0.06:
+        return True, f"indice/poesia ({noise_ratio:.0%} marker)"
+    archaic_ratio = sum(1 for s in sample if _ARCHAIC_OR_VERSE_RE.search(s)) / n
+    if archaic_ratio >= 0.045:
+        return True, f"versi/italiano arcaico ({archaic_ratio:.1%} forme arcaiche)"
+    # Detect unpunctuated capitalized poetic verses merged into one sentence (e.g. Iliade/Odissea/Commedia)
+    mid_cap_verses = sum(
+        1 for s in sample
+        if len(re.findall(r",\s+[A-ZÀ-Ö][a-zà-ö]{2,}", s)) >= 2
+    ) / n
+    if mid_cap_verses >= 0.08:
+        return True, f"poema in versi ({mid_cap_verses:.0%} versi maiuscoli)"
+    return False, ""
+
+
+def _extract_pdf_text(pdf_path: Path) -> str:
+    """Extract clean Italian prose from a PDF using PyMuPDF, fixing line-break hyphenation."""
+    try:
+        import pymupdf as pdf_mod
+    except ImportError:
+        try:
+            import fitz as pdf_mod  # fallback for older PyMuPDF
+        except ImportError:
+            print(f"  [warn] PyMuPDF not installed; skipping {pdf_path.name}", flush=True)
+            return ""
+    pages_txt: list[str] = []
+    with pdf_mod.open(pdf_path) as doc:
+        for page in doc:
+            raw = page.get_text("text") or ""
+            raw = _HYPHEN_BREAK_RE.sub(r"\1\2", raw)
+            lines = [ln.strip() for ln in raw.splitlines() if ln.strip() and not _PAGE_NUM_LINE_RE.match(ln)]
+            if lines:
+                pages_txt.append(" ".join(lines))
+    return _normalize_book_text(" ".join(pages_txt))
+
+
+def ingest_local_txt_folder(
+    raw_dir: Path,
+    max_total_chains: int = 6000,
+    skip_drama_and_archaic: bool = True,
+    seed: int = 9505,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Ingest user-placed `.txt`, `.md`, and `.pdf` files in `raw_dir` into balanced 4-sentence Italian prose chains."""
     if not raw_dir.exists():
         return [], []
+    files = sorted(
+        p for p in raw_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in (".txt", ".md", ".pdf")
+    )
+    per_book: list[tuple[str, list[list[str]], list[list[str]]]] = []
+    for doc_path in files:
+        if doc_path.suffix.lower() == ".pdf":
+            raw = _extract_pdf_text(doc_path)
+            if not raw.strip():
+                print(f"  [warn] {doc_path.name}: nessun testo estraibile (PDF scansionato/immagine?)", flush=True)
+                continue
+        else:
+            raw = _normalize_book_text(doc_path.read_text(encoding="utf-8", errors="ignore"))
+        raw_sents = _split_sentences(raw, min_len=20, max_len=220)
+        if skip_drama_and_archaic:
+            is_bad, reason = _looks_like_drama_or_archaic_verse(raw_sents)
+            if is_bad:
+                print(f"  [skip] {doc_path.name}: escluso automaticamente ({reason})", flush=True)
+                continue
+        sents = [s for s in raw_sents if _is_clean_prose_sentence(s)]
+        # Non-overlapping stride=2 blocks of 4 contiguous prose sentences
+        blocks = [sents[i:i + 4] for i in range(0, len(sents) - 3, 2)]
+        if not blocks:
+            continue
+        cut = max(1, int(len(blocks) * 0.95))
+        per_book.append((doc_path.name, blocks[:cut], blocks[cut:]))
+
+    if not per_book:
+        return [], []
+
+    # Balanced per-book cap so huge books never drown out smaller books OR math/logic domains!
+    rng = random.Random(seed)
     tr_chains: list[dict[str, Any]] = []
     te_chains: list[dict[str, Any]] = []
-    for txt_path in sorted(raw_dir.glob("*.txt")):
-        raw = txt_path.read_text(encoding="utf-8", errors="ignore")
-        sents = _split_sentences(raw, min_len=20, max_len=220)
-        blocks = [sents[i:i + 4] for i in range(0, len(sents) - 3, 2)]
-        cut = max(1, int(len(blocks) * 0.95)) if blocks else 0
-        for b in blocks[:cut]:
+    per_book_tr_cap = max(1, int(max_total_chains * 0.95) // len(per_book)) if max_total_chains > 0 else 10**9
+    per_book_te_cap = max(1, int(max_total_chains * 0.05) // len(per_book)) if max_total_chains > 0 else 10**9
+
+    for name, tr_b, te_b in per_book:
+        sel_tr = rng.sample(tr_b, per_book_tr_cap) if len(tr_b) > per_book_tr_cap else tr_b
+        sel_te = rng.sample(te_b, per_book_te_cap) if len(te_b) > per_book_te_cap else te_b
+        for b in sel_tr:
             tr_chains.append(dict(domain="custom_text_it", split="train", steps=b, answer=b[-1]))
-        for b in blocks[cut:]:
+        for b in sel_te:
             te_chains.append(dict(domain="custom_text_it", split="test", steps=b, answer=b[-1]))
-        print(f"  [local] {txt_path.name}: ingested {len(blocks)} 4-sentence Italian chains!", flush=True)
+        print(
+            f"  [local] {name}: kept {len(sel_tr)}/{len(tr_b)} train + {len(sel_te)}/{len(te_b)} test prose chains!",
+            flush=True,
+        )
     return tr_chains, te_chains
 
 
@@ -357,8 +495,11 @@ def build_real_italian_v9_corpus(
     xnli_test: int = 400,
     squad_train: int = 6000,
     squad_test: int = 400,
-    gsm8k_train: int = 3500,
-    gsm8k_test: int = 300,
+    gsm8k_train: int = 7500,
+    gsm8k_test: int = 500,
+    redix_train: int = 3000,
+    redix_test: int = 200,
+    max_local_chains: int = 6000,
     offline_only: bool = False,
     seed: int = 9501,
 ) -> dict[str, Any]:
@@ -430,8 +571,18 @@ def build_real_italian_v9_corpus(
         ext_te_ch.extend(gch_te)
         ext_stats["gsm8k_it"] = dict(tr_ch=len(gch_tr), te_ch=len(gch_te))
 
-    # 3. Local user `.txt` books/articles from `data_raw_it/*.txt`
-    loc_tr, loc_te = ingest_local_txt_folder(raw_dir)
+        # 2e. ReDiX/QA-ita-200k (encyclopedic Italian Wikipedia QA on science, history, math, geography!)
+        if redix_train > 0:
+            print("[corpus-it] Fetching ReDiX/QA-ita-200k ...", flush=True)
+            rd_all = fetch_hf_rows("ReDiX/QA-ita-200k", "default", "train", redix_train + redix_test, cache_dir)
+            rd_tr = convert_squad_italian(rd_all[:redix_train], "train")
+            rd_te = convert_squad_italian(rd_all[redix_train:redix_train + redix_test], "test")
+            ext_tr_ch.extend(rd_tr)
+            ext_te_ch.extend(rd_te)
+            ext_stats["redix_wiki_qa_it"] = dict(tr_ch=len(rd_tr), te_ch=len(rd_te))
+
+    # 3. Local user `.txt`/`.md`/`.pdf` books/articles from `data_raw_it/` (balanced & cleaned!)
+    loc_tr, loc_te = ingest_local_txt_folder(raw_dir, max_total_chains=max_local_chains, seed=seed + 4)
     ext_tr_ch.extend(loc_tr)
     ext_te_ch.extend(loc_te)
     if loc_tr or loc_te:
@@ -529,7 +680,9 @@ def main() -> None:
     ap.add_argument("--paws-train", type=int, default=6000)
     ap.add_argument("--xnli-train", type=int, default=6000)
     ap.add_argument("--squad-train", type=int, default=6000)
-    ap.add_argument("--gsm8k-train", type=int, default=3500)
+    ap.add_argument("--gsm8k-train", type=int, default=7500)
+    ap.add_argument("--redix-train", type=int, default=3000)
+    ap.add_argument("--max-local-chains", type=int, default=6000)
     ap.add_argument("--offline-only", action="store_true")
     ap.add_argument("--seed", type=int, default=9501)
     args = ap.parse_args()
@@ -542,6 +695,8 @@ def main() -> None:
         xnli_train=args.xnli_train,
         squad_train=args.squad_train,
         gsm8k_train=args.gsm8k_train,
+        redix_train=args.redix_train,
+        max_local_chains=args.max_local_chains,
         offline_only=args.offline_only,
         seed=args.seed,
     )

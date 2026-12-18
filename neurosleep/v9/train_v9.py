@@ -612,7 +612,7 @@ def _preencode_chains(
         flat_seeds.extend([ws] * len(ch["steps"]))
         spans.append((s0, len(flat_texts)))
     all_z = _encode_texts_batched(
-        ema_enc, tok, flat_texts, device, batch_size=256,
+        ema_enc, tok, flat_texts, device, batch_size=128,
         bpe_dropout=bpe_dropout, word_seeds=flat_seeds if bpe_dropout > 0.0 else None,
     )
     tensors = [all_z[a:b] for a, b in spans]
@@ -851,26 +851,29 @@ def train_v9_decoder(
         [v for c in tr_clusters for v in c["views"]]
         + [s for ch in tr_chains for s in ch["steps"]]
     ))
-    all_tr_z = _encode_texts_batched(ema_enc, tok, all_tr_texts, dev, batch_size=256)
+    rng_pool = random.Random(seed + 9301)
+    if len(all_tr_texts) > 60000:
+        all_tr_texts = rng_pool.sample(all_tr_texts, 60000)
+    all_tr_z = _encode_texts_batched(ema_enc, tok, all_tr_texts, dev, batch_size=128)
     all_tr_ids = [tok.encode(t, add_bos=True, add_end=True) for t in all_tr_texts]
 
-    sub_enc_ch = tr_chains[:4000]
-    sub_enc_tgt_z = _encode_texts_batched(ema_enc, tok, [ch["steps"][-1] for ch in sub_enc_ch], dev, batch_size=256)
+    sub_enc_ch = tr_chains[:6000]
+    sub_enc_tgt_z = _encode_texts_batched(ema_enc, tok, [ch["steps"][-1] for ch in sub_enc_ch], dev, batch_size=128)
 
     # Pre-encode balanced BOS_FORMAL prose->formal pairs (75% math, 25% non-math reject)
     rng_fp = random.Random(seed + 9399)
     all_fp = _build_formal_pairs(tr_clusters, tr_chains, seed=seed + 9399)
     if len(all_fp) > 22000:
         all_fp = rng_fp.sample(all_fp, 22000)
-    fp_z = _encode_texts_batched(ema_enc, tok, [p[0] for p in all_fp], dev, batch_size=256) if all_fp else None
+    fp_z = _encode_texts_batched(ema_enc, tok, [p[0] for p in all_fp], dev, batch_size=128) if all_fp else None
 
     pred_z_pool: torch.Tensor | None = None
     pred_txt_pool: list[str] = []
     pred_ctx_pool: list[list[str]] = []
 
     if core_frozen is not None:
-        sub_clean = tr_chains[:4000]
-        sub_bpe = tr_chains[:2500]
+        sub_clean = tr_chains[:6000]
+        sub_bpe = tr_chains[:3000]
         tr_ch_clean, _ = _preencode_chains(ema_enc, tok, sub_clean, dev, bpe_dropout=0.0)
         tr_ch_bpe, _ = _preencode_chains(ema_enc, tok, sub_bpe, dev, bpe_dropout=bpe_dropout, seed_offset=seed * 104729)
         tail_sh = tr_ch_clean[0].shape[1:]

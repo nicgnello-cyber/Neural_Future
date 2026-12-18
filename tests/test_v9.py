@@ -63,9 +63,11 @@ class NeuroSleepV9Test(unittest.TestCase):
         self.assertGreater(tok.vocab_size, 120)
 
         # Digits MUST NEVER be merged by BPE — every digit stays its exact 0..9 ID!
+        # Unicode superscripts like ² / ³ MUST NOT crash int()!
         ids_num = tok.encode("somma 47671903 25", add_end=False)
         self.assertEqual(ids_num[0], SYM_TO_ID["somma"])
         self.assertEqual(ids_num[1:9], [4, 7, 6, 7, 1, 9, 0, 3])
+        self.assertGreater(len(tok.encode("volume 12 m³ e area 5 m²")), 3)
         self.assertEqual(ids_num[9:11], [2, 5])
 
         # JSON save/load roundtrip preserves exact encoding & decoding
@@ -377,8 +379,23 @@ class NeuroSleepV9Test(unittest.TestCase):
                 "Le luci del borgo si riflettono sul lago.",
                 encoding="utf-8",
             )
+            # Also verify real PDF ingestion (with hyphenated line break + page number cleanup!)
+            import pymupdf
+            pdf_doc = pymupdf.open()
+            page = pdf_doc.new_page()
+            page.insert_text(
+                (50, 72),
+                "Il metodo scienti-\nfico nasce dall'osservazione attenta dei fenomeni.\n"
+                "Ogni ipotesi deve essere verificata con esperimenti ripetibili.\n"
+                "I dati raccolti permettono di costruire teorie coerenti.\n"
+                "Quando un risultato contraddice la teoria occorre aggiornarla.\n12\n",
+            )
+            pdf_doc.save(str(raw_dir / "manuale.pdf"))
+            pdf_doc.close()
+
             loc_tr, loc_te = ingest_local_txt_folder(raw_dir)
-            self.assertGreater(len(loc_tr), 0)
+            self.assertGreater(len(loc_tr), 1)
+            self.assertTrue(any("scientifico" in " ".join(c["steps"]) for c in loc_tr))
 
             rep = build_real_italian_v9_corpus(
                 out_dir=out_dir,

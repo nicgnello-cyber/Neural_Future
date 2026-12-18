@@ -78,7 +78,7 @@ class HybridItalianTokenizer:
         for txt in texts:
             for m in _TOKEN_RE.findall(txt):
                 low = m.lower()
-                if m.isdigit() or m in SYM_TO_ID or low in SYM_TO_ID:
+                if (len(m) == 1 and "0" <= m <= "9") or m in SYM_TO_ID or low in SYM_TO_ID:
                     continue
                 if any(ch.isalpha() for ch in low):
                     word_counts[low] += 1
@@ -231,8 +231,8 @@ class HybridItalianTokenizer:
         if add_bos:
             ids.append(BOS_TXT)
         for m in _TOKEN_RE.findall(text.strip()):
-            if m.isdigit():
-                ids.append(int(m))  # Guaranteed atomic digit 0..9!
+            if len(m) == 1 and "0" <= m <= "9":
+                ids.append(int(m))  # Guaranteed atomic ASCII digit 0..9!
                 continue
             if m in self.base_sym_to_id:
                 ids.append(self.base_sym_to_id[m])

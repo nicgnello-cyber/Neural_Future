@@ -44,8 +44,10 @@ from neurosleep.v9.train_v9 import (
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_V9_CKPT = PROJECT_ROOT / "runs" / "v9_concept_wm" / "seed-1_v94" / "world_model.pt"
-DEFAULT_V9_DATA = PROJECT_ROOT / "data_v9"
+_V95_CKPT = PROJECT_ROOT / "runs" / "v9_concept_wm" / "seed-1_v95" / "world_model.pt"
+_V95_DATA = PROJECT_ROOT / "data_v95_real"
+DEFAULT_V9_CKPT = _V95_CKPT if _V95_CKPT.exists() else (PROJECT_ROOT / "runs" / "v9_concept_wm" / "seed-1_v94" / "world_model.pt")
+DEFAULT_V9_DATA = _V95_DATA if _V95_DATA.exists() else (PROJECT_ROOT / "data_v9")
 DEFAULT_MATH_CKPT = PROJECT_ROOT / "runs" / "v7_compositional" / "seed-1" / "stage5_unified_all62" / "model.pt"
 
 _RISOLVI_RE = re.compile(
