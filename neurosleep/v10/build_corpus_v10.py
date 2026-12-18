@@ -63,9 +63,16 @@ from neurosleep.v10.math_prose_v10 import (
 )
 from neurosleep.v10.modes import MODE_TO_ID, V10_FORMAL_PREFIXES, infer_mode_from_domain
 from neurosleep.v10.roles import annotate_chain_roles, extract_italian_semantic_roles
-from neurosleep.v10.verifier_v10 import verify_formal_answer
+from neurosleep.v10.verifier_v10 import solve_formal_oracle, verify_formal_answer
 
 _MD_STRIP_RE = re.compile(r"[`*_#]+")
+_CODE_OR_SQL_RE = re.compile(
+    r"(?:```|\b(?:def|import|return|printf|console\.log|select|from\s+table|order\s+by|seleziona|ordina\s+per|python|javascript|typescript|html|css|sql|c\+\+|java|php|bash|regex|json|xml|query|codice\s+sorgente|funzione\s+map|array|variabile|ciclo\s+for)\b|</?[a-z]+>)",
+    re.IGNORECASE,
+)
+_ENG_HEAVY_RE = re.compile(r"\b(?:the|and|with|this|that|from|your|have|would|should|because|between)\b", re.IGNORECASE)
+_BROKEN_LIST_TAIL_RE = re.compile(r"(?:\s*[^.!?]*:\s*\d+\.?|\s+\d+\.\s*)$")
+_GSM8K_OP_RE = re.compile(r"(?<![.\d])(\d{1,7})\s*([+\-*/x×])\s*(\d{1,7})\s*=\s*(-?\d{1,9})(?![.\d])")
 
 RECOMMENDED_MODE_SAMPLING_WEIGHTS: dict[str, float] = {
     "MATE": 0.30,
@@ -149,20 +156,88 @@ def ingest_full_books_6sent_tagged(
     return tr_chains, te_chains, book_catalog
 
 
-def _compact_reply(s: str, max_chars: int = 240) -> str:
-    """Keep crisp 1-2 sentence Italian replies cleanly within ConceptDecoder's sweet spot."""
-    s = _MD_STRIP_RE.sub("", _clean_text(s))
-    if not s:
+def _is_clean_italian_dialogue(text: str) -> bool:
+    """Reject code dumps, translated SQL, HTML, and English-contaminated rows."""
+    if _CODE_OR_SQL_RE.search(text):
+        return False
+    if len(_ENG_HEAVY_RE.findall(text)) >= 2:
+        return False
+    return True
+
+
+def _strip_outer_quotes(s: str) -> str:
+    s = s.strip()
+    if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
+        return s[1:-1].strip()
+    return s
+
+
+def _compact_reply(s: str, max_chars: int = 240, require_terminal_punct: bool = True) -> str:
+    """Keep crisp 1-2 sentence Italian replies cleanly (zero broken `Ecco...: 1.` list stubs!)."""
+    s = _strip_outer_quotes(_MD_STRIP_RE.sub("", _clean_text(s)))
+    if not s or not _is_clean_italian_dialogue(s):
         return ""
     if len(s) <= max_chars:
-        return s
-    sents = _split_sentences(s, min_len=12, max_len=max_chars)
-    if not sents:
+        out = s
+    else:
+        sents = _split_sentences(s, min_len=12, max_len=max_chars)
+        if not sents:
+            return ""
+        out = sents[0]
+        if len(sents) >= 2 and len(out) + 1 + len(sents[1]) <= max_chars:
+            out = out + " " + sents[1]
+    # Remove trailing truncated numbered-list introductions like "Ecco alcuni consigli: 1."
+    out = _BROKEN_LIST_TAIL_RE.sub("", out).strip()
+    if re.search(r"(?:^|\s)1\.\s", out):
+        # Keep only the clean prose sentence before a numbered list stub
+        out = re.split(r"(?:^|\s)1\.\s", out, maxsplit=1)[0].strip()
+        out = re.sub(r"[^.!?]*:$", "", out).strip()
+    if len(out) < 8:
         return ""
-    out = sents[0]
-    if len(sents) >= 2 and len(out) + 1 + len(sents[1]) <= max_chars:
-        out = out + " " + sents[1]
+    if require_terminal_punct and not out.endswith((".", "!", "?", '"', ")")):
+        # Try keeping up to the last complete sentence boundary
+        m_last = max(out.rfind("."), out.rfind("!"), out.rfind("?"))
+        if m_last >= 12:
+            out = out[:m_last + 1].strip()
+        else:
+            return ""
     return out
+
+
+def _enrich_gsm8k_with_verified_tools(chains: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Extract oracle-verified `TOOL:` / `OBS:` steps inside real Italian GSM8K reasoning chains!
+    Teaches the Agentic Multi-Step Concept Loop to invoke MathNet v10 across real multi-step word problems!
+    """
+    op_map = {"+": "somma", "-": "sottrai", "*": "moltiplica", "x": "moltiplica", "×": "moltiplica", "/": "dividi"}
+    enriched: list[dict[str, Any]] = []
+    for ch in chains:
+        steps = ch["steps"]
+        if len(steps) < 3:
+            enriched.append(ch)
+            continue
+        new_steps: list[str] = [steps[0]]
+        for s in steps[1:-1]:
+            matches = list(_GSM8K_OP_RE.finditer(s))
+            added_tool = False
+            for m in matches[:2]:
+                a_s, op_s, b_s, res_s = m.group(1), m.group(2), m.group(3), m.group(4)
+                cmd_name = op_map.get(op_s)
+                if not cmd_name or (cmd_name == "dividi" and int(b_s) == 0):
+                    continue
+                f_cmd = f"{cmd_name} {a_s} {b_s}"
+                try:
+                    exact = solve_formal_oracle(f_cmd)
+                except Exception:
+                    continue
+                if exact == res_s:
+                    new_steps.append(f"TOOL: {f_cmd}")
+                    new_steps.append(f"OBS: {res_s}")
+                    added_tool = True
+            if not added_tool:
+                new_steps.append(s)
+        new_steps.append(steps[-1])
+        enriched.append(dict(ch, steps=new_steps))
+    return enriched
 
 
 def _tag_record(rec: dict[str, Any], mode: str | None = None) -> dict[str, Any]:
@@ -188,22 +263,25 @@ def convert_italian_conversations(
         conv = r.get("conversation") or r.get("conversations") or []
         if not isinstance(conv, list) or len(conv) < 2:
             continue
-        # Extract clean user -> assistant turns (first 1 or 2 exchanges)
-        u0 = _compact_reply(str(conv[0].get("content") or conv[0].get("value") or ""), max_chars=260)
-        a0 = _compact_reply(str(conv[1].get("content") or conv[1].get("value") or ""), max_chars=260)
-        if not u0 or not a0 or len(u0) < 4 or len(a0) < 8:
+        raw_u0 = str(conv[0].get("content") or conv[0].get("value") or "")
+        raw_a0 = str(conv[1].get("content") or conv[1].get("value") or "")
+        if not _is_clean_italian_dialogue(raw_u0) or not _is_clean_italian_dialogue(raw_a0):
             continue
-        # Skip raw code dumps or English-heavy turns
-        if "```" in u0 or "def " in u0 or "import " in u0:
+        u0 = _compact_reply(raw_u0, max_chars=260, require_terminal_punct=False)
+        a0 = _compact_reply(raw_a0, max_chars=260, require_terminal_punct=True)
+        if not u0 or not a0 or len(u0) < 4 or len(a0) < 10:
             continue
         steps = [u0, a0]
         ans = a0
         if len(conv) >= 4:
-            u1 = _compact_reply(str(conv[2].get("content") or conv[2].get("value") or ""), max_chars=260)
-            a1 = _compact_reply(str(conv[3].get("content") or conv[3].get("value") or ""), max_chars=260)
-            if u1 and a1 and len(u1) >= 4 and len(a1) >= 8 and "```" not in u1:
-                steps = [u0, a0, u1, a1]
-                ans = a1
+            raw_u1 = str(conv[2].get("content") or conv[2].get("value") or "")
+            raw_a1 = str(conv[3].get("content") or conv[3].get("value") or "")
+            if _is_clean_italian_dialogue(raw_u1) and _is_clean_italian_dialogue(raw_a1):
+                u1 = _compact_reply(raw_u1, max_chars=260, require_terminal_punct=False)
+                a1 = _compact_reply(raw_a1, max_chars=260, require_terminal_punct=True)
+                if u1 and a1 and len(u1) >= 4 and len(a1) >= 10:
+                    steps = [u0, a0, u1, a1]
+                    ans = a1
         chains.append(_tag_record(dict(domain=domain, split=split, steps=steps, answer=ans), mode))
     return chains
 
@@ -217,14 +295,17 @@ def convert_camoscio_italian(
     """Convert `teelinsan/camoscio` (`instruction`, `input`, `output`) into crisp modern Italian QA chains."""
     chains: list[dict[str, Any]] = []
     for r in rows:
-        inst = _clean_text(str(r.get("instruction") or ""))
-        inp = _clean_text(str(r.get("input") or ""))
-        out = _compact_reply(str(r.get("output") or ""), max_chars=240)
-        if not inst or not out or len(inst) > 200 or len(out) < 6:
+        raw_inst = str(r.get("instruction") or "")
+        raw_inp = str(r.get("input") or "")
+        raw_out = str(r.get("output") or "")
+        if not _is_clean_italian_dialogue(raw_inst) or not _is_clean_italian_dialogue(raw_out):
             continue
-        if "```" in inst or "def " in out or "<html>" in out.lower():
+        inst = _strip_outer_quotes(_clean_text(raw_inst))
+        inp = _strip_outer_quotes(_clean_text(raw_inp))
+        out = _compact_reply(raw_out, max_chars=240, require_terminal_punct=True)
+        if not inst or not out or len(inst) > 200 or len(out) < 8:
             continue
-        if inp and len(inp) <= 180:
+        if inp and len(inp) <= 180 and _is_clean_italian_dialogue(inp):
             steps = [inst, inp, out]
         elif inp:
             continue
@@ -256,7 +337,7 @@ def build_v10_corpus(
     n_noop_test: int = 200,
     n_uncertain_train: int = 2000,
     n_uncertain_test: int = 150,
-    n_chat_id_train: int = 1200,
+    n_chat_id_train: int = 700,
     chat_conv_rows: int = 5000,
     camoscio_rows: int = 5000,
     alpaca_rows: int = 3000,
@@ -309,7 +390,8 @@ def build_v10_corpus(
         oracle_checked += 1
         v10_tr_cl.append(_tag_record(cl, "MATE"))
         v10_tr_ch.append(_tag_record(ch, "MATE"))
-        fp_tr_pos.append(dict(prose=pr, formal=fm, mode="MATE", domain="math_v10"))
+        for v_pr in cl["views"]:
+            fp_tr_pos.append(dict(prose=v_pr, formal=fm, mode="MATE", domain="math_v10"))
     for _ in range(n_math_v10_test):
         cl, ch, (pr, fm) = sample_math_v10_item(rng, "test")
         vr = verify_formal_answer(fm, ch["answer"])
@@ -328,7 +410,8 @@ def build_v10_corpus(
         oracle_checked += 1
         v10_tr_cl.append(_tag_record(cl, "MATE"))
         v10_tr_ch.append(_tag_record(ch, "MATE"))
-        fp_tr_pos.append(dict(prose=pr, formal=fm, mode="MATE", domain="math_verify"))
+        for v_pr in cl["views"][:2]:
+            fp_tr_pos.append(dict(prose=v_pr, formal=fm, mode="MATE", domain="math_verify"))
     for _ in range(n_verify_test):
         cl, ch, (pr, fm) = sample_math_verify_item(rng, "test")
         vr = verify_formal_answer(fm, ch["answer"])
@@ -484,8 +567,8 @@ def build_v10_corpus(
         g_cache = cache_dir / "s-conia__gsm8k_italian__auto__train__7500.jsonl"
         g_tr = fetch_hf_rows("s-conia/gsm8k_italian", None, "train", 7500 if g_cache.exists() else gsm8k_train, cache_dir)
         g_te = fetch_hf_rows("s-conia/gsm8k_italian", None, "test", gsm8k_test, cache_dir)
-        gch_tr = [_tag_record(c, "MATE") for c in convert_gsm8k_italian(g_tr, "train")]
-        gch_te = [_tag_record(c, "MATE") for c in convert_gsm8k_italian(g_te, "test")]
+        gch_tr = _enrich_gsm8k_with_verified_tools([_tag_record(c, "MATE") for c in convert_gsm8k_italian(g_tr, "train")])
+        gch_te = _enrich_gsm8k_with_verified_tools([_tag_record(c, "MATE") for c in convert_gsm8k_italian(g_te, "test")])
         ext_tr_ch.extend(gch_tr)
         ext_te_ch.extend(gch_te)
         ext_stats["gsm8k_it"] = dict(tr_ch=len(gch_tr), te_ch=len(gch_te))
@@ -553,10 +636,21 @@ def build_v10_corpus(
     for cl in all_te_cl:
         cl["view_roles"] = [extract_italian_semantic_roles(v, mode=cl.get("mode", "RAGIONAMENTO")) for v in cl["views"]]
 
-    # Balance formal pairs (~65% positive math commands / ~35% negative traps+chat+knowledge+uncertain!)
+    # Balance formal pairs across ALL 27 commands (cap over-represented commands at 3,500 so all 27 shine!)
     te_fp_surface = {p["prose"].strip().lower() for p in fp_te_pos + fp_te_neg}
     fp_tr_pos = [p for p in fp_tr_pos if p["prose"].strip().lower() not in te_fp_surface]
     fp_tr_neg = [p for p in fp_tr_neg if p["prose"].strip().lower() not in te_fp_surface]
+    by_cmd: dict[str, list[dict[str, str]]] = {}
+    for p in fp_tr_pos:
+        cmd_k = p["formal"].split()[0]
+        by_cmd.setdefault(cmd_k, []).append(p)
+    balanced_pos: list[dict[str, str]] = []
+    for cmd_k, items in by_cmd.items():
+        if len(items) > 3500:
+            balanced_pos.extend(rng.sample(items, 3500))
+        else:
+            balanced_pos.extend(items)
+    fp_tr_pos = balanced_pos
     target_neg = min(len(fp_tr_neg), max(1, int(len(fp_tr_pos) * 0.55)))
     if len(fp_tr_neg) > target_neg:
         fp_tr_neg = rng.sample(fp_tr_neg, target_neg)
