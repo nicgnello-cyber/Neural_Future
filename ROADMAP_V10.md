@@ -1,0 +1,139 @@
+# NeuroSleep — Roadmap, Checklist Tecniche & Progressi di Stage
+
+> **Documento vivo di riferimento su GitHub (`main`).**  
+> Ogni nuovo stage o versione **DEVE** verificare tutte le tecniche e i vincoli elencati qui prima di addestrare o promuovere un checkpoint, così nessuna capacità già conquistata (da `v6/v7` a `v10+`) viene mai persa o dimenticata.
+
+---
+
+## 1. Stato degli Stage (`NeuroSleep v10`, `56,61M` parametri modulari)
+
+| Stage | Componente | Stato | Metriche reali / Output |
+|---|---|---|---|
+| **10.0** | **Corpus `data_v10/`** (`8.192` BPE, 6 modalità taggate, Wikipedia IT, 19 libri full 6-frasi, GSM8K `TOOL:/OBS:`, `data_raw_it/conoscenza/`) | `[x]` Completato | `78.264` train chains, `36.577` cluster, `5.703` test, `64.622` formal pairs, `0` overlap, `0` leak, `4/4` pytest |
+| **10.1-M** | **`MathNet v10` Stage 1 + 1.5 + 1.6** (`13,28M` 100% DENSE, 27 famiglie, Math-JEPA + Algebraic-Equivalence + Verifier post-`|` + `,` SEP) | `[x]` Completato | `91,7%` greedy (6 cifre), `AUROC=0.975`, `ECE=0.075`, `18/27` al `100%` (`runs/v10_mathnet/seed-1_final/mathnet_v10.pt`) |
+| **10.2-M** | **`MathNet v10` Stage 2 — GRPO RL** (verificato da oracolo solo in training, Best-of-2 neurale) | `[x]` Completato | **`92,59%`** overall, **`AUROC=0.9773`**, **`ECE=0.0726`**, **`21/27` al `100%`** (`mathnet_v10_grpo.pt`) |
+| **10.1-B** | **`ConceptBrain v10` — Phase 10.1 (`Encoder`)** (`11,77M`, 4 slot ortogonali, Semantic Roles, Mode/OOD, CopyBank v2, `BOS_FORMAL`) | `[x]` Completato | `4.500` step (`29m`), `rec=0.0018`, `erank=32.2`, `role_cos=0.722` (`runs/v10_brain/seed-1/encoder_v10.pt`) |
+| **10.2-B** | **`ConceptBrain v10` — Phase 10.2 (`Core` 100% Token-Free)** (`17,16M`, Next-Concept JEPA, Masked-Span Text-JEPA, `WorldStateMemory` 24 slot, `tool_head`, Verifier calibrato) | `[~]` In corso | `5.500` step su RTX 3050 (`dir_cos=0.86+`, `span_cos=0.89+`, `ver_acc=0.85+`, checkpoint ogni `1.000` step) |
+| **10.3-B** | **`ConceptBrain v10` — Phase 10.3 (`Decoder`)** (`14,40M`, mode-conditioned + CopyBank v2 + `BOS_FORMAL` -> `world_model_v10.pt`) | `[ ]` Prossimo | `3.600` step (~20 min, batching GPU ottimizzato `10×`) |
+| **10.4-M** | **`MathNet v10-Full` (52 famiglie unificate `v7+v10` + `dividi` potenziato + GRPO RL)** | `[ ]` Codice pronto (`--full-52`) | Riparte da `mathnet_v10_grpo.pt` (zero reset!): aggiunge tutti i 25 task di `v6/v7` (`disequazione`, `sistema`, `espandi`, `semplifica`, insiemi, frazioni/decimali, SAT/FOL, `sequenza`) + divisione lunga esplicita `qd*b=p ; rem-p=r` |
+| **10.5** | **Benchmark End-to-End, Quality Gates & Chat UI (`v10` default + Wake→Sleep)** | `[ ]` In coda | Confronto diretto vs `v9.5` (`E2E`, `HUMAN_OOD`, `z_shuffled`, `AUROC/ECE`, stress test live + attivazione chat UI) |
+| **10.6** | **Eventuale rifinitura corpus `data_raw_it/conoscenza/` + Sleep Consolidation** | `[ ]` Opzionale | Ingestione PDF divulgativi moderni utente in `CONOSCENZA` + consolidamento EWC su correzioni reali in chat |
+
+---
+
+## 2. Registro Obbligatorio delle 52 Famiglie Matematiche & Logiche (`MathNet`)
+
+> **Regola ferrea:** ogni nuova versione di `MathNet` deve coprire **tutte e 52** queste famiglie (mai regredire su capacità già presenti in `v6/v7`!). Tutti i 130 token (`0..116` v7 + `117..129` v10) restano retrocompatibili.
+
+### A. Aritmetica & Teoria dei Numeri (13 — v10)
+- [x] `somma` (colonna cifra-per-cifra con riporto `r`, fino a 6+ cifre — `100%`)
+- [x] `sottrai` (segno + colonna cifra-per-cifra con prestito `r 1` — `100%`)
+- [x] `moltiplica` (cifra-per-cifra / somme parziali cumulative — `100%`)
+- [ ] `dividi` (potenziare da `20%` -> `>90%` in **Stage 10.4** con CoT esplicito `rem / b = qd ; qd * b = prod ; rem - prod = new_rem`)
+- [x] `confronta` (confronto lunghezza-cifre prima — `100%`)
+- [x] `modulo` (resti euclidei — `80%`, target `>95%` in Stage 10.4)
+- [x] `ass` (valore assoluto — `100%`)
+- [x] `potenza` (`100%`)
+- [x] `radice` (radice intera — `100%`)
+- [x] `mcd` (`60%`, target `>90%` in Stage 10.4)
+- [x] `mcm` (`100%`)
+- [x] `primo` (`100%`)
+- [x] `fattorizza` (`100%`)
+
+### B. Algebra, Espressioni, Verifica & Calcolo (12 — v10 + v6/v7)
+- [x] `calcola` (espressioni PEMDAS con parentesi — `80%`)
+- [x] `verifica` (verifica di verità `verifica 5 + 5 = 13 -> falso , 10` — `100%`)
+- [x] `risolvi` (equazioni lineari 1° grado — `80%`)
+- [x] `risolvi2` (equazioni 2° grado con discriminante `delta = b^2 - 4*a*c` — `100%`)
+- [x] `deriva` (derivata simbolica polinomiale — `100%`)
+- [ ] `disequazione` (**Stage 10.4** — incl. cambio verso con coefficiente negativo)
+- [ ] `sistema` (**Stage 10.4** — sistemi lineari 2×2 in `x, y`)
+- [ ] `decimale` (**Stage 10.4** — aritmetica decimale con allineamento virgola)
+- [ ] `frazione` (**Stage 10.4** — riduzione e operazioni con frazioni)
+- [ ] `valuta` (**Stage 10.4** — sostituzione e valutazione espressioni con `x`)
+- [ ] `espandi` (**Stage 10.4** — espansione prodotti polinomiali `(ax+b)(cx+d)`)
+- [ ] `semplifica` (**Stage 10.4** — riduzione termini simili)
+
+### C. Combinatoria, Statistica, Geometria, Fisica & Sequenze (12 — v10 + v6/v7)
+- [x] `fattoriale` (`100%`)
+- [x] `combina` (binomiale `C(n, k)` — `100%`)
+- [x] `media` (`100%`)
+- [x] `mediana` (`100%`)
+- [x] `ipotenusa` (Pitagora — `100%`)
+- [x] `spazio` (`s = v * t` — `100%`)
+- [x] `velocita` (`v = s / t` — `80%`)
+- [x] `ohm` (`V = R * I` — `100%`)
+- [ ] `minimo` (**Stage 10.4**)
+- [ ] `massimo` (**Stage 10.4**)
+- [ ] `ordina` (**Stage 10.4** — ordinamento insiemi/liste numeriche)
+- [ ] `sequenza` (**Stage 10.4** — prosecuzione sequenze aritmetiche/Fibonacci/geometriche)
+
+### D. Teoria degli Insiemi (6 — v6/v7 -> Stage 10.4)
+- [ ] `appartiene`
+- [ ] `cardinalita`
+- [ ] `unione`
+- [ ] `intersezione`
+- [ ] `differenza`
+- [ ] `sottoinsieme`
+
+### E. Logica Proposizionale, SAT/DPLL & First-Order Logic (9 — v10 + v6/v7)
+- [x] `logica` (valutazione proposizionale — `100%`)
+- [ ] `deduci` (**Stage 10.4** — Modus Ponens multi-step)
+- [ ] `deduci_neg` (**Stage 10.4** — Modus Tollens + contraddizione)
+- [ ] `soddisfa` (**Stage 10.4** — Mini-SAT / DPLL con backtracking)
+- [ ] `tautologia` (**Stage 10.4** — verifica tautologia con controesempio)
+- [ ] `quantifica` (**Stage 10.4** — quantificatori `ogni` / `esiste`)
+- [ ] `filtra` (**Stage 10.4** — filtraggio insiemi per predicato)
+- [ ] `sillogismo` (**Stage 10.4** — sillogismi categorici formali)
+- [ ] `logica_smt` (**Stage 10.4** — logica + vincoli aritmetici SMT)
+
+### F. Backlog Futuro (`v11+` — da non scordare!)
+- [ ] Integrali polinomiali indefiniti/definiti (`integra`), limiti elementari (`limite`)
+- [ ] Probabilità elementare & percentuali (`percentuale`, `probabilita`)
+- [ ] Matrici 2×2 / determinanti (`det`, `matrice`)
+- [ ] Equazioni di 2° grado con radici irrazionali/frazionarie e disequazioni di 2° grado
+- [ ] Coppie `BOS_FORMAL` in `data_v10/` / `data_v11/` estese anche a `disequazione`, `sistema`, `frazione`, `decimale`, `espandi`, `semplifica`, `unione`, `tautologia`, `soddisfa` così il cervello linguistico sa chiamare **tutte e 52** le funzioni da italiano naturale!
+
+---
+
+## 3. Tecniche Architetturali & Regole Anti-Regressione (NON RIMUOVERE MAI)
+
+### Emisfero Matematico (`MathNet`)
+1. **100% DENSE (ZERO MoE):** nessun `SparseMoEFFN` (verificato da unit test).
+2. **Shift-Pointer Bookmark + ALiBi + Universal Loops (`core_loops=2`) + static KV-cache bit-exact** (`use_cache=True == use_cache=False`).
+3. **Confine operandi `,` (`SEP`) automatico in [vocab_v10.py](neurosleep/v10/vocab_v10.py):** due numeri separati da spazio (`somma 5073 95`) ricevono sempre `,` in mezzo (`5 0 7 3 , 9 5`) — **MAI** incollare cifre di due operandi distinti!
+4. **Cifre ASCII atomiche `0..9`:** controllare `len(m) == 1 and "0" <= m <= "9"` (mai `.isdigit()` su Unicode tipo `m³`).
+5. **Latent-Step Math-JEPA + Algebraic-Equivalence Math-JEPA** (`a+b <-> b+a`, `2x+4=10 <-> x+2=5`, `mcd a b <-> mcd b a`).
+6. **Verificatore Neurale Calibrato con Pooling Post-`|`:** poola i token di risposta finale **dopo `|`** (non diluiti nello scratchpad!), addestrato su single-token hard negatives + Best-of-N neural reranking.
+7. **Zero-Cheating assoluto a inferenza:** l'oracolo deterministico (`verifier_v10.py`) è usato **solo** per training GRPO, audit del dataset e benchmark — **MAI** durante inferenza/chat!
+
+### Emisfero Linguistico/Concettuale (`ConceptBrain`)
+1. **`PredictiveConceptCoreV10` 100% TOKEN-FREE:** zero `nn.Embedding` sul vocabolario nel Core (verificato da unit test).
+2. **`K=4` Slot Concettuali Ortogonali + Semantic Role Grounding** (`Slot 0 = agent`, `Slot 1 = action`, `Slot 2 = target`, `Slot 3 = polarity`) + VICReg (`erank` alto, zero collasso).
+3. **6 Modalità Esplicite (`mode_head`) + Isolamento `NARRATIVA`:** `MATE 30%`, `RAGIONAMENTO 28%`, `CHAT 22%`, `CONOSCENZA 12%`, `NARRATIVA 5%`, `INCERTO 3%`. Soppressione di default di `NARRATIVA` in chat così i libri non hijaccano mai la conversazione.
+4. **Calibrazione OOD (`ood_head` + Hard Negatives semantici):** input gibberish (`kokkode`) e query incomplete (`modulo di 43`) devono produrre bassa confidenza e richiesta di chiarimento (non `conf=1.000`).
+5. **24-slot gated `WorldStateMemory`:** memoria di stato persistente per ragionamenti multi-step.
+6. **Masked-Span Text-JEPA:** su blocchi da 6 frasi (Wikipedia Italia + 19 libri + `data_raw_it/conoscenza/`).
+7. **Agentic Multi-Step Concept Loop (`tool_head` + `TOOL:/OBS:`) + Grounding Guard (`check_tool_call_grounding`):** impedisce di duplicare un singolo numero su trappole (`avevo 8783 euro, sono cascato`) ma permette numeri ripetuti reali (`5 + 5`).
+8. **CopyBank v2 (Multiset):** preserva la molteplicità dei numeri (`5 + 5` tiene entrambi i `5`!) e disabilita `repeat_penalty` sui numeri mantenendolo sulle parole anti-loop.
+9. **Wake → Sleep Consolidation (`EpisodicConceptBuffer` + `FisherEWC`):** impara dalle correzioni dell'utente in chat durante il "sonno" senza catastrophic forgetting.
+
+### Integrità Corpus & Quality Gates
+- `synthetic_audit.passed == True`, `exact_text_overlaps == 0`, `full_leaked_test_entities == []`.
+- Filtro `_is_clean_italian_dialogue` (niente codice/SQL/HTML/inglese in `CHAT`/`CONOSCENZA`), `_compact_reply` (zero frasi troncate o liste rotte `"Ecco...: 1."`).
+- Tutte le 5 Quality Gates in `verifier_v10.py` (`evaluate_v10_quality_gates`) devono essere verdi prima di promuovere `v10` come default.
+
+---
+
+## 4. Comandi Pronti per i Prossimi Stage
+
+```powershell
+# Stage 10.3 — ConceptBrain v10 Decoder (~20 min, assembla world_model_v10.pt)
+python -m neurosleep.v10.train_brain_v10 --data data_v10 --out runs/v10_brain/seed-1 --phase dec --dec-steps 3600 --batch-size 32 --seed 1 --device cuda
+
+# Stage 10.4 — MathNet v10-Full (52 famiglie unificate v7+v10 + dividi potenziato, ~35 min)
+python -m neurosleep.v10.train_math_v10 --out runs/v10_mathnet/seed-1_full52 --stage sft --resume runs/v10_mathnet/seed-1_final/mathnet_v10_grpo.pt --reset-opt --full-52 --steps 4500 --batch-size 40 --lr 2.5e-4 --max-digits 6 --save-every 1000 --eval-every 1500 --log-every 200 --seed 4 --device cuda
+
+# Rigenerazione corpus (se aggiungi nuovi PDF in data_raw_it/conoscenza/)
+python -m neurosleep.v10.build_corpus_v10 --out data_v10 --vocab-size 8192
+```
