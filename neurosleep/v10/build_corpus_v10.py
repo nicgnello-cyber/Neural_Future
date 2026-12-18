@@ -73,6 +73,14 @@ _CODE_OR_SQL_RE = re.compile(
 _ENG_HEAVY_RE = re.compile(r"\b(?:the|and|with|this|that|from|your|have|would|should|because|between)\b", re.IGNORECASE)
 _BROKEN_LIST_TAIL_RE = re.compile(r"(?:\s*[^.!?]*:\s*\d+\.?|\s+\d+\.\s*)$")
 _GSM8K_OP_RE = re.compile(r"(?<![.\d])(\d{1,7})\s*([+\-*/x×])\s*(\d{1,7})\s*=\s*(-?\d{1,9})(?![.\d])")
+_WIKI_SKIP_TITLE_RE = re.compile(
+    r"^(?:Lista\b|Elenco\b|Cronologia\b|Anni\s+\d+|Categoria:|File:|Template:|\d{1,4}$|\d{1,2}\s+(?:gennaio|febbraio|marzo|aprile|maggio|giugno|luglio|agosto|settembre|ottobre|novembre|dicembre)\b)",
+    re.IGNORECASE,
+)
+_WIKI_TAIL_CUT_RE = re.compile(
+    r"\n\s*(?:Note|Bibliografia|Voci correlate|Altri progetti|Collegamenti esterni|Fonti|Riferimenti)\s*\n",
+    re.IGNORECASE,
+)
 
 RECOMMENDED_MODE_SAMPLING_WEIGHTS: dict[str, float] = {
     "MATE": 0.30,
@@ -320,6 +328,80 @@ def convert_camoscio_italian(
     return chains
 
 
+def convert_wikipedia_italian(
+    rows: list[dict[str, Any]],
+    split: str,
+    rng: random.Random,
+    domain: str = "wiki_it",
+    mode: str = "CONOSCENZA",
+    max_blocks_per_article: int = 4,
+) -> list[dict[str, Any]]:
+    """Convert `wikimedia/wikipedia` (`20231101.it`) into clean modern Italian encyclopedic chains:
+      1) 1 crisp Q&A definition chain per article (`Che cos'è X?` -> 1-2 sentence lead explanation),
+      2) up to `max_blocks_per_article` clean 6-sentence encyclopedic paragraphs for Text-JEPA!
+    """
+    q_templates = (
+        "Che cos'è {t}?",
+        "Spiegami brevemente {t}.",
+        "Parlami di {t}.",
+        "Di cosa si occupa o cosa riguarda {t}?",
+        "Fornisci una breve spiegazione su {t}.",
+    )
+    chains: list[dict[str, Any]] = []
+    for r in rows:
+        title = _clean_text(str(r.get("title") or ""))
+        raw_text = str(r.get("text") or "")
+        if not title or len(title) < 3 or len(title) > 70 or "(disambigua)" in title.lower():
+            continue
+        if _WIKI_SKIP_TITLE_RE.match(title):
+            continue
+        if len(raw_text) < 800 or "può riferirsi a" in raw_text[:260].lower():
+            continue
+        # Cut trailing Wikipedia boilerplate sections (Note, Bibliografia, Voci correlate, ...)
+        m_cut = _WIKI_TAIL_CUT_RE.search(raw_text)
+        body = raw_text[:m_cut.start()] if m_cut else raw_text
+
+        clean_sents: list[str] = []
+        for para in body.split("\n"):
+            p = para.strip()
+            if len(p) < 60 or not p.endswith((".", "!", "?", '"', ")")):
+                continue
+            for s in _split_sentences(p, min_len=25, max_len=220):
+                if (
+                    s[0].isupper()
+                    and s.endswith((".", "!", "?"))
+                    and _is_clean_prose_sentence(s)
+                    and _is_clean_italian_dialogue(s)
+                ):
+                    clean_sents.append(s)
+            if len(clean_sents) >= 30:
+                break
+
+        if len(clean_sents) < 4:
+            continue
+
+        # 1. Crisp Q&A explanation from the article lead (1-2 clean sentences, <= 240 chars)
+        lead = clean_sents[0]
+        if len(clean_sents) >= 2 and len(lead) + 1 + len(clean_sents[1]) <= 240:
+            lead = lead + " " + clean_sents[1]
+        if 30 <= len(lead) <= 245:
+            q_txt = rng.choice(q_templates).format(t=title)
+            chains.append(_tag_record(dict(
+                domain=domain, split=split, steps=[q_txt, lead], answer=lead,
+                source_book=f"Wikipedia: {title}", style="enciclopedico_qa", is_qa=True,
+            ), mode))
+
+        # 2. 6-sentence encyclopedic paragraphs for Masked-Span Text-JEPA (up to max_blocks_per_article)
+        if len(clean_sents) >= 6:
+            blocks = [clean_sents[i:i + 6] for i in range(0, len(clean_sents) - 5, 4)]
+            for b in blocks[:max_blocks_per_article]:
+                chains.append(_tag_record(dict(
+                    domain=domain, split=split, steps=b, answer=b[-1],
+                    source_book=f"Wikipedia: {title}", style="enciclopedico", is_qa=False,
+                ), mode))
+    return chains
+
+
 # ---------------------------------------------------------------------------
 # Unified v10 Corpus Builder (6 Tagged Modes + 8192 BPE + Formal Pairs v10)
 # ---------------------------------------------------------------------------
@@ -357,6 +439,7 @@ def build_v10_corpus(
     gsm8k_test: int = 500,
     redix_train: int = 2300,
     redix_test: int = 200,
+    wiki_rows: int = 1200,
     book_span_len: int = 6,
     offline_only: bool = False,
     seed: int = 10001,
@@ -567,7 +650,18 @@ def build_v10_corpus(
         ext_te_ch.extend(rd_te)
         ext_stats["redix_wiki_qa_it"] = dict(tr_ch=len(rd_tr), te_ch=len(rd_te))
 
-        # 3h. [MATE] GSM8K Italian (cached!)
+        # 3h. [CONOSCENZA] Wikipedia Italia (`wikimedia/wikipedia` `20231101.it`)
+        if wiki_rows > 0:
+            print("[v10-corpus] Loading wikimedia/wikipedia 20231101.it ([CONOSCENZA]) ...", flush=True)
+            wk_rows = fetch_hf_rows("wikimedia/wikipedia", "20231101.it", "train", wiki_rows, cache_dir)
+            cut_wk = int(len(wk_rows) * 0.94)
+            wk_tr = convert_wikipedia_italian(wk_rows[:cut_wk], "train", rng, domain="wiki_it", mode="CONOSCENZA")
+            wk_te = convert_wikipedia_italian(wk_rows[cut_wk:], "test", rng, domain="wiki_it", mode="CONOSCENZA")
+            ext_tr_ch.extend(wk_tr)
+            ext_te_ch.extend(wk_te)
+            ext_stats["wikipedia_it"] = dict(tr_ch=len(wk_tr), te_ch=len(wk_te), n_articles=len(wk_rows))
+
+        # 3i. [MATE] GSM8K Italian (cached!)
         print("[v10-corpus] Loading s-conia/gsm8k_italian ([MATE]) ...", flush=True)
         g_cache = cache_dir / "s-conia__gsm8k_italian__auto__train__7500.jsonl"
         g_tr = fetch_hf_rows("s-conia/gsm8k_italian", None, "train", 7500 if g_cache.exists() else gsm8k_train, cache_dir)
@@ -607,10 +701,20 @@ def build_v10_corpus(
 
     # Add real non-math chat/knowledge queries as hard negative formal pairs (`formal = 'non'`)!
     for ch in ext_tr_ch:
-        if ch["mode"] in ("CHAT", "CONOSCENZA", "RAGIONAMENTO") and ch.get("domain") != "local_conoscenza_it" and ch["steps"]:
+        if (
+            ch["mode"] in ("CHAT", "CONOSCENZA", "RAGIONAMENTO")
+            and ch.get("domain") != "local_conoscenza_it"
+            and (ch.get("domain") != "wiki_it" or ch.get("is_qa", False))
+            and ch["steps"]
+        ):
             fp_tr_neg.append(dict(prose=ch["steps"][0], formal="non", mode=ch["mode"], domain=ch["domain"]))
     for ch in ext_te_ch:
-        if ch["mode"] in ("CHAT", "CONOSCENZA", "RAGIONAMENTO") and ch.get("domain") != "local_conoscenza_it" and ch["steps"]:
+        if (
+            ch["mode"] in ("CHAT", "CONOSCENZA", "RAGIONAMENTO")
+            and ch.get("domain") != "local_conoscenza_it"
+            and (ch.get("domain") != "wiki_it" or ch.get("is_qa", False))
+            and ch["steps"]
+        ):
             fp_te_neg.append(dict(prose=ch["steps"][0], formal="non", mode=ch["mode"], domain=ch["domain"]))
 
     # 5. Strict Zero-Leakage Filtering across ALL external + v10 rows!
