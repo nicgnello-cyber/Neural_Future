@@ -91,6 +91,7 @@ DOMAIN_TO_MODE: dict[str, str] = {
     "reading_qa_it": "CONOSCENZA",
     "redix_wiki_qa_it": "CONOSCENZA",
     "science_explain_it": "CONOSCENZA",
+    "local_conoscenza_it": "CONOSCENZA",
     # NARRATIVA
     "custom_text_it": "NARRATIVA",
     # INCERTO

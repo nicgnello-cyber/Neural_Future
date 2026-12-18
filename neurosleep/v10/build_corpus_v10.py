@@ -100,18 +100,23 @@ def ingest_full_books_6sent_tagged(
     span_len: int = 6,
     stride: int = 3,
     skip_drama_and_archaic: bool = True,
+    mode: str = "NARRATIVA",
+    domain: str = "custom_text_it",
+    style: str = "prosa_classica",
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Ingest ALL clean `span_len`-sentence paragraphs from local `.pdf/.txt/.md` books with full metadata!
 
-    Uses 100% of every clean prose book (instead of throwing away 83%!) and isolates them strictly under
-    `mode='NARRATIVA'` with `source_book`, `author`, `style='prosa_classica'`. The v10 trainer samples
-    `NARRATIVA` at a controlled 5% batch weight so the model reads ALL books without ever hijacking chat!
+    Uses 100% of every clean prose book (instead of throwing away 83%!) and tags them cleanly under
+    `mode` (`NARRATIVA` for `data_raw_it/` literary books, or `CONOSCENZA` for modern science/logic
+    books placed inside `data_raw_it/conoscenza/`!).
     """
     if not raw_dir.exists():
         return [], [], []
     files = sorted(
         p for p in raw_dir.iterdir()
-        if p.is_file() and p.suffix.lower() in (".txt", ".md", ".pdf")
+        if p.is_file()
+        and p.suffix.lower() in (".txt", ".md", ".pdf")
+        and p.stem.lower() != "readme"
     )
     tr_chains: list[dict[str, Any]] = []
     te_chains: list[dict[str, Any]] = []
@@ -143,16 +148,16 @@ def ingest_full_books_6sent_tagged(
         cut = max(1, int(len(blocks) * 0.95))
         for b in blocks[:cut]:
             tr_chains.append(_tag_record(dict(
-                domain="custom_text_it", split="train", steps=b, answer=b[-1],
-                source_book=title, author=author, style="prosa_classica",
-            ), "NARRATIVA"))
+                domain=domain, split="train", steps=b, answer=b[-1],
+                source_book=title, author=author, style=style,
+            ), mode))
         for b in blocks[cut:]:
             te_chains.append(_tag_record(dict(
-                domain="custom_text_it", split="test", steps=b, answer=b[-1],
-                source_book=title, author=author, style="prosa_classica",
-            ), "NARRATIVA"))
-        book_catalog.append(dict(title=title, author=author, n_train=cut, n_test=len(blocks) - cut, span_len=eff_len))
-        print(f"  [book-full] {title} ({author}): {cut} train + {len(blocks)-cut} test ({eff_len}-sent blocks!)", flush=True)
+                domain=domain, split="test", steps=b, answer=b[-1],
+                source_book=title, author=author, style=style,
+            ), mode))
+        book_catalog.append(dict(title=title, author=author, mode=mode, n_train=cut, n_test=len(blocks) - cut, span_len=eff_len))
+        print(f"  [book-{mode.lower()}] {title} ({author}): {cut} train + {len(blocks)-cut} test ({eff_len}-sent blocks!)", flush=True)
     return tr_chains, te_chains, book_catalog
 
 
@@ -573,21 +578,39 @@ def build_v10_corpus(
         ext_te_ch.extend(gch_te)
         ext_stats["gsm8k_it"] = dict(tr_ch=len(gch_tr), te_ch=len(gch_te))
 
-    # 4. [NARRATIVA] ALL clean 6-sentence blocks from local books, tagged with source_book/author & isolated!
+    # 4. Local Books:
+    #    - `data_raw_it/*.{pdf,txt,md}` -> [NARRATIVA] (isolated at 5% batch weight!)
+    #    - `data_raw_it/conoscenza/*.{pdf,txt,md}` -> [CONOSCENZA] (modern science/logic/divulgazione!)
+    conoscenza_dir = raw_dir / "conoscenza"
+    conoscenza_dir.mkdir(parents=True, exist_ok=True)
     book_catalog: list[dict[str, Any]] = []
     if book_span_len > 0:
-        loc_tr, loc_te, book_catalog = ingest_full_books_6sent_tagged(raw_dir, span_len=book_span_len, stride=3)
+        loc_tr, loc_te, nar_catalog = ingest_full_books_6sent_tagged(
+            raw_dir, span_len=book_span_len, stride=3,
+            mode="NARRATIVA", domain="custom_text_it", style="prosa_classica",
+        )
         ext_tr_ch.extend(loc_tr)
         ext_te_ch.extend(loc_te)
+        book_catalog.extend(nar_catalog)
         if loc_tr or loc_te:
-            ext_stats["local_books_narrativa_full"] = dict(tr_ch=len(loc_tr), te_ch=len(loc_te), n_books=len(book_catalog))
+            ext_stats["local_books_narrativa_full"] = dict(tr_ch=len(loc_tr), te_ch=len(loc_te), n_books=len(nar_catalog))
+
+        con_tr, con_te, con_catalog = ingest_full_books_6sent_tagged(
+            conoscenza_dir, span_len=book_span_len, stride=3,
+            mode="CONOSCENZA", domain="local_conoscenza_it", style="divulgazione_moderna",
+        )
+        ext_tr_ch.extend(con_tr)
+        ext_te_ch.extend(con_te)
+        book_catalog.extend(con_catalog)
+        if con_tr or con_te:
+            ext_stats["local_books_conoscenza_full"] = dict(tr_ch=len(con_tr), te_ch=len(con_te), n_books=len(con_catalog))
 
     # Add real non-math chat/knowledge queries as hard negative formal pairs (`formal = 'non'`)!
     for ch in ext_tr_ch:
-        if ch["mode"] in ("CHAT", "CONOSCENZA", "RAGIONAMENTO") and ch["steps"]:
+        if ch["mode"] in ("CHAT", "CONOSCENZA", "RAGIONAMENTO") and ch.get("domain") != "local_conoscenza_it" and ch["steps"]:
             fp_tr_neg.append(dict(prose=ch["steps"][0], formal="non", mode=ch["mode"], domain=ch["domain"]))
     for ch in ext_te_ch:
-        if ch["mode"] in ("CHAT", "CONOSCENZA", "RAGIONAMENTO") and ch["steps"]:
+        if ch["mode"] in ("CHAT", "CONOSCENZA", "RAGIONAMENTO") and ch.get("domain") != "local_conoscenza_it" and ch["steps"]:
             fp_te_neg.append(dict(prose=ch["steps"][0], formal="non", mode=ch["mode"], domain=ch["domain"]))
 
     # 5. Strict Zero-Leakage Filtering across ALL external + v10 rows!
@@ -600,6 +623,14 @@ def build_v10_corpus(
 
     all_te_cl = te_cl + v10_te_cl + ext_te_cl
     all_te_ch = te_ch + v10_te_ch + ext_te_ch
+    _EXEMPT_SURFACE_PREFIXES = (
+        "risposta:",
+        "domanda: le due frasi",
+        "analisi: l'evento",
+        "obs:",
+        "tool:",
+        "non riesco a capire",
+    )
     te_surface: set[str] = set()
     for c in all_te_cl:
         for v in c["views"]:
@@ -607,14 +638,14 @@ def build_v10_corpus(
     for ch in all_te_ch:
         for s in ch["steps"]:
             low = s.strip().lower()
-            if not low.startswith(("risposta:", "domanda: le due frasi", "analisi: l'evento", "obs:", "non riesco a capire")):
+            if not low.startswith(_EXEMPT_SURFACE_PREFIXES):
                 te_surface.add(low)
 
     ext_tr_cl = [c for c in ext_tr_cl if not any(v.strip().lower() in te_surface for v in c["views"])]
     ext_tr_ch = [
         ch for ch in ext_tr_ch
         if not any(
-            (not s.strip().lower().startswith(("risposta:", "domanda: le due frasi", "analisi: l'evento", "obs:", "non riesco a capire")))
+            (not s.strip().lower().startswith(_EXEMPT_SURFACE_PREFIXES))
             and (s.strip().lower() in te_surface)
             for s in ch["steps"]
         )
