@@ -1,0 +1,542 @@
+"""Tagged Real-World + Synthetic Italian Conceptual Corpus Builder for NeuroSleep v10.
+
+Every single cluster and chain in `data_v10/` carries an explicit semantic mode (`V10_MODES`):
+  - `CHAT`:         DeepMount00/italian_conversations + teelinsan/camoscio + alpaca-gpt4-italian + identity
+  - `RAGIONAMENTO`: 5x synthetic logic/world/causal/syllogism + common-sense `noop_trap` + PAWS-X + LingNLI
+  - `MATE`:         synthetic arith/algebra + 19 new `math_v10` commands (2nd deg, PEMDAS, verify, calculus,
+                    combinatorics, physics) + `math_multistep` Agentic `TOOL:/OBS:` chains + GSM8K-it
+  - `CONOSCENZA`:   SQuAD-it + ReDiX/QA-ita-200k + anakin87/fine-instructions-ita-70k (short clean explanations)
+  - `NARRATIVA`:    local cleaned books in `data_raw_it/*.{pdf,txt,md}` (STRICTLY isolated under `NARRATIVA`!)
+  - `INCERTO`:      random gibberish (`kokkode`) & incomplete queries (`modulo di 43`) for OOD calibration!
+
+Also produces:
+  - `tokenizer.json` (8,192-token Hybrid Italian BPE, ASCII digits `0..9` strictly atomic!)
+  - `formal_pairs_train.jsonl` & `formal_pairs_test.jsonl` (balanced prose -> MathNet v10 command OR `"non"`)
+  - `chains_test_synth.jsonl` (apples-to-apples benchmark vs v9.1–v9.5!)
+  - Strict zero-leakage audit (`exact_text_overlaps == 0`, `full_leaked_test_entities == []`)
+
+Usage:
+  python -m neurosleep.v10.build_corpus_v10 --out data_v10 --vocab-size 8192
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import re
+import time
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+from neurosleep.v9.build_corpus_it import (
+    _clean_text,
+    _contains_forbidden,
+    _split_sentences,
+    _test_only_forbidden_tokens,
+    convert_gsm8k_italian,
+    convert_paws_italian,
+    convert_squad_italian,
+    convert_xnli_italian,
+    fetch_hf_rows,
+    ingest_local_txt_folder,
+)
+from neurosleep.v9.dataset import (
+    STARTER_HUMAN_OOD,
+    V9_DOMAINS,
+    audit_zero_leakage,
+    sample_equivalence_cluster,
+    sample_state_chain,
+    save_jsonl,
+)
+from neurosleep.v9.tokenizer import HybridItalianTokenizer
+from neurosleep.v10.math_prose_v10 import (
+    build_chat_identity_chains,
+    sample_math_v10_item,
+    sample_math_verify_item,
+    sample_multistep_agentic_item,
+    sample_noop_trap_item,
+    sample_uncertain_item,
+)
+from neurosleep.v10.modes import MODE_TO_ID, V10_FORMAL_PREFIXES, infer_mode_from_domain
+
+_MD_STRIP_RE = re.compile(r"[`*_#]+")
+
+
+def _compact_reply(s: str, max_chars: int = 240) -> str:
+    """Keep crisp 1-2 sentence Italian replies cleanly within ConceptDecoder's sweet spot."""
+    s = _MD_STRIP_RE.sub("", _clean_text(s))
+    if not s:
+        return ""
+    if len(s) <= max_chars:
+        return s
+    sents = _split_sentences(s, min_len=12, max_len=max_chars)
+    if not sents:
+        return ""
+    out = sents[0]
+    if len(sents) >= 2 and len(out) + 1 + len(sents[1]) <= max_chars:
+        out = out + " " + sents[1]
+    return out
+
+
+def _tag_record(rec: dict[str, Any], mode: str | None = None) -> dict[str, Any]:
+    m = mode or rec.get("mode") or infer_mode_from_domain(rec.get("domain", ""))
+    rec["mode"] = m
+    rec["mode_id"] = MODE_TO_ID[m]
+    return rec
+
+
+# ---------------------------------------------------------------------------
+# Converters for Modern Italian Chat & Instruction Datasets
+# ---------------------------------------------------------------------------
+
+def convert_italian_conversations(
+    rows: list[dict[str, Any]],
+    split: str,
+    domain: str = "chat_it",
+    mode: str = "CHAT",
+) -> list[dict[str, Any]]:
+    """Convert `DeepMount00/italian_conversations` (`conversation`: [{role, content}, ...]) into crisp chat chains."""
+    chains: list[dict[str, Any]] = []
+    for r in rows:
+        conv = r.get("conversation") or r.get("conversations") or []
+        if not isinstance(conv, list) or len(conv) < 2:
+            continue
+        # Extract clean user -> assistant turns (first 1 or 2 exchanges)
+        u0 = _compact_reply(str(conv[0].get("content") or conv[0].get("value") or ""), max_chars=260)
+        a0 = _compact_reply(str(conv[1].get("content") or conv[1].get("value") or ""), max_chars=260)
+        if not u0 or not a0 or len(u0) < 4 or len(a0) < 8:
+            continue
+        # Skip raw code dumps or English-heavy turns
+        if "```" in u0 or "def " in u0 or "import " in u0:
+            continue
+        steps = [u0, a0]
+        ans = a0
+        if len(conv) >= 4:
+            u1 = _compact_reply(str(conv[2].get("content") or conv[2].get("value") or ""), max_chars=260)
+            a1 = _compact_reply(str(conv[3].get("content") or conv[3].get("value") or ""), max_chars=260)
+            if u1 and a1 and len(u1) >= 4 and len(a1) >= 8 and "```" not in u1:
+                steps = [u0, a0, u1, a1]
+                ans = a1
+        chains.append(_tag_record(dict(domain=domain, split=split, steps=steps, answer=ans), mode))
+    return chains
+
+
+def convert_camoscio_italian(
+    rows: list[dict[str, Any]],
+    split: str,
+    domain: str = "camoscio_it",
+    mode: str = "CHAT",
+) -> list[dict[str, Any]]:
+    """Convert `teelinsan/camoscio` (`instruction`, `input`, `output`) into crisp modern Italian QA chains."""
+    chains: list[dict[str, Any]] = []
+    for r in rows:
+        inst = _clean_text(str(r.get("instruction") or ""))
+        inp = _clean_text(str(r.get("input") or ""))
+        out = _compact_reply(str(r.get("output") or ""), max_chars=240)
+        if not inst or not out or len(inst) > 200 or len(out) < 6:
+            continue
+        if "```" in inst or "def " in out or "<html>" in out.lower():
+            continue
+        if inp and len(inp) <= 180:
+            steps = [inst, inp, out]
+        elif inp:
+            continue
+        else:
+            steps = [inst, out]
+        chains.append(_tag_record(dict(domain=domain, split=split, steps=steps, answer=out), mode))
+    return chains
+
+
+# ---------------------------------------------------------------------------
+# Unified v10 Corpus Builder (6 Tagged Modes + 8192 BPE + Formal Pairs v10)
+# ---------------------------------------------------------------------------
+
+def build_v10_corpus(
+    out_dir: Path,
+    raw_dir: Path = Path("data_raw_it"),
+    vocab_size: int = 8192,
+    n_synth_train_clusters: int = 24000,
+    n_synth_test_clusters: int = 1500,
+    n_synth_train_chains: int = 18000,
+    n_synth_test_chains: int = 1500,
+    n_math_v10_train: int = 6000,
+    n_math_v10_test: int = 400,
+    n_verify_train: int = 2500,
+    n_verify_test: int = 200,
+    n_multistep_train: int = 2500,
+    n_multistep_test: int = 200,
+    n_noop_train: int = 2500,
+    n_noop_test: int = 200,
+    n_uncertain_train: int = 2000,
+    n_uncertain_test: int = 150,
+    n_chat_id_train: int = 1200,
+    chat_conv_rows: int = 5000,
+    camoscio_rows: int = 5000,
+    alpaca_rows: int = 3000,
+    fine_inst_rows: int = 2500,
+    paws_train: int = 6000,
+    paws_test: int = 400,
+    xnli_train: int = 6000,
+    xnli_test: int = 400,
+    squad_train: int = 6000,
+    squad_test: int = 400,
+    gsm8k_train: int = 5400,
+    gsm8k_test: int = 500,
+    redix_train: int = 2300,
+    redix_test: int = 200,
+    max_local_books_chains: int = 3000,
+    offline_only: bool = False,
+    seed: int = 10001,
+) -> dict[str, Any]:
+    """Build the full tagged NeuroSleep v10 corpus (`data_v10/`) with 0% leakage & 8,192-token Hybrid BPE."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir = raw_dir / "hf_cache"
+    rng = random.Random(seed)
+    forbidden = _test_only_forbidden_tokens()
+
+    # 1. Core 6-domain synthetic reasoning (tagged with RAGIONAMENTO / MATE)
+    tr_cl = [_tag_record(sample_equivalence_cluster(V9_DOMAINS[i % len(V9_DOMAINS)], rng, "train")) for i in range(n_synth_train_clusters)]
+    te_cl = [_tag_record(sample_equivalence_cluster(V9_DOMAINS[i % len(V9_DOMAINS)], rng, "test")) for i in range(n_synth_test_clusters)]
+    tr_ch = [_tag_record(sample_state_chain(V9_DOMAINS[i % len(V9_DOMAINS)], rng, "train")) for i in range(n_synth_train_chains)]
+    te_ch = [_tag_record(sample_state_chain(V9_DOMAINS[i % len(V9_DOMAINS)], rng, "test")) for i in range(n_synth_test_chains)]
+
+    # Keep dedicated positive/negative formal pairs for MathNet v10 router (`BOS_FORMAL` / `tool_head`)!
+    fp_tr_pos: list[dict[str, str]] = []
+    fp_tr_neg: list[dict[str, str]] = []
+    fp_te_pos: list[dict[str, str]] = []
+    fp_te_neg: list[dict[str, str]] = []
+
+    # 2. New v10 synthetic domains: math_v10, math_verify, math_multistep, noop_trap, chat_identity, uncertain_ood!
+    v10_tr_cl: list[dict[str, Any]] = []
+    v10_te_cl: list[dict[str, Any]] = []
+    v10_tr_ch: list[dict[str, Any]] = []
+    v10_te_ch: list[dict[str, Any]] = []
+
+    for _ in range(n_math_v10_train):
+        cl, ch, (pr, fm) = sample_math_v10_item(rng, "train")
+        v10_tr_cl.append(_tag_record(cl, "MATE"))
+        v10_tr_ch.append(_tag_record(ch, "MATE"))
+        fp_tr_pos.append(dict(prose=pr, formal=fm, mode="MATE", domain="math_v10"))
+    for _ in range(n_math_v10_test):
+        cl, ch, (pr, fm) = sample_math_v10_item(rng, "test")
+        v10_te_cl.append(_tag_record(cl, "MATE"))
+        v10_te_ch.append(_tag_record(ch, "MATE"))
+        fp_te_pos.append(dict(prose=pr, formal=fm, mode="MATE", domain="math_v10"))
+
+    for _ in range(n_verify_train):
+        cl, ch, (pr, fm) = sample_math_verify_item(rng, "train")
+        v10_tr_cl.append(_tag_record(cl, "MATE"))
+        v10_tr_ch.append(_tag_record(ch, "MATE"))
+        fp_tr_pos.append(dict(prose=pr, formal=fm, mode="MATE", domain="math_verify"))
+    for _ in range(n_verify_test):
+        cl, ch, (pr, fm) = sample_math_verify_item(rng, "test")
+        v10_te_cl.append(_tag_record(cl, "MATE"))
+        v10_te_ch.append(_tag_record(ch, "MATE"))
+        fp_te_pos.append(dict(prose=pr, formal=fm, mode="MATE", domain="math_verify"))
+
+    for _ in range(n_multistep_train):
+        v10_tr_ch.append(_tag_record(sample_multistep_agentic_item(rng, "train"), "MATE"))
+    for _ in range(n_multistep_test):
+        v10_te_ch.append(_tag_record(sample_multistep_agentic_item(rng, "test"), "MATE"))
+
+    for _ in range(n_noop_train):
+        ch, (pr, fm) = sample_noop_trap_item(rng, "train")
+        v10_tr_ch.append(_tag_record(ch, "RAGIONAMENTO"))
+        fp_tr_neg.append(dict(prose=pr, formal=fm, mode="RAGIONAMENTO", domain="noop_trap"))
+    for _ in range(n_noop_test):
+        ch, (pr, fm) = sample_noop_trap_item(rng, "test")
+        v10_te_ch.append(_tag_record(ch, "RAGIONAMENTO"))
+        fp_te_neg.append(dict(prose=pr, formal=fm, mode="RAGIONAMENTO", domain="noop_trap"))
+
+    for _ in range(n_uncertain_train):
+        ch, (pr, fm) = sample_uncertain_item(rng, "train")
+        v10_tr_ch.append(_tag_record(ch, "INCERTO"))
+        fp_tr_neg.append(dict(prose=pr, formal=fm, mode="INCERTO", domain=ch["domain"]))
+    for _ in range(n_uncertain_test):
+        ch, (pr, fm) = sample_uncertain_item(rng, "test")
+        v10_te_ch.append(_tag_record(ch, "INCERTO"))
+        fp_te_neg.append(dict(prose=pr, formal=fm, mode="INCERTO", domain=ch["domain"]))
+
+    chat_id_tr, chat_id_te = build_chat_identity_chains(rng, n_train=n_chat_id_train, n_test=60)
+    for c in chat_id_tr:
+        v10_tr_ch.append(_tag_record(c, "CHAT"))
+        fp_tr_neg.append(dict(prose=c["steps"][0], formal="non", mode="CHAT", domain="chat_identity"))
+    for c in chat_id_te:
+        v10_te_ch.append(_tag_record(c, "CHAT"))
+        fp_te_neg.append(dict(prose=c["steps"][0], formal="non", mode="CHAT", domain="chat_identity"))
+
+    # Also collect formal pairs from v9 synthetic arith/algebra clusters!
+    for c in tr_cl:
+        f_txt = c.get("formal", "").strip().lower()
+        if f_txt.startswith(V10_FORMAL_PREFIXES):
+            for v in c["views"]:
+                if v.strip().lower() != f_txt:
+                    fp_tr_pos.append(dict(prose=v, formal=f_txt, mode="MATE", domain=c["domain"]))
+        else:
+            fp_tr_neg.append(dict(prose=c["views"][0], formal="non", mode=c["mode"], domain=c["domain"]))
+    for c in te_cl:
+        f_txt = c.get("formal", "").strip().lower()
+        if f_txt.startswith(V10_FORMAL_PREFIXES):
+            for v in c["views"][:2]:
+                if v.strip().lower() != f_txt:
+                    fp_te_pos.append(dict(prose=v, formal=f_txt, mode="MATE", domain=c["domain"]))
+        else:
+            fp_te_neg.append(dict(prose=c["views"][0], formal="non", mode=c["mode"], domain=c["domain"]))
+
+    # 3. Real Italian Datasets from HF (reuses existing cache + fetches modern CHAT datasets!)
+    ext_stats: dict[str, dict[str, int]] = {}
+    ext_tr_cl: list[dict[str, Any]] = []
+    ext_te_cl: list[dict[str, Any]] = []
+    ext_tr_ch: list[dict[str, Any]] = []
+    ext_te_ch: list[dict[str, Any]] = []
+
+    if not offline_only:
+        # 3a. [CHAT] DeepMount00/italian_conversations
+        print("[v10-corpus] Fetching DeepMount00/italian_conversations ([CHAT]) ...", flush=True)
+        dc_rows = fetch_hf_rows("DeepMount00/italian_conversations", "default", "train", chat_conv_rows, cache_dir)
+        cut_dc = int(len(dc_rows) * 0.94)
+        dc_tr = convert_italian_conversations(dc_rows[:cut_dc], "train", domain="chat_it", mode="CHAT")
+        dc_te = convert_italian_conversations(dc_rows[cut_dc:], "test", domain="chat_it", mode="CHAT")
+        ext_tr_ch.extend(dc_tr)
+        ext_te_ch.extend(dc_te)
+        ext_stats["italian_conversations"] = dict(tr_ch=len(dc_tr), te_ch=len(dc_te))
+
+        # 3b. [CHAT] teelinsan/camoscio
+        print("[v10-corpus] Fetching teelinsan/camoscio ([CHAT]) ...", flush=True)
+        cm_rows = fetch_hf_rows("teelinsan/camoscio", "default", "train", camoscio_rows, cache_dir)
+        cut_cm = int(len(cm_rows) * 0.94)
+        cm_tr = convert_camoscio_italian(cm_rows[:cut_cm], "train", domain="camoscio_it", mode="CHAT")
+        cm_te = convert_camoscio_italian(cm_rows[cut_cm:], "test", domain="camoscio_it", mode="CHAT")
+        ext_tr_ch.extend(cm_tr)
+        ext_te_ch.extend(cm_te)
+        ext_stats["camoscio_it"] = dict(tr_ch=len(cm_tr), te_ch=len(cm_te))
+
+        # 3c. [CHAT] FreedomIntelligence/alpaca-gpt4-italian
+        print("[v10-corpus] Fetching FreedomIntelligence/alpaca-gpt4-italian ([CHAT]) ...", flush=True)
+        al_rows = fetch_hf_rows("FreedomIntelligence/alpaca-gpt4-italian", "default", "train", alpaca_rows, cache_dir)
+        cut_al = int(len(al_rows) * 0.94)
+        al_tr = convert_italian_conversations(al_rows[:cut_al], "train", domain="alpaca_it", mode="CHAT")
+        al_te = convert_italian_conversations(al_rows[cut_al:], "test", domain="alpaca_it", mode="CHAT")
+        ext_tr_ch.extend(al_tr)
+        ext_te_ch.extend(al_te)
+        ext_stats["alpaca_gpt4_it"] = dict(tr_ch=len(al_tr), te_ch=len(al_te))
+
+        # 3d. [CONOSCENZA] anakin87/fine-instructions-ita-70k
+        print("[v10-corpus] Fetching anakin87/fine-instructions-ita-70k ([CONOSCENZA]) ...", flush=True)
+        fi_rows = fetch_hf_rows("anakin87/fine-instructions-ita-70k", "default", "train", fine_inst_rows, cache_dir)
+        cut_fi = int(len(fi_rows) * 0.94)
+        fi_tr = convert_italian_conversations(fi_rows[:cut_fi], "train", domain="science_explain_it", mode="CONOSCENZA")
+        fi_te = convert_italian_conversations(fi_rows[cut_fi:], "test", domain="science_explain_it", mode="CONOSCENZA")
+        ext_tr_ch.extend(fi_tr)
+        ext_te_ch.extend(fi_te)
+        ext_stats["fine_instructions_it"] = dict(tr_ch=len(fi_tr), te_ch=len(fi_te))
+
+        # 3e. [RAGIONAMENTO] PAWS-X Italian (cached!)
+        print("[v10-corpus] Loading ZurichNLP/paws-x-italian ([RAGIONAMENTO]) ...", flush=True)
+        p_tr = fetch_hf_rows("ZurichNLP/paws-x-italian", None, "train", paws_train, cache_dir)
+        p_te = fetch_hf_rows("ZurichNLP/paws-x-italian", None, "test", paws_test, cache_dir)
+        pcl_tr, pch_tr = convert_paws_italian(p_tr, "train")
+        pcl_te, pch_te = convert_paws_italian(p_te, "test")
+        ext_tr_cl.extend(_tag_record(c, "RAGIONAMENTO") for c in pcl_tr)
+        ext_te_cl.extend(_tag_record(c, "RAGIONAMENTO") for c in pcl_te)
+        ext_tr_ch.extend(_tag_record(c, "RAGIONAMENTO") for c in pch_tr)
+        ext_te_ch.extend(_tag_record(c, "RAGIONAMENTO") for c in pch_te)
+        ext_stats["paws_x_it"] = dict(tr_cl=len(pcl_tr), tr_ch=len(pch_tr), te_cl=len(pcl_te), te_ch=len(pch_te))
+
+        # 3f. [RAGIONAMENTO] LingNLI Italian (cached!)
+        print("[v10-corpus] Loading maximoss/lingnli-multi ([RAGIONAMENTO]) ...", flush=True)
+        x_tr = fetch_hf_rows("maximoss/lingnli-multi", "default", "train", xnli_train, cache_dir, where='"language"=\'it\'')
+        x_te = fetch_hf_rows("maximoss/lingnli-multi", "default", "validation", xnli_test, cache_dir, where='"language"=\'it\'')
+        xcl_tr, xch_tr = convert_xnli_italian(x_tr, "train")
+        xcl_te, xch_te = convert_xnli_italian(x_te, "test")
+        ext_tr_cl.extend(_tag_record(c, "RAGIONAMENTO") for c in xcl_tr)
+        ext_te_cl.extend(_tag_record(c, "RAGIONAMENTO") for c in xcl_te)
+        ext_tr_ch.extend(_tag_record(c, "RAGIONAMENTO") for c in xch_tr)
+        ext_te_ch.extend(_tag_record(c, "RAGIONAMENTO") for c in xch_te)
+        ext_stats["lingnli_it"] = dict(tr_cl=len(xcl_tr), tr_ch=len(xch_tr), te_cl=len(xcl_te), te_ch=len(xch_te))
+
+        # 3g. [CONOSCENZA] SQuAD-it + ReDiX Wikipedia QA (cached!)
+        print("[v10-corpus] Loading crux82/squad_it + ReDiX/QA-ita-200k ([CONOSCENZA]) ...", flush=True)
+        s_tr = fetch_hf_rows("crux82/squad_it", None, "train", squad_train, cache_dir)
+        s_te = fetch_hf_rows("crux82/squad_it", None, "test", squad_test, cache_dir)
+        sch_tr = [_tag_record(c, "CONOSCENZA") for c in convert_squad_italian(s_tr, "train")]
+        sch_te = [_tag_record(c, "CONOSCENZA") for c in convert_squad_italian(s_te, "test")]
+        ext_tr_ch.extend(sch_tr)
+        ext_te_ch.extend(sch_te)
+        ext_stats["squad_it"] = dict(tr_ch=len(sch_tr), te_ch=len(sch_te))
+
+        rd_cache = cache_dir / "ReDiX__QA-ita-200k__default__train__3200.jsonl"
+        rd_all = fetch_hf_rows("ReDiX/QA-ita-200k", "default", "train", 3200 if rd_cache.exists() else (redix_train + redix_test), cache_dir)
+        cut_rd = min(redix_train, int(len(rd_all) * 0.92))
+        rd_tr = [_tag_record(dict(c, domain="redix_wiki_qa_it"), "CONOSCENZA") for c in convert_squad_italian(rd_all[:cut_rd], "train")]
+        rd_te = [_tag_record(dict(c, domain="redix_wiki_qa_it"), "CONOSCENZA") for c in convert_squad_italian(rd_all[cut_rd:], "test")]
+        ext_tr_ch.extend(rd_tr)
+        ext_te_ch.extend(rd_te)
+        ext_stats["redix_wiki_qa_it"] = dict(tr_ch=len(rd_tr), te_ch=len(rd_te))
+
+        # 3h. [MATE] GSM8K Italian (cached!)
+        print("[v10-corpus] Loading s-conia/gsm8k_italian ([MATE]) ...", flush=True)
+        g_cache = cache_dir / "s-conia__gsm8k_italian__auto__train__7500.jsonl"
+        g_tr = fetch_hf_rows("s-conia/gsm8k_italian", None, "train", 7500 if g_cache.exists() else gsm8k_train, cache_dir)
+        g_te = fetch_hf_rows("s-conia/gsm8k_italian", None, "test", gsm8k_test, cache_dir)
+        gch_tr = [_tag_record(c, "MATE") for c in convert_gsm8k_italian(g_tr, "train")]
+        gch_te = [_tag_record(c, "MATE") for c in convert_gsm8k_italian(g_te, "test")]
+        ext_tr_ch.extend(gch_tr)
+        ext_te_ch.extend(gch_te)
+        ext_stats["gsm8k_it"] = dict(tr_ch=len(gch_tr), te_ch=len(gch_te))
+
+    # 4. [NARRATIVA] Local books strictly isolated under `mode='NARRATIVA'`!
+    if max_local_books_chains > 0:
+        loc_tr, loc_te = ingest_local_txt_folder(raw_dir, max_total_chains=max_local_books_chains, seed=seed + 10)
+        ext_tr_ch.extend(_tag_record(c, "NARRATIVA") for c in loc_tr)
+        ext_te_ch.extend(_tag_record(c, "NARRATIVA") for c in loc_te)
+        if loc_tr or loc_te:
+            ext_stats["local_books_narrativa"] = dict(tr_ch=len(loc_tr), te_ch=len(loc_te))
+
+    # Add real non-math chat/knowledge queries as hard negative formal pairs (`formal = 'non'`)!
+    for ch in ext_tr_ch:
+        if ch["mode"] in ("CHAT", "CONOSCENZA", "RAGIONAMENTO") and ch["steps"]:
+            fp_tr_neg.append(dict(prose=ch["steps"][0], formal="non", mode=ch["mode"], domain=ch["domain"]))
+    for ch in ext_te_ch:
+        if ch["mode"] in ("CHAT", "CONOSCENZA", "RAGIONAMENTO") and ch["steps"]:
+            fp_te_neg.append(dict(prose=ch["steps"][0], formal="non", mode=ch["mode"], domain=ch["domain"]))
+
+    # 5. Strict Zero-Leakage Filtering across ALL external + v10 rows!
+    ext_tr_cl = [c for c in ext_tr_cl if not _contains_forbidden(c["views"], forbidden)]
+    ext_tr_ch = [ch for ch in ext_tr_ch if not _contains_forbidden(ch["steps"], forbidden)]
+    v10_tr_cl = [c for c in v10_tr_cl if not _contains_forbidden(c["views"], forbidden)]
+    v10_tr_ch = [ch for ch in v10_tr_ch if not _contains_forbidden(ch["steps"], forbidden)]
+    fp_tr_pos = [p for p in fp_tr_pos if not _contains_forbidden([p["prose"], p["formal"]], forbidden)]
+    fp_tr_neg = [p for p in fp_tr_neg if not _contains_forbidden([p["prose"]], forbidden)]
+
+    all_te_cl = te_cl + v10_te_cl + ext_te_cl
+    all_te_ch = te_ch + v10_te_ch + ext_te_ch
+    te_surface: set[str] = set()
+    for c in all_te_cl:
+        for v in c["views"]:
+            te_surface.add(v.strip().lower())
+    for ch in all_te_ch:
+        for s in ch["steps"]:
+            low = s.strip().lower()
+            if not low.startswith(("risposta:", "domanda: le due frasi", "analisi: l'evento", "obs:", "non riesco a capire")):
+                te_surface.add(low)
+
+    ext_tr_cl = [c for c in ext_tr_cl if not any(v.strip().lower() in te_surface for v in c["views"])]
+    ext_tr_ch = [
+        ch for ch in ext_tr_ch
+        if not any(
+            (not s.strip().lower().startswith(("risposta:", "domanda: le due frasi", "analisi: l'evento", "obs:", "non riesco a capire")))
+            and (s.strip().lower() in te_surface)
+            for s in ch["steps"]
+        )
+    ]
+
+    all_tr_cl = tr_cl + v10_tr_cl + ext_tr_cl
+    all_tr_ch = tr_ch + v10_tr_ch + ext_tr_ch
+    rng.shuffle(all_tr_cl)
+    rng.shuffle(all_tr_ch)
+
+    # Balance formal pairs (~65% positive math commands / ~35% negative traps+chat+knowledge+uncertain!)
+    te_fp_surface = {p["prose"].strip().lower() for p in fp_te_pos + fp_te_neg}
+    fp_tr_pos = [p for p in fp_tr_pos if p["prose"].strip().lower() not in te_fp_surface]
+    fp_tr_neg = [p for p in fp_tr_neg if p["prose"].strip().lower() not in te_fp_surface]
+    target_neg = min(len(fp_tr_neg), max(1, int(len(fp_tr_pos) * 0.55)))
+    if len(fp_tr_neg) > target_neg:
+        fp_tr_neg = rng.sample(fp_tr_neg, target_neg)
+    fp_tr_all = fp_tr_pos + fp_tr_neg
+    rng.shuffle(fp_tr_all)
+
+    target_te_neg = min(len(fp_te_neg), max(1, len(fp_te_pos)))
+    if len(fp_te_neg) > target_te_neg:
+        fp_te_neg = rng.sample(fp_te_neg, target_te_neg)
+    fp_te_all = fp_te_pos + fp_te_neg
+    rng.shuffle(fp_te_all)
+
+    # 6. Final Zero-Leakage Audit!
+    audit = audit_zero_leakage(tr_cl, te_cl, tr_ch, te_ch)
+    if not audit["passed"]:
+        raise RuntimeError(f"v10 synthetic zero-leakage audit FAILED: {audit}")
+
+    full_tr_blob = " \n ".join(
+        [v.lower() for c in all_tr_cl for v in c["views"]]
+        + [s.lower() for ch in all_tr_ch for s in ch["steps"]]
+    )
+    leaked_full = [tok for tok in forbidden if tok in full_tr_blob]
+    if leaked_full:
+        raise RuntimeError(f"Forbidden test entities leaked into v10 train corpus: {leaked_full}")
+
+    save_jsonl(out_dir / "equivalence_train.jsonl", all_tr_cl)
+    save_jsonl(out_dir / "equivalence_test.jsonl", all_te_cl)
+    save_jsonl(out_dir / "chains_train.jsonl", all_tr_ch)
+    save_jsonl(out_dir / "chains_test.jsonl", all_te_ch)
+    save_jsonl(out_dir / "chains_test_synth.jsonl", te_ch)
+    save_jsonl(out_dir / "equivalence_test_synth.jsonl", te_cl)
+    save_jsonl(out_dir / "formal_pairs_train.jsonl", fp_tr_all)
+    save_jsonl(out_dir / "formal_pairs_test.jsonl", fp_te_all)
+
+    human_path = out_dir / "human_ood.jsonl"
+    if not human_path.exists():
+        tagged_hum = [_tag_record(dict(h)) for h in STARTER_HUMAN_OOD]
+        save_jsonl(human_path, tagged_hum)
+
+    # 7. Train 8,192-token Hybrid Italian BPE Tokenizer STRICTLY on train texts (digits 0..9 atomic!)
+    all_train_strings = (
+        [v for c in all_tr_cl for v in c["views"]]
+        + [s for ch in all_tr_ch for s in ch["steps"]]
+    )
+    t_bpe = time.perf_counter()
+    tok = HybridItalianTokenizer.fit(all_train_strings, target_vocab=vocab_size, min_freq=3)
+    tok.save(out_dir / "tokenizer.json")
+    print(f"[v10-corpus] Trained HybridItalianTokenizer vocab={tok.vocab_size} on {len(all_train_strings):,} train texts in {time.perf_counter()-t_bpe:.1f}s!", flush=True)
+
+    mode_counts_tr = dict(Counter(c["mode"] for c in all_tr_ch))
+    mode_counts_te = dict(Counter(c["mode"] for c in all_te_ch))
+    domain_counts_tr = dict(Counter(c["domain"] for c in all_tr_ch))
+
+    summary = dict(
+        version="v10",
+        out_dir=str(out_dir),
+        vocab_size=tok.vocab_size,
+        n_train_clusters=len(all_tr_cl),
+        n_test_clusters=len(all_te_cl),
+        n_train_chains=len(all_tr_ch),
+        n_test_chains=len(all_te_ch),
+        n_formal_pairs_train=len(fp_tr_all),
+        n_formal_pairs_test=len(fp_te_all),
+        train_chains_by_mode=mode_counts_tr,
+        test_chains_by_mode=mode_counts_te,
+        train_chains_by_domain=domain_counts_tr,
+        external_datasets=ext_stats,
+        synthetic_audit=audit,
+        full_leaked_test_entities=leaked_full,
+        human_ood_path=str(human_path),
+    )
+    (out_dir / "corpus_meta.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+    return summary
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Build tagged NeuroSleep v10 Italian conceptual corpus")
+    ap.add_argument("--out", type=Path, default=Path("data_v10"))
+    ap.add_argument("--raw-dir", type=Path, default=Path("data_raw_it"))
+    ap.add_argument("--vocab-size", type=int, default=8192)
+    ap.add_argument("--max-local-books-chains", type=int, default=3000)
+    ap.add_argument("--offline-only", action="store_true")
+    ap.add_argument("--seed", type=int, default=10001)
+    args = ap.parse_args()
+
+    rep = build_v10_corpus(
+        out_dir=args.out,
+        raw_dir=args.raw_dir,
+        vocab_size=args.vocab_size,
+        max_local_books_chains=args.max_local_books_chains,
+        offline_only=args.offline_only,
+        seed=args.seed,
+    )
+    print(json.dumps(rep, indent=2, ensure_ascii=False), flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -11,4 +11,5 @@ data_v9/chains_*.jsonl
 data_v9/tokenizer.json
 data_v9/corpus_meta.json
 data_v95*/
+data_v10*/
 data_raw_it/
