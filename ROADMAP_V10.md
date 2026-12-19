@@ -1,7 +1,47 @@
-# NeuroSleep — Roadmap, Checklist Tecniche & Progressi di Stage
+# NeuroSleep — Visione, Architettura & Roadmap di Frontiera
 
 > **Documento vivo di riferimento su GitHub (`main`).**  
-> Ogni nuovo stage o versione **DEVE** verificare tutte le tecniche e i vincoli elencati qui prima di addestrare o promuovere un checkpoint, così nessuna capacità già conquistata (da `v6/v7` a `v10+`) viene mai persa o dimenticata.
+> Ogni nuovo stage o versione **DEVE** rispettare la visione, l'architettura e tutte le regole anti-regressione elencate qui, così nessuna capacità già conquistata (da `v6/v7` a `v10+`) viene mai persa o dimenticata.
+
+---
+
+## 0. Obiettivo: Superare la Frontiera & Come è Fatto il Modello
+
+### La nostra missione (superare la frontiera)
+Non stiamo costruendo "l'ennesimo mini-GPT" che indovina il prossimo token uno dopo l'altro sperando di azzeccare un ragionamento.  
+L'obiettivo di **NeuroSleep** è **superare la frontiera dei modelli compatti** (`~56,6M` parametri addestrabili su una singola GPU laptop da 4 GB!) dimostrando che un'architettura biologicamente ispirata, modulare e priva di trucchi può combinare **5 pilastri di frontiera**:
+
+1. **Pensiero 100% Token-Free nello spazio dei concetti:** il nucleo di ragionamento non manipola parole/token, ma **vettori di concetto continui** strutturati per ruoli semantici (`chi / cosa fa / su cosa / polarità`).
+2. **JEPA unificata su Linguaggio + Matematica:** predizione nello spazio latente (Joint-Embedding Predictive Architecture) sia su paragrafi testuali (`Masked-Span Text-JEPA`) sia su trasformazioni matematiche (`Latent-Step` + `Algebraic-Equivalence Math-JEPA`, es. `a+b ↔ b+a`, `2x+4=10 ↔ x+2=5`).
+3. **Calcolo neurale esatto 100% Denso + Auto-Verifica Calibrata:** un emisfero matematico compatto, 100% denso (zero MoE, zero calcolatrici Python a inferenza!), che ragiona con puntatori di cifra (`Shift-Pointer + Universal Loops`), verifica la propria risposta (`AUROC > 0.97`) e sceglie il miglior ragionamento via Best-of-N neurale.
+4. **Onestà epistemica (Calibrazione OOD & Astensione):** sapere quando una domanda è senza senso, incompleta o fuori conoscenza — abbassare la confidenza e chiedere chiarimenti invece di allucinare con `conf=1.00`.
+5. **Apprendimento Continuo Wake → Sleep:** raccogliere le correzioni reali dell'utente durante la veglia (`EpisodicConceptBuffer`) e consolidarle offline durante il "sonno" proteggendo la memoria esistente (`FisherEWC`).
+
+### Architettura Dual-Hemisphere (`NeuroSleep v10`, `56,61M` parametri totali)
+
+```mermaid
+flowchart LR
+    U["Input utente (Italiano / Matematica)"] --> ENC["ConceptEncoder v10 (11.77M)\n4 slot ruoli + mode_head + ood_head"]
+    ENC -->|"mode=INCERTO / ood basso"| REF["Astensione calibrata\n(chiede chiarimento)"]
+    ENC -->|"z_slots (4 x 256)"| CORE["PredictiveConceptCore v10 (17.16M)\n100% TOKEN-FREE\nWorldStateMemory (24 slot) + Text-JEPA\n+ Verifier + tool_head + Best-of-N"]
+    CORE -->|"tool_head / BOS_FORMAL"| GUARD["Grounding Guard\n(blocca operandi inventati)"]
+    GUARD --> MATH["MathNet v10 (13.28M, 100% DENSE)\nShift-Pointer + ALiBi + Universal Loops\nMath-JEPA + Verifier post-'|' + Best-of-N"]
+    MATH -->|"OBS: risultato neurale"| ENC
+    CORE -->|"concetto finale"| DEC["ConceptDecoder v10 (14.40M)\nMode-Conditioned + CopyBank v2"]
+    DEC --> OUT["Risposta finale in Italiano"]
+    OUT -.->|"Correzione utente (Wake)"| SLEEP["EpisodicConceptBuffer\n+ FisherEWC (Sleep)"]
+    SLEEP -.-> CORE
+```
+
+#### Emisfero A — `ConceptBrain v10` (`43,33M`: linguaggio, memoria, ragionamento & orchestrazione)
+- **`ConceptEncoderV10` (`11,77M`):** legge il testo italiano (BPE `8.192` token con cifre `0..9` atomiche) e lo comprime in **`K=4` slot concettuali ortogonali** (`Slot 0 = agente`, `Slot 1 = azione`, `Slot 2 = target`, `Slot 3 = polarità`), stimando anche la modalità (`CHAT / RAGIONAMENTO / MATE / CONOSCENZA / NARRATIVA / INCERTO`) e la confidenza in-distribution (`ood_head`).
+- **`PredictiveConceptCoreV10` (`17,16M` — 100% TOKEN-FREE):** non possiede alcun embedding di vocabolario! Evolve la traiettoria di concetti tramite `Next-Concept JEPA`, `Rectified Flow`, `Masked-Span Text-JEPA` (su blocchi da 6 frasi), una **`WorldStateMemory` a 24 slot con gate** per tracciare lo stato delle entità nel tempo, `tool_head` (decide autonomamente quando invocare `MathNet`), `stop_head` e `Verifier` calibrato con anti-loop.
+- **`ConceptDecoderV10` (`14,40M`):** verbalizza i concetti continui in italiano moderno (`BOS_TXT`, condizionato sulla modalità e sopprimendo `NARRATIVA` in chat) oppure in comando formale per l'emisfero matematico (`BOS_FORMAL`), supportato da **`CopyBank v2`** (copia fedele di numeri e nomi propri preservando la molteplicità, es. `5 + 5`).
+
+#### Emisfero B — `MathNet v10` (`13,28M` — 100% DENSE, ZERO MoE, ZERO Python a inferenza)
+- Vocabolario simbolico retrocompatibile da **`130` token** (`0..116` v7 + `117..129` v10), cifre `0..9` atomiche e separatore `,` automatico tra operandi numerici adiacenti.
+- Blocchi **`Shift-Pointer Bookmark + ALiBi`** con **`Universal Loops` (`core_loops=2`)** e KV-cache statica bit-exact.
+- Addestrato con **CoT algoritmici espliciti** (colonne cifra-per-cifra con riporto, divisione lunga esplicita, algebra simbolica, SAT/DPLL, FOL, derivate, 2° grado, fisica) + **Latent-Step & Algebraic-Equivalence Math-JEPA** + **Verificatore interno con pooling post-`|`** + **GRPO RL** (oracolo usato esclusivamente in training/audit, mai a inferenza).
 
 ---
 
