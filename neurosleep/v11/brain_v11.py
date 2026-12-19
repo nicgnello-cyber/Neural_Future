@@ -419,8 +419,13 @@ class RelationalWorldMemoryV11(nn.Module):
         self.read_proj = nn.Linear(width, width, bias=False)
         self.norm = RMSNormV11(width)
 
-    def forward(self, c_seq: torch.Tensor, chunk_valid: torch.Tensor | None = None) -> torch.Tensor:
-        """Process chunk sequence `(B, M, K, D)` strictly causally in parallel -> readout `(B, M, W)`."""
+    def forward(
+        self,
+        c_seq: torch.Tensor,
+        chunk_valid: torch.Tensor | None = None,
+        chunk_doc_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Process chunk sequence `(B, M, K, D)` strictly causally (and doc-isolated!) -> readout `(B, M, W)`."""
         B, M, K, D = c_seq.shape
         S = self.n_slots
         orig_dtype = c_seq.dtype
@@ -447,10 +452,14 @@ class RelationalWorldMemoryV11(nn.Module):
         pos_k = torch.arange(M, device=c_seq.device)
         dist = (pos_q[:, None] - pos_k[None, :]).float()             # (M, M): >= 0 for causal past!
         causal_dyn = pos_k[None, :] <= pos_q[:, None]                # (M, M)
-        # Dynamic chunk bias: newer facts (smaller dist) preferred when same entity matches; future masked!
+        # Dynamic chunk bias: newer facts preferred; future AND cross-document chunks strictly masked!
         dyn_bias = -F.softplus(self.recency_slope.float()) * dist.clamp_min(0.0)
-        dyn_bias = dyn_bias.masked_fill(~causal_dyn, -1e9)
-        scores[:, :, S:] = scores[:, :, S:] + dyn_bias.unsqueeze(0)
+        dyn_bias = dyn_bias.unsqueeze(0).expand(B, -1, -1).clone()
+        allow_dyn = causal_dyn.unsqueeze(0).expand(B, -1, -1)
+        if chunk_doc_ids is not None:
+            allow_dyn = allow_dyn & (chunk_doc_ids[:, :, None] == chunk_doc_ids[:, None, :])
+        dyn_bias = dyn_bias.masked_fill(~allow_dyn, -1e9)
+        scores[:, :, S:] = scores[:, :, S:] + dyn_bias
         # Also suppress unwritten/invalid dynamic slots cleanly via log(g_w)
         scores[:, :, S:] = scores[:, :, S:] + torch.log(g_w.squeeze(-1).clamp_min(1e-4)).unsqueeze(1)
 
@@ -541,6 +550,7 @@ class RelationalConceptCoreV11(nn.Module):
         self,
         c_seq: torch.Tensor,
         chunk_valid: torch.Tensor | None = None,
+        chunk_doc_ids: torch.Tensor | None = None,
         causal: bool = True,
         n_loops: int | None = None,
     ) -> torch.Tensor:
@@ -549,24 +559,26 @@ class RelationalConceptCoreV11(nn.Module):
         W = self.width
         hd = W // self.heads
 
-        mem_r = self.world_memory(c_seq, chunk_valid=chunk_valid)  # (B, M, W) strictly causal!
+        mem_r = self.world_memory(c_seq, chunk_valid=chunk_valid, chunk_doc_ids=chunk_doc_ids)  # (B, M, W) strictly causal & doc-isolated!
         c_flat = c_seq.reshape(B, M, K * D)
         h = self.mem_fuse(torch.cat((self.in_proj(c_flat), mem_r), dim=-1))  # (B, M, W)
         h_anchor = h
 
         cos, sin = _rope_cos_sin(M, hd, c_seq.device, h.dtype)
         attn_mask: torch.Tensor | None = None
-        if chunk_valid is not None:
+        if chunk_valid is not None or chunk_doc_ids is not None:
             # Build boolean mask (B, 1, M, M): True = allowed
-            kv_ok = chunk_valid[:, None, None, :]  # (B, 1, 1, M)
             if causal:
-                tri = torch.tril(torch.ones((M, M), dtype=torch.bool, device=c_seq.device))[None, None, :, :]
-                attn_mask = kv_ok & tri
+                base = torch.tril(torch.ones((M, M), dtype=torch.bool, device=c_seq.device))[None, None, :, :].expand(B, 1, -1, -1)
             else:
-                attn_mask = kv_ok.expand(B, 1, M, M)
-            # Ensure every row attends to at least position 0 so padded queries never NaN
-            attn_mask = attn_mask.clone()
-            attn_mask[:, :, :, 0] = True
+                base = torch.ones((B, 1, M, M), dtype=torch.bool, device=c_seq.device)
+            if chunk_valid is not None:
+                base = base & chunk_valid[:, None, None, :]
+            if chunk_doc_ids is not None:
+                base = base & (chunk_doc_ids[:, None, :, None] == chunk_doc_ids[:, None, None, :])
+            # Always keep diagonal True so no query row ever attends to zero keys (NaN-free!)
+            eye = torch.eye(M, dtype=torch.bool, device=c_seq.device)[None, None, :, :]
+            attn_mask = base | eye
 
         loops = max(1, int(n_loops if n_loops is not None else self.core_loops))
         for r in range(loops):
@@ -637,10 +649,11 @@ class RelationalConceptCoreV11(nn.Module):
         c_online: torch.Tensor,
         c_ema_target: torch.Tensor,
         chunk_valid: torch.Tensor,
+        chunk_doc_ids: torch.Tensor | None = None,
         mask_ratio: float = 0.18,
     ) -> tuple[torch.Tensor, float]:
         """Bridge-JEPA: mask interior bridge chunks `[Fact A, MASK, Conclusion C]` and reconstruct
-        the missing relational bridge concept in EMA continuous space (bidirectional Core pass!).
+        the missing relational bridge concept in EMA continuous space (bidirectional doc-isolated Core pass!).
         """
         B, M, K, D = c_online.shape
         device = c_online.device
@@ -663,7 +676,7 @@ class RelationalConceptCoreV11(nn.Module):
             self.mask_concept.to(c_online.dtype).expand(B, M, -1, -1),
             c_online,
         )
-        h_bi = self.forward_states(c_masked, chunk_valid=chunk_valid, causal=False, n_loops=self.core_loops)
+        h_bi = self.forward_states(c_masked, chunk_valid=chunk_valid, chunk_doc_ids=chunk_doc_ids, causal=False, n_loops=self.core_loops)
         c_pred = self.predict_bridge_concepts(h_bi)  # (B, M, K, D) float32 unit
         cos = (c_pred * c_ema_target.float()).sum(dim=-1).mean(dim=-1)  # (B, M)
         m_f = mask.float()
@@ -719,19 +732,32 @@ class CrossAttendingDecoderV11(nn.Module):
         self.norm = RMSNormV11(W)
         # Weight-tied output head via `F.linear(h, self.tok_emb.weight)`!
 
-    def _build_local_window_mask(self, T: int, device: torch.device) -> torch.Tensor | None:
+    def _build_local_window_mask(
+        self,
+        T: int,
+        device: torch.device,
+        tok_doc_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
         w = int(self.cfg.dec_local_window)
-        if w <= 0 or T <= 1:
+        if T <= 1:
             return None
         pos = torch.arange(T, device=device)
         diff = pos[:, None] - pos[None, :]  # (T, T)
-        return ((diff >= 0) & (diff < w))[None, None, :, :]  # (1, 1, T, T) boolean!
+        if w > 0:
+            base = ((diff >= 0) & (diff < w))[None, None, :, :]
+        else:
+            base = (diff >= 0)[None, None, :, :]
+        if tok_doc_ids is not None:
+            same_doc = tok_doc_ids[:, None, :, None] == tok_doc_ids[:, None, None, :]
+            return base & same_doc
+        return base if w > 0 else None
 
     def forward(
         self,
         x_ids: torch.Tensor,
         mem_states: torch.Tensor,
         cross_mask: torch.Tensor | None = None,
+        tok_doc_ids: torch.Tensor | None = None,
         kv_caches: list[dict[str, torch.Tensor]] | None = None,
         pos_offset: int = 0,
     ) -> torch.Tensor:
@@ -739,7 +765,7 @@ class CrossAttendingDecoderV11(nn.Module):
         h = self.tok_emb(x_ids)
         hd = self.cfg.width // self.cfg.heads
         cos, sin = _rope_cos_sin(pos_offset + T, hd, x_ids.device, h.dtype)
-        self_mask = self._build_local_window_mask(T, x_ids.device) if (kv_caches is None or T > 1) else None
+        self_mask = self._build_local_window_mask(T, x_ids.device, tok_doc_ids=tok_doc_ids) if (kv_caches is None or T > 1) else None
         for i, blk in enumerate(self.blocks):
             cache_i = kv_caches[i] if kv_caches is not None else None
             if self.cfg.use_checkpoint and self.training and cache_i is None:
@@ -779,18 +805,49 @@ class RelationalBrainV11(nn.Module):
         for p_e, p_o in zip(ema_enc.parameters(), online_enc.parameters()):
             p_e.data.mul_(decay).add_(p_o.data, alpha=1.0 - decay)
 
-    def _build_strict_causal_cross_mask(self, T_dec: int, M_mem: int, device: torch.device) -> torch.Tensor:
-        """Strictly causal chunk cross-attention mask for Stage 1 pretraining (ZERO future leakage!).
+    def _build_strict_causal_cross_mask(
+        self,
+        T_dec: int,
+        M_mem: int,
+        device: torch.device,
+        tok_doc_ids: torch.Tensor | None = None,
+        chunk_doc_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Strictly causal + document-isolated chunk cross-attention mask (ZERO future or cross-doc leakage!).
 
         Memory layout is `[bos_state (idx 0), core_state_chunk_0 (idx 1), ..., core_state_chunk_{M-2} (idx M-1)]`.
         Token `t` lies in chunk `m = t // chunk_size`.
-        Token `t` may attend ONLY to memory indices `0 .. m` (i.e., `bos_state` + completed chunks `0 .. m-1`)!
+        Token `t` may attend ONLY to `bos_state` (idx 0) and completed past chunks `0 .. m-1` in the SAME document!
         """
         C = self.cfg.chunk_size
         tok_chunk = torch.arange(T_dec, device=device) // C          # (T_dec,)
         mem_idx = torch.arange(M_mem, device=device)                 # (M_mem,)
-        # True = allowed! Note mem_idx == 0 is bos_state; mem_idx == k corresponds to chunk k-1 (< tok_chunk)
-        return (mem_idx[None, :] <= tok_chunk[:, None])[None, None, :, :]  # (1, 1, T_dec, M_mem)
+        base = (mem_idx[None, :] <= tok_chunk[:, None])[None, None, :, :]  # (1, 1, T_dec, M_mem)
+        if tok_doc_ids is not None and chunk_doc_ids is not None and M_mem > 1:
+            # Memory index 0 is bos_state (always allowed); memory index 1..M_mem-1 corresponds to chunk 0..M_mem-2
+            B = tok_doc_ids.size(0)
+            same_doc = tok_doc_ids[:, None, :, None] == chunk_doc_ids[:, None, None, : M_mem - 1]  # (B, 1, T_dec, M_mem-1)
+            bos_ok = torch.ones((B, 1, T_dec, 1), dtype=torch.bool, device=device)
+            doc_ok = torch.cat((bos_ok, same_doc), dim=-1)
+            return base & doc_ok
+        return base
+
+    @staticmethod
+    @torch.no_grad()
+    def compute_concept_erank(c_unit: torch.Tensor) -> float:
+        """Effective rank (exp spectral entropy) of continuous concepts `(B, M, K, D)` — detects collapse live!"""
+        flat = c_unit.float().reshape(-1, c_unit.size(-1))
+        if flat.size(0) < 4:
+            return 0.0
+        # Subsample up to 256 vectors for <0.5ms overhead
+        if flat.size(0) > 256:
+            flat = flat[:256]
+        flat = flat - flat.mean(dim=0, keepdim=True)
+        s = torch.linalg.svdvals(flat)
+        p = (s ** 2)
+        p = p / p.sum().clamp_min(1e-12)
+        ent = -(p * p.clamp_min(1e-12).log()).sum()
+        return float(torch.exp(ent).item())
 
     def forward_pretrain(
         self,
@@ -800,24 +857,38 @@ class RelationalBrainV11(nn.Module):
         jepa_weight: float = 0.30,
         bridge_weight: float = 0.22,
         vicreg_weight: float = 0.04,
+        z_loss_weight: float = 1e-4,
+        compute_erank: bool = False,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         """Stage 1 End-to-End Concept-Native Pretraining Forward:
-          1. Local-Window (`W=24`) Decoder LM strictly conditioned on Token-Free Relational Core (ZERO future leak!)
-          2. Multi-Horizon Concept JEPA (`m+1`, `m+2`, `m+3` = 6, 12, 18 tokens ahead in EMA concept space!)
-          3. Bridge-JEPA (reconstructs masked interior relational bridges `[Fact A, MASK, Conclusion C]`)
-          4. VICReg anti-collapse on `DynamicChunkEncoderV11` concepts!
+          1. Local-Window (`W=24`) + Document-Isolated (`<END>`) Decoder LM conditioned on Token-Free Relational Core!
+          2. Multi-Horizon Concept JEPA (`m+1`, `m+2`, `m+3` = 6, 12, 18 tokens ahead, same-doc masked!)
+          3. Bridge-JEPA (reconstructs masked interior relational bridges within same document!)
+          4. VICReg anti-collapse + PaLM/Gemma `z-loss` (`1e-4`) for BF16 stability!
         """
         B, T = x_seq.shape
         x_in = x_seq[:, :-1]   # (B, T-1)
         y_tgt = x_seq[:, 1:]   # (B, T-1)
         T_dec = x_in.size(1)
+        C = self.cfg.chunk_size
+
+        # Document-Boundary IDs (Llama-3 packing hygiene: ZERO cross-document entity contamination!)
+        prev_end = F.pad((x_in[:, :-1] == END_ID).long(), (1, 0), value=0)
+        tok_doc_ids = prev_end.cumsum(dim=1)  # (B, T_dec)
 
         # 1. Encode all chunks of x_in locally (zero cross-chunk future peeking!)
         c_online, chunk_valid, c_raw = self.encoder(x_in, return_raw=True)  # (B, M, K, D), (B, M), (B, M, K, D)
         M = c_online.size(1)
+        # Per-chunk doc ID = doc ID at start of chunk m (pad tail if T_dec not multiple of C)
+        rem = T_dec % C
+        if rem != 0:
+            doc_pad = F.pad(tok_doc_ids, (0, C - rem), value=-1)
+        else:
+            doc_pad = tok_doc_ids
+        chunk_doc_ids = doc_pad.view(B, M, C)[:, :, 0]  # (B, M)
 
-        # 2. Evolve 100% Token-Free Relational Core causally over chunks
-        h_core = self.core.forward_states(c_online, chunk_valid=chunk_valid, causal=True)  # (B, M, W)
+        # 2. Evolve 100% Token-Free Relational Core causally & doc-isolated over chunks
+        h_core = self.core.forward_states(c_online, chunk_valid=chunk_valid, chunk_doc_ids=chunk_doc_ids, causal=True)  # (B, M, W)
 
         # 3. Shift Core states right by 1 chunk (prepend bos_state) for strictly causal Decoder Cross-Attention!
         bos_s = self.core.bos_state.to(h_core.dtype).expand(B, 1, -1)
@@ -825,14 +896,21 @@ class RelationalBrainV11(nn.Module):
             mem_states = torch.cat((bos_s, h_core[:, :-1, :]), dim=1)  # (B, M, W)
         else:
             mem_states = bos_s
-        cross_mask = self._build_strict_causal_cross_mask(T_dec, mem_states.size(1), x_seq.device)
+        cross_mask = self._build_strict_causal_cross_mask(T_dec, mem_states.size(1), x_seq.device, tok_doc_ids=tok_doc_ids, chunk_doc_ids=chunk_doc_ids)
 
-        # 4. Local-Window Cross-Attending Decoder LM loss (forces long-range gradients into Token-Free Core!)
-        logits = self.decoder(x_in, mem_states, cross_mask=cross_mask)
-        lm_loss = F.cross_entropy(logits.float().reshape(-1, logits.size(-1)), y_tgt.reshape(-1), ignore_index=PAD_ID)
-
+        # 4. Local-Window + Doc-Isolated Cross-Attending Decoder LM loss + PaLM z-loss!
+        logits = self.decoder(x_in, mem_states, cross_mask=cross_mask, tok_doc_ids=tok_doc_ids)
+        logits_f = logits.float()
+        lm_loss = F.cross_entropy(logits_f.reshape(-1, logits_f.size(-1)), y_tgt.reshape(-1), ignore_index=PAD_ID)
         total = lm_loss
+        if z_loss_weight > 0.0:
+            lse = torch.logsumexp(logits_f, dim=-1)
+            valid_tok = (y_tgt != PAD_ID).float()
+            z_loss = ((lse ** 2) * valid_tok).sum() / valid_tok.sum().clamp_min(1.0)
+            total = total + z_loss_weight * z_loss
         met: dict[str, float] = {"lm": float(lm_loss.item())}
+        if compute_erank:
+            met["erank"] = self.compute_concept_erank(c_online)
 
         # 5. VICReg anti-collapse on continuous concepts
         if vicreg_weight > 0.0:
@@ -840,7 +918,7 @@ class RelationalBrainV11(nn.Module):
             total = total + vicreg_weight * vr_loss
             met["vicreg"] = float(vr_loss.item())
 
-        # 6. Multi-Horizon Concept JEPA (k = 1, 2, 3 chunks ahead!) + Bridge-JEPA in EMA continuous space
+        # 6. Multi-Horizon Concept JEPA (k = 1, 2, 3 chunks ahead, same-document only!) + Bridge-JEPA
         with torch.no_grad():
             if ema_enc is not None:
                 c_ema, _ = ema_enc(x_in)
@@ -855,7 +933,8 @@ class RelationalBrainV11(nn.Module):
                 k_step = k_idx + 1
                 c_pred_k = self.core.predict_next_concepts(h_core[:, :-k_step, :], horizon_idx=k_idx)
                 c_tgt_k = c_ema[:, k_step:, :, :].float()
-                v_k = chunk_valid[:, k_step:].float()
+                same_d_k = (chunk_doc_ids[:, :-k_step] == chunk_doc_ids[:, k_step:])
+                v_k = (chunk_valid[:, k_step:] & same_d_k).float()
                 cos_k = (c_pred_k * c_tgt_k).sum(dim=-1).mean(dim=-1)
                 loss_k = ((1.0 - cos_k) * v_k).sum() / v_k.sum().clamp_min(1.0)
                 wk = h_weights[k_idx] if k_idx < len(h_weights) else 0.10
@@ -868,7 +947,7 @@ class RelationalBrainV11(nn.Module):
             total = total + jepa_weight * (jepa_sum / max(1e-6, w_sum))
 
         if run_bridge_jepa and M >= 3 and bridge_weight > 0.0:
-            b_loss, b_cos = self.core.bridge_jepa_loss(c_online, c_ema, chunk_valid)
+            b_loss, b_cos = self.core.bridge_jepa_loss(c_online, c_ema, chunk_valid, chunk_doc_ids=chunk_doc_ids)
             total = total + bridge_weight * b_loss
             met["bridge_cos"] = b_cos
 

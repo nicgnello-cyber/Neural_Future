@@ -27,7 +27,8 @@ from neurosleep.v11.mathnet_v11 import (
     encode_prompt_v11,
 )
 from neurosleep.v11.relational_compiler_v11 import build_relational_dataset_v11, int_to_italian_words
-from neurosleep.v11.tokenizer_v11 import ASSISTANT_ID, ItalianTokenizerV11
+from neurosleep.v11.tokenizer_v11 import ASSISTANT_ID, END_ID, ItalianTokenizerV11
+from neurosleep.v11.train_v11 import _build_adamw, _enable_cuda_fast_math, _wsd_lr
 
 
 def test_brain_v11_token_free_purity_and_strict_causality() -> None:
@@ -95,6 +96,31 @@ def test_brain_v11_token_free_purity_and_strict_causality() -> None:
     pol_loss, pol_cos = model.contrastive_polarity_loss(x1[:, :12], x2[:, :12], margin=0.30)
     assert torch.isfinite(pol_loss) and -1.01 <= pol_cos <= 1.01
 
+    # 6. Document-Boundary <END> Isolation Proof (Llama-3 packing hygiene!):
+    # Doc A = tokens 0..11 (END_ID at 11), Doc B = tokens 12..23; perturbing Doc A MUST NOT alter Doc B logits!
+    model.eval()
+    xd1 = torch.randint(16, 250, (1, 25))
+    xd1[0, 11] = END_ID
+    xd2 = xd1.clone()
+    xd2[0, :11] = torch.randint(16, 250, (11,))
+    with torch.no_grad():
+        for xd in (xd1, xd2):
+            xi = xd[:, :-1]
+            pe = torch.nn.functional.pad((xi[:, :-1] == END_ID).long(), (1, 0), value=0)
+            td = pe.cumsum(dim=1)
+            c, v = model.encoder(xi)
+            cd = td.view(1, c.size(1), cfg.chunk_size)[:, :, 0]
+            h = model.core.forward_states(c, chunk_valid=v, chunk_doc_ids=cd, causal=True)
+            m = torch.cat((model.core.bos_state.expand(1, 1, -1), h[:, :-1, :]), dim=1)
+            cm = model._build_strict_causal_cross_mask(xi.size(1), m.size(1), xi.device, tok_doc_ids=td, chunk_doc_ids=cd)
+            lg = model.decoder(xi, m, cross_mask=cm, tok_doc_ids=td)
+            if xd is xd1:
+                lg_d1 = lg
+            else:
+                lg_d2 = lg
+    assert float((lg_d1[0, 12:] - lg_d2[0, 12:]).abs().max().item()) < 1e-5, "Cross-document contamination leaked past END_ID!"
+    assert _wsd_lr(500, 1000, 1e-3) == 1e-3 and _wsd_lr(1000, 1000, 1e-3) < 1e-4
+
 
 def test_mathnet_v11_dense_55_tasks_and_vocab() -> None:
     cfg = MathNetV11Config(width=128, heads=4, enc_layers=1, core_layers=1, dec_layers=1)
@@ -160,31 +186,42 @@ def test_v11_kv_cache_and_agentic_smoke() -> None:
 def test_full_scale_v11_fits_in_4gb_vram_if_cuda() -> None:
     if not torch.cuda.is_available():
         return
+    _enable_cuda_fast_math()
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
 
     cfg = BrainConfigV11(vocab_size=16384, use_checkpoint=True)
     model = RelationalBrainV11(cfg).to("cuda")
     ema = model.make_ema_encoder().to("cuda")
-    opt = torch.optim.AdamW(model.parameters(), lr=3e-4)
+    opt = _build_adamw(model, lr=5e-4, weight_decay=0.10, use_cuda=True)
 
     n_params = sum(p.numel() for p in model.parameters())
     x = torch.randint(16, 16380, (8, 513), device="cuda")
 
-    # 1 warmup step + 3 timed steady-state steps
-    for wi in range(4):
-        if wi == 1:
-            torch.cuda.synchronize()
-            t0 = time.perf_counter()
-        opt.zero_grad(set_to_none=True)
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            loss, met = model.forward_pretrain(x, ema_enc=ema, run_bridge_jepa=(wi % 2 == 0))
-        loss.backward()
-        opt.step()
+    # 1 warmup step + 4 timed steady-state micro-batches (Bridge-JEPA every 4th micro-batch, matching real grad_accum!)
+    opt.zero_grad(set_to_none=True)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        loss, _ = model.forward_pretrain(x, ema_enc=ema, run_bridge_jepa=True)
+    loss.backward()
+    opt.step()
     torch.cuda.synchronize()
-    dt = (time.perf_counter() - t0) / 3.0
+
+    t0 = time.perf_counter()
+    opt.zero_grad(set_to_none=True)
+    erank_val = 0.0
+    for ga in range(4):
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            loss, met = model.forward_pretrain(x, ema_enc=ema, run_bridge_jepa=(ga % 4 == 0), compute_erank=(ga == 0))
+            if "erank" in met:
+                erank_val = met["erank"]
+            loss_scaled = loss / 4.0
+        loss_scaled.backward()
+    opt.step()
+    torch.cuda.synchronize()
+    dt = time.perf_counter() - t0
     peak_gb = torch.cuda.max_memory_allocated() / 1e9
-    print(f"\n[RTX 3050 STEADY-STATE] Brain v11 params={n_params:,} | bs=8 seq=512 | peak_vram={peak_gb:.2f} GB | step={dt:.3f}s ({8*512/dt:.0f} tok/s)")
+    tok_s = (4 * 8 * 512) / dt
+    print(f"\n[RTX 3050 OPTIMIZED] Brain v11 params={n_params:,} | bs=8 seq=512 (4x accum) | peak_vram={peak_gb:.2f} GB | {tok_s:.0f} tok/s | erank={erank_val:.1f}")
     assert peak_gb < 3.6, f"VRAM exceeded 4 GB budget: {peak_gb:.2f} GB!"
 
     del model, ema, opt, x, loss
