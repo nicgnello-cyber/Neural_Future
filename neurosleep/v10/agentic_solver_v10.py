@@ -146,8 +146,56 @@ class AgenticSolverV10:
         mode_id = int(mode_probs.argmax().item())
         mode_name = ID_TO_MODE[mode_id]
 
+        def _normalize_formal_cmd(raw_cmd: str) -> str:
+            c = raw_cmd.strip().lower().replace("**", "^")
+            # Space out symbolic operators cleanly (`9*x^3-x^5` -> `9 * x ^ 3 - x ^ 5`)
+            c = re.sub(r"([+\-*/^=(),;<>])", r" \1 ", c)
+            c = re.sub(r"(\d)\s*x\b", r"\1 * x", c)
+            c = re.sub(r"\s+", " ", c).strip()
+            # Re-glue negative numbers after command/separator when appropriate (e.g. `ass - 5` -> `ass -5`)
+            c = re.sub(r"^([a-z_0-9]+)\s+-\s+(\d)", r"\1 -\2", c)
+            # Atomic digit tokenizer splits `risolvi2` into `risolvi 2` ONLY for quadratic (`^ 2`) equations!
+            if "^ 2" in c:
+                c = re.sub(r"^risolvi\s+2\b", "risolvi2", c)
+            return c
+
+        def _detect_direct_symbolic_cmd(user_text: str) -> str | None:
+            """If the user ALREADY typed a canonical formal command (`dividi 55 3`, `deriva 9*x^3-x^5`)
+            or pure symbolic arithmetic expression (`55*32-32`) with ZERO Italian prose words,
+            normalize spacing cleanly without letting OOD or BOS_FORMAL distort it!
+            """
+            raw = user_text.strip().lower().replace("**", "^")
+            if raw.startswith(V10_FORMAL_PREFIXES):
+                norm = _normalize_formal_cmd(raw)
+                parts = norm.split()
+                if len(parts) >= 2:
+                    # Ensure body has NO free Italian prose words (only numbers, math ops, vars, or logic keywords)
+                    allowed_words = {
+                        "x", "y", "a", "b", "c", "d", "f", "g", "h", "k", "m", "n", "p", "q",
+                        "vero", "falso", "non", "e", "o", "implica", "ogni", "esiste", "nessun",
+                        "pari", "dispari", "multiplo", "di",
+                    }
+                    # Reject if prose filler words like "la", "il", "disequazione", "equazione" appear after prefix
+                    body = parts[1:]
+                    if all(
+                        re.fullmatch(r"-?\d+(?:\.\d+)?|[+\-*/^=(),;<>~{}?]|", t) or t in allowed_words
+                        for t in body
+                    ) and any(re.search(r"\d|[xy]|vero|falso", t) for t in body):
+                        # Avoid hijacking incomplete unary queries like `modulo di 43` (missing 2nd operand!)
+                        if parts[0] in ("somma", "sottrai", "moltiplica", "dividi", "modulo", "potenza", "mcd", "mcm", "confronta", "combina", "ipotenusa", "spazio", "velocita", "ohm"):
+                            if len([t for t in body if re.fullmatch(r"-?\d+(?:\.\d+)?", t)]) < 2:
+                                return None
+                        return norm
+            # Pure arithmetic expression with >=2 operators and ZERO letters (e.g. `55*32-32`, `(3+5)*2`)
+            if re.fullmatch(r"[\d\s+\-*()]+", raw) and len(re.findall(r"[+\-*]", raw)) >= 2:
+                return _normalize_formal_cmd("calcola " + raw)
+            return None
+
+        # Fast-path canonical direct symbolic commands BEFORE the OOD gate so `dividi 55 3` is never rejected as INCERTO!
+        direct_cmd_early = _detect_direct_symbolic_cmd(clean_steps[0]) if (self.mathnet is not None and len(clean_steps) == 1) else None
+
         # Calibrated OOD gate: refuse gracefully instead of hallucinating!
-        if mode_name == "INCERTO" or ood_conf < ood_threshold:
+        if direct_cmd_early is None and (mode_name == "INCERTO" or ood_conf < ood_threshold):
             mode_t = torch.tensor([MODE_TO_ID["INCERTO"]], dtype=torch.long, device=self.device)
             items, w_embs, w_mask, n_mask = self._build_copy_bank_tensors(clean_steps)
             step_out = self.wm.core.predict_next_concept_verified(z_steps.unsqueeze(0), best_of_n=1)
@@ -165,31 +213,6 @@ class AgenticSolverV10:
                 n_thoughts=1, loop_broken=False, thought_verbalizations=[reply],
             )
 
-        def _normalize_formal_cmd(raw_cmd: str) -> str:
-            c = raw_cmd.strip().lower().replace("**", "^")
-            # Space out symbolic operators cleanly (`9*x^3-x^5` -> `9 * x ^ 3 - x ^ 5`)
-            c = re.sub(r"([+\-*/^=(),;<>])", r" \1 ", c)
-            c = re.sub(r"(\d)\s*x\b", r"\1 * x", c)
-            c = re.sub(r"\s+", " ", c).strip()
-            # Re-glue negative numbers after command/separator when appropriate (e.g. `ass - 5` -> `ass -5`)
-            c = re.sub(r"^([a-z_0-9]+)\s+-\s+(\d)", r"\1 -\2", c)
-            # Atomic digit tokenizer splits `risolvi2` into `risolvi 2` ONLY for quadratic (`^ 2`) equations!
-            if "^ 2" in c:
-                c = re.sub(r"^risolvi\s+2\b", "risolvi2", c)
-            return c
-
-        def _detect_direct_symbolic_cmd(user_text: str) -> str | None:
-            """If the user ALREADY typed a canonical formal command (`deriva 9*x^3-x^5`) or pure symbolic
-            arithmetic expression (`55*32-32`), normalize spacing cleanly without letting BOS_FORMAL distort it!
-            """
-            raw = user_text.strip().lower().replace("**", "^")
-            if raw.startswith(V10_FORMAL_PREFIXES):
-                return _normalize_formal_cmd(raw)
-            # Pure arithmetic expression with >=2 operators and ZERO letters (e.g. `55*32-32`, `(3+5)*2`)
-            if re.fullmatch(r"[\d\s+\-*()]+", raw) and len(re.findall(r"[+\-*]", raw)) >= 2:
-                return _normalize_formal_cmd("calcola " + raw)
-            return None
-
         # Direct 1-step neural BOS_FORMAL routing from the encoded input concept `z_steps[-1]`
         # (trained explicitly across all formal commands + `'non'` for non-math queries!)
         cur_c = z_steps.unsqueeze(0)  # (1, L, K, D)
@@ -203,7 +226,7 @@ class AgenticSolverV10:
         n_tool_calls = 0
 
         if self.mathnet is not None and len(clean_steps) == 1:
-            direct_cmd = _detect_direct_symbolic_cmd(clean_steps[0])
+            direct_cmd = direct_cmd_early
             f0_cmd = direct_cmd or ""
             if not f0_cmd and mode_name == "MATE":
                 items0, w_e0, w_m0, n_m0 = self._build_copy_bank_tensors(running_ctx)

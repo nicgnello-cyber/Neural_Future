@@ -57,9 +57,9 @@ flowchart LR
 | **10.3-B** | **`ConceptBrain v10` — Phase 10.3 (`Decoder`)** (`14,40M`, mode-conditioned + CopyBank v2 + `BOS_FORMAL` -> `world_model_v10.pt`) | `[x]` Completato | `3.600` step (`12m42s`), `loss=0.0161` -> `runs/v10_brain/seed-1/world_model_v10.pt` |
 | **10.3b** | **Rifinitura `ConceptBrain v10.1`** sul corpus potato `v10.1` (zero catene PAWS-X, zero comuni Ferrara in `wiki_it`, `chat_identity=64`, `4.500` nuovi problemi matematici vari + `BOS_FORMAL` 52 famiglie) | `[x]` Completato | `Core CAL`: **`AUROC=0.938`**, **`ECE=0.033`** (`pos=0.789, neg=0.163`, `n=420`); `HUMAN_OOD=53,3%`, `Mode=99,0%`, `BOS_FORMAL neg=99,1%`. Risolti live: **`70 - 98917827 = -98917757`**, **`294389 - 57 = 294332`**, **`calcola (3+5)*2 = 16`**, **`disequazione 3x+4>19`**, zero Ferrara/PAWS-X/Tolstoj! |
 | **10.4-M** | **`MathNet v10-Full` (52 famiglie unificate `v7+v10` + `max_digits=8` + `dividi` lungo esplicito + 9 forme PEMDAS + `x` su entrambi i lati)** | `[x]` Completato (`4.500` step) | **`83,3%`** medio su tutte e **52** le famiglie (`n=312`, 8 cifre!), **`AUROC=0.895`**, **`ECE=0.087`**, **`29/52` al `100%`**, **`40/52` tra `83–100%`**, **`dividi` `20% -> 83,3%`** (`532537/66 -> 8068, 49`), **`modulo=100%`**, **`somma/sottrai 8 cifre=100%`**, **`risolvi=100%`** (`runs/v10_mathnet/seed-1_full52/mathnet_v10.pt`) |
-| **10.4b-M** | **GRPO RL + Polish mirato `MathNet v10-Full`** (su `disequazione`, `sistema`, `decimale`, `calcola` 9 forme, `valuta`, `soddisfa`, `filtra`) | `[ ]` Prossimo | Porta i pochi task rimasti sotto `80%` in `seed-1_full52` verso `90–95%+` e alza `overall_acc` 52-task oltre `92%`! |
-| **10.5** | **Benchmark End-to-End & Chat UI (`Avvia_NeuroSleep_v10.cmd` + Wake→Sleep)** | `[x]` Attivo (`dialogo_v10.py`) | Carica automaticamente `seed-1_full52/mathnet_v10.pt` + `world_model_v10.pt` + `wake_buffer.pt`. Prossimo focus `v10.2`: ri-bilanciare `CHAT` nel Decoder + Encoder/Core dedicato per `world_state` (`5% -> 80%+`) |
-| **10.6** | **Eventuale rifinitura corpus `data_raw_it/conoscenza/` + Sleep Consolidation** | `[ ]` Opzionale | Ingestione PDF divulgativi moderni utente in `CONOSCENZA` + consolidamento EWC su correzioni reali in chat |
+| **10.4b-M** | **Polish mirato `MathNet v10-Full` (52 famiglie + nuovi formati duri)** (`deriva` grado `1..9`, `calcola` 13 forme, `dividi` corto/`a<b`, `risolvi` frazioni proprie, `decimale` senza spazi) | `[x]` Completato (`3.500` step) | **`87,5%`** medio su **52** famiglie (`273/312`, 8 cifre!), **`AUROC=0.899`**, **`ECE=0.095`**, `ce=0.0176`, **`28/52` al `100%`**, **`41/52` tra `83–100%`**. Salti: `decimale` `0→66,7%`, `sistema` `33→66,7%`, `disequazione` `50→66,7%`, `valuta` `33→83,3%`, `deriva 1..9 = 83,3%`, `risolvi2 = 100%`! |
+| **10.5b/c** | **Co-adattamento `ConceptBrain v10.2` (`Encoder + Core + Decoder` sincronizzati)** + priorità comandi simbolici puri prima del gate `INCERTO` + CopyBank non-numerico mascherato in `CHAT` | `[x]` Completato (`1.800` step) | `Mode Acc = 95,3%` (`MATE=97,0%`, `RAGIONAMENTO=94,5%`), `HUMAN_OOD = 53,3%` (`60%` semantico), `E2E_TEST_SYNTH = 50,0%` (`syllogism=100%`, `causal=95%`). Live risolti: **`ho 33 euro, ne guadagno 56 → 89`**, **`ho 55 cavoli, ne perdo 3 → 52`**, **`deriva 9*x^3-x^5 → 27*x^2 - 5*x^4`**, **`2*x=1 → 1 / 2`**, **`dividi 55 3 → 18 , 1`**, **`dividi 33 56 → 0 , 33`**, **`Risolvi la disequazione 3x+4>19 → x > 5`**, **`modulo di 43`** (spiega che servono 2 numeri!), **`kokkode`** (`ood=0.00`)! |
+| **10.6** | **Prossimo (`v10.3`): GRPO 52-task su `MathNet` + Pulizia corpus `CHAT` conversazionale + Binding Entità-Quantità** | `[ ]` Prossimo | 1) GRPO RL sulle 52 famiglie (`87,5% → 93%+`, es. `calcola 55*32-32 = 1728`, `soddisfa`, `sequenza`); 2) Separare i `7.142` prompt istruzionali di `camoscio_it/alpaca_it` dalla modalità `CHAT` (che oggi inquinano `come ti chiami?` / `ho fame`) introducendo vero dialogo italiano colloquiale; 3) Rinforzare `Entity-Attribute Binding` (`3 pugni a Marco, 2 a Matteo → 3`) in `WorldStateMemory`. |
 
 ---
 
@@ -256,6 +256,29 @@ Ogni test reale dell'utente ha smascherato un meccanismo strutturale preciso:
    - *Fix (`agentic_solver_v10.py` + `Stage 10.5b`):* in modalità `CHAT`, mascherare la copia di parole non-numeriche nel `CopyBank v2` + ri-bilanciare `CHAT` al 30% nel fine-tune Decoder.
 6. **Auto-verifica calibrata (`ho fame puerco dios`, `core_conf=0.272`), gibberish breve (`gjijaasdaf`) & binding entità-numero (`3 pugni a Marco, 2 a Matteo → ha preso 2` invece di `3`):**
    - *Cosa rivela:* (a) il Core calibrato (`AUROC=0.938`) **ha già riconosciuto** la propria bassa confidenza (`0.272`), basta rispettare la soglia `core_conf < 0.35` in `agentic_solver_v10.py`! (b) `ood_head` va esposto a sequenze tastiera casuali con l'Encoder scongelato; (c) il binding `entità ↔ quantità` (`Marco→3, Matteo→2`) va rinforzato insieme a `world_state` (`WorldStateMemory`) in `Stage 10.5b`.
+
+---
+
+## 8. Risultati Verificati `v10.2` (Stage 10.4b + 10.5c) & Frontiere Aperte (`v10.3`)
+
+### Cosa è stato conquistato in `v10.2` (verifica live su tutti i 16 prompt dell'utente)
+- **Co-adattamento `Encoder + Core + Decoder` indispensabile:** nel primo tentativo (`10.5b`) avevamo sbloccato `Encoder + Decoder` lasciando il `Core` congelato, causando deriva di coordinate (`world_state` crollato a `5%`, `Mode Acc` scesa a `85,8%`). Sbloccando anche il `Core` in lockstep (`10.5c`, `lr=3e-5` + anchor EMA `1.0` + `50%` rollout multi-step), `Mode Acc` è risalita al **`95,3%`** e `HUMAN_OOD` al **`53,3%`** (`60%` semantico).
+- **11 su 12 prompt matematici/logici/OOD risolti live al 100% senza trucchi Python:**
+  - `ho 33 euro, ne guadagno 56. Quanti euro ho ora` → **`somma 33 56 → 89`** (`conf=0.99`)
+  - `ho 55 cavoli, ne perdo 3, quanti ne ho ora?` → **`sottrai 55 3 → 52`** (`conf=0.79`)
+  - `deriva 9*x^3-x^5` → **`27 * x ^ 2 - 5 * x ^ 4`** (`conf=0.88`)
+  - `2*x=1` → **`1 / 2`** (`conf=0.75`)
+  - `dividi 55 3` → **`18 , 1`** (`conf=0.84`) | `dividi 33 56` → **`0 , 33`** (`conf=0.98`)
+  - `Risolvi la disequazione 3x + 4 > 19.` → **`disequazione 3 * x + 4 > 19 → x > 5`** (`conf=0.74`)
+  - `5 + 5 = 13` → **`falso , 10`** | `x**2=4` → **`-2 , 2`** | `Marco ha 70 monete, ne perde 98917827` → **`-98917757`**
+  - `modulo di 43` → **`per il resto ( modulo ) servono due numeri, ad esempio ' 43 mod 5 '. se intendevi il valore assoluto | 43 |, è 43.`**
+  - `kokkode` / `weijejwijdoqkdpqkldneknfe` → **`non capisco cosa intendi: prova a spiegarmi meglio la tua richiesta.`** (`ood=0.00`)
+
+### 3 Frontiere residue diagnosticate (obiettivi esatti di `v10.3`)
+1. **Inquinamento della modalità `CHAT` da parte dei dataset istruzionali:** il pappagallo CopyBank è stato eliminato, ma in `chains_train.jsonl` la modalità `CHAT` contiene **`7.142` task istruzionali formali** (`camoscio_it: 3.544`, `chat_it: 2.572`, `alpaca_it: 1.026` tipo *"classifica questa frase / scrivi un post di marketing"*) contro pochissimo dialogo umano naturale. Risultato: domande brevi come `come ti chiami` o `ho fame` collassano su fraseologia di `camoscio_it` (*"la mia ipotesi è che la vita..."*). **Fix `v10.3`:** separare `ISTRUZIONI/CONOSCENZA` dal `CHAT` conversazionale puro e bilanciare il dialogo quotidiano.
+2. **Riporto finale su espressioni multi-termine (`55*32-32 → 1698` invece di `1728`) e task residui sotto `70%` (`soddisfa`, `sequenza`, `calcola`):** il routing è perfetto (`calcola 55 * 32 - 32`), serve lo **Stage 10.6 GRPO RL sulle 52 famiglie** per spingere `MathNet v10-Full` da `87,5%` oltre `93%`.
+3. **Binding Entità-Quantità senza aritmetica (`3 pugni in faccia a Marco, 2 a Matteo. Quanti pugni ha preso Marco?`):** non richiede calcoli, richiede lettura selettiva dalla **`WorldStateMemory`** (`Marco → 3` vs `Matteo → 2`) senza forzare un tool matematico (`BOS_FORMAL` emette correttamente `non`, ma il Decoder/Core deve estrarre l'attributo del soggetto richiesto).
+
 
 
 
