@@ -20,6 +20,7 @@ How a query flows through `AgenticSolverV10`:
 """
 from __future__ import annotations
 
+import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -155,7 +156,8 @@ class AgenticSolverV10:
                 use_cache=True, word_embs=w_embs, word_mask=w_mask, is_num_mask=n_mask,
             )[0]
             reply = decode_actions_with_copy_bank_v2(g_ids, items, self.tok)
-            if not reply:
+            has_num_or_op = bool(re.search(r"\d|modulo|somma|sottrai|dividi|moltiplica|risolvi|calcola|deriva|potenza|radice", " ".join(clean_steps).lower()))
+            if not reply or (not has_num_or_op and "numero" in reply.lower()):
                 reply = "Non riesco a capire chiaramente la richiesta. Puoi riformularla?"
             return AgenticV10Result(
                 final_answer=reply, mode="INCERTO", ood_conf=round(ood_conf, 4),
@@ -163,7 +165,15 @@ class AgenticSolverV10:
                 n_thoughts=1, loop_broken=False, thought_verbalizations=[reply],
             )
 
-        # Agentic Multi-Step Concept Loop (`ConceptCore v10 <-> MathNet v10`)!
+        def _normalize_formal_cmd(raw_cmd: str) -> str:
+            c = raw_cmd.strip().lower()
+            # Atomic digit tokenizer splits `risolvi2` into `risolvi 2` ONLY for quadratic (`^ 2`) equations!
+            if "^ 2" in c or "^2" in c:
+                c = re.sub(r"^risolvi\s+2\b", "risolvi2", c)
+            return c
+
+        # Direct 1-step neural BOS_FORMAL routing from the encoded input concept `z_steps[-1]`
+        # (trained explicitly across all formal commands + `'non'` for non-math queries!)
         cur_c = z_steps.unsqueeze(0)  # (1, L, K, D)
         running_ctx = list(clean_steps)
         mode_t = torch.tensor([mode_id], dtype=torch.long, device=self.device)
@@ -173,6 +183,41 @@ class AgenticSolverV10:
         loop_broken = False
         last_conf = 0.0
         n_tool_calls = 0
+
+        if self.mathnet is not None and mode_name == "MATE" and len(clean_steps) == 1:
+            items0, w_e0, w_m0, n_m0 = self._build_copy_bank_tensors(running_ctx)
+            f0_ids = self.wm.decoder.generate_from_concept(
+                z_steps[-1:], torch.tensor([MODE_TO_ID["MATE"]], dtype=torch.long, device=self.device),
+                max_new=36, start_tok=BOS_FORMAL, use_cache=True,
+                word_embs=w_e0, word_mask=w_m0, is_num_mask=n_m0,
+            )[0]
+            f0_cmd = _normalize_formal_cmd(decode_actions_with_copy_bank_v2(f0_ids, items0, self.tok))
+            if f0_cmd.startswith(V10_FORMAL_PREFIXES):
+                grounded, g_reason = check_tool_call_grounding(running_ctx, f0_cmd)
+                trace = ToolCallTrace(step_idx=0, formal_query=f0_cmd, grounded=grounded, grounding_reason=g_reason)
+                if grounded:
+                    try:
+                        p_ids = encode_prompt_v10(f0_cmd)
+                        m_ids, m_conf = self.mathnet.generate_verified(p_ids, max_new=128, best_of_n=4, device=self.device)
+                        m_ans = decode_tokens_v10(m_ids, show_work=False)
+                        m_work = decode_tokens_v10(m_ids, show_work=True)
+                        trace.neural_result = m_ans
+                        trace.neural_work = m_work
+                        trace.math_conf = round(m_conf, 4)
+                        tool_traces.append(trace)
+                        return AgenticV10Result(
+                            final_answer=f"Risposta: {m_ans}",
+                            mode=mode_name,
+                            ood_conf=round(ood_conf, 4),
+                            core_conf=round(m_conf, 4),
+                            n_thoughts=1,
+                            loop_broken=False,
+                            tool_calls=tool_traces,
+                            thought_verbalizations=[f"TOOL: {f0_cmd} -> OBS: {m_ans}"],
+                        )
+                    except Exception as e:
+                        trace.grounding_reason = f"mathnet_exec_error: {e}"
+                tool_traces.append(trace)
 
         for step_i in range(max(1, max_thought_steps)):
             res = self.wm.core.predict_next_concept_verified(cur_c, best_of_n=best_of_n)
@@ -189,22 +234,32 @@ class AgenticSolverV10:
 
             items, w_embs, w_mask, n_mask = self._build_copy_bank_tensors(running_ctx)
 
-            # Brain-initiated MathNet v10 tool call (ONLY when Core's tool_head fires!)
+            # Brain-initiated multi-step MathNet v10 tool call (when Core's tool_head fires!)
             did_tool = False
             if self.mathnet is not None and n_tool_calls < max_tool_calls and tool_p >= tool_threshold:
-                f_ids = self.wm.decoder.generate_from_concept(
+                # Multi-step trajectories train `c_next` to verbalize `TOOL: <cmd>` via BOS_TXT!
+                t_ids = self.wm.decoder.generate_from_concept(
                     c_next, torch.tensor([MODE_TO_ID["MATE"]], dtype=torch.long, device=self.device),
-                    max_new=32, start_tok=BOS_FORMAL, use_cache=True,
+                    max_new=36, start_tok=BOS_TXT, use_cache=True,
                     word_embs=w_embs, word_mask=w_mask, is_num_mask=n_mask,
                 )[0]
-                f_cmd = decode_actions_with_copy_bank_v2(f_ids, items, self.tok).strip().lower()
+                t_txt = decode_actions_with_copy_bank_v2(t_ids, items, self.tok).strip()
+                if t_txt.lower().startswith("tool:"):
+                    f_cmd = _normalize_formal_cmd(t_txt[5:])
+                else:
+                    f_ids = self.wm.decoder.generate_from_concept(
+                        c_next, torch.tensor([MODE_TO_ID["MATE"]], dtype=torch.long, device=self.device),
+                        max_new=36, start_tok=BOS_FORMAL, use_cache=True,
+                        word_embs=w_embs, word_mask=w_mask, is_num_mask=n_mask,
+                    )[0]
+                    f_cmd = _normalize_formal_cmd(decode_actions_with_copy_bank_v2(f_ids, items, self.tok))
                 if f_cmd.startswith(V10_FORMAL_PREFIXES):
                     grounded, g_reason = check_tool_call_grounding(running_ctx, f_cmd)
                     trace = ToolCallTrace(step_idx=step_i + 1, formal_query=f_cmd, grounded=grounded, grounding_reason=g_reason)
                     if grounded:
                         try:
                             p_ids = encode_prompt_v10(f_cmd)
-                            m_ids, m_conf = self.mathnet.generate_verified(p_ids, max_new=96, best_of_n=4, device=self.device)
+                            m_ids, m_conf = self.mathnet.generate_verified(p_ids, max_new=128, best_of_n=4, device=self.device)
                             m_ans = decode_tokens_v10(m_ids, show_work=False)
                             m_work = decode_tokens_v10(m_ids, show_work=True)
                             trace.neural_result = m_ans
