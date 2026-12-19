@@ -189,7 +189,7 @@ def _derive_polynomial(body: str) -> str:
     out_terms: list[tuple[int, int]] = []  # (coeff, power)
     for t in terms:
         if "x^" in t:
-            m = re.fullmatch(r"([+-]?\d+)?\*?x\^(\d+)", t)
+            m = re.fullmatch(r"([+-]?\d*)\*?x\^(\d+)", t)
             if not m:
                 raise ValueError(f"Bad poly term: {t}")
             c_str = m.group(1)
@@ -198,7 +198,7 @@ def _derive_polynomial(body: str) -> str:
             if p >= 1:
                 out_terms.append((c * p, p - 1))
         elif "x" in t:
-            m = re.fullmatch(r"([+-]?\d+)?\*?x", t)
+            m = re.fullmatch(r"([+-]?\d*)\*?x", t)
             if not m:
                 raise ValueError(f"Bad linear term: {t}")
             c_str = m.group(1)

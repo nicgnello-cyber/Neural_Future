@@ -538,14 +538,15 @@ def sample_varied_natural_math_item(rng: random.Random, split: str) -> tuple[dic
         res = a - b
         formal = f"sottrai {a} {b}"
         qs = [
+            f"Ho {a} {obj_pl}, ne perdo {b}, quanti ne ho ora?",
+            f"Ho {a} euro e ne spendo {b}. Quanti euro mi restano?",
             f"{name} ha {a} {obj_pl}, ne perde {b}. Quanti {obj_pl} ha ora?",
             f"{name} aveva {a} euro e ne ha spesi {b}. Quanto gli resta?",
             f"Quanto fa {a} meno {b}?",
             f"{a} - {b}",
-            f"Calcola la differenza tra {a} e {b}.",
         ]
         q = rng.choice(qs)
-        for v in qs[:3]:
+        for v in qs[:4]:
             pairs.append((v, formal))
         steps = [q, f"TOOL: {formal}", f"OBS: {res}", f"Risposta: {res}"]
         ans = str(res)
@@ -573,13 +574,15 @@ def sample_varied_natural_math_item(rng: random.Random, split: str) -> tuple[dic
         formal = f"somma {a} {b}"
         yr = rng.choice([2021, 2022, 2023, 2024, 2025])
         qs = [
+            f"Ho {a} euro, ne guadagno {b}. Quanti euro ho ora?",
+            f"Ho {a} {obj_pl} e ne compro altri {b}. Quanti ne ho adesso?",
             f"Nel {yr} {name} aveva {a} {obj_pl} e ne ha ricevuti altri {b}. Quanti ne ha in totale?",
             f"Quanto fa {a} più {b}?",
             f"{a} + {b}",
             f"{name} guadagna {a} euro a gennaio e {b} euro a febbraio. Quanto guadagna in tutto?",
         ]
         q = rng.choice(qs)
-        for v in qs[:3]:
+        for v in qs[:4]:
             pairs.append((v, formal))
         steps = [q, f"TOOL: {formal}", f"OBS: {res}", f"Risposta: {res}"]
         ans = str(res)
@@ -923,6 +926,10 @@ def build_chat_identity_chains(rng: random.Random, n_train: int = 80, n_test: in
 
 
 def _random_gibberish(rng: random.Random) -> str:
+    # Mix pure keyboard mashes (like `gjijaasdaf`, `asdfgh`, `kokkode`) + multi-word nonsense
+    if rng.random() < 0.45:
+        row = rng.choice(["asdfghjkl", "qwertyuiop", "zxcvbnm", "asdfgjklqiw"])
+        return "".join(rng.choice(row) for _ in range(rng.randint(6, 14)))
     alphabet = "abcdefghilmnopqrstuvzkwxyj"
     n_words = rng.choice([1, 1, 1, 2, 3])
     words = ["".join(rng.choice(alphabet) for _ in range(rng.randint(5, 18))) for _ in range(n_words)]

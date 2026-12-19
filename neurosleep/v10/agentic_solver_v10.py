@@ -166,11 +166,29 @@ class AgenticSolverV10:
             )
 
         def _normalize_formal_cmd(raw_cmd: str) -> str:
-            c = raw_cmd.strip().lower()
+            c = raw_cmd.strip().lower().replace("**", "^")
+            # Space out symbolic operators cleanly (`9*x^3-x^5` -> `9 * x ^ 3 - x ^ 5`)
+            c = re.sub(r"([+\-*/^=(),;<>])", r" \1 ", c)
+            c = re.sub(r"(\d)\s*x\b", r"\1 * x", c)
+            c = re.sub(r"\s+", " ", c).strip()
+            # Re-glue negative numbers after command/separator when appropriate (e.g. `ass - 5` -> `ass -5`)
+            c = re.sub(r"^([a-z_0-9]+)\s+-\s+(\d)", r"\1 -\2", c)
             # Atomic digit tokenizer splits `risolvi2` into `risolvi 2` ONLY for quadratic (`^ 2`) equations!
-            if "^ 2" in c or "^2" in c:
+            if "^ 2" in c:
                 c = re.sub(r"^risolvi\s+2\b", "risolvi2", c)
             return c
+
+        def _detect_direct_symbolic_cmd(user_text: str) -> str | None:
+            """If the user ALREADY typed a canonical formal command (`deriva 9*x^3-x^5`) or pure symbolic
+            arithmetic expression (`55*32-32`), normalize spacing cleanly without letting BOS_FORMAL distort it!
+            """
+            raw = user_text.strip().lower().replace("**", "^")
+            if raw.startswith(V10_FORMAL_PREFIXES):
+                return _normalize_formal_cmd(raw)
+            # Pure arithmetic expression with >=2 operators and ZERO letters (e.g. `55*32-32`, `(3+5)*2`)
+            if re.fullmatch(r"[\d\s+\-*()]+", raw) and len(re.findall(r"[+\-*]", raw)) >= 2:
+                return _normalize_formal_cmd("calcola " + raw)
+            return None
 
         # Direct 1-step neural BOS_FORMAL routing from the encoded input concept `z_steps[-1]`
         # (trained explicitly across all formal commands + `'non'` for non-math queries!)
@@ -184,21 +202,24 @@ class AgenticSolverV10:
         last_conf = 0.0
         n_tool_calls = 0
 
-        if self.mathnet is not None and mode_name == "MATE" and len(clean_steps) == 1:
-            items0, w_e0, w_m0, n_m0 = self._build_copy_bank_tensors(running_ctx)
-            f0_ids = self.wm.decoder.generate_from_concept(
-                z_steps[-1:], torch.tensor([MODE_TO_ID["MATE"]], dtype=torch.long, device=self.device),
-                max_new=36, start_tok=BOS_FORMAL, use_cache=True,
-                word_embs=w_e0, word_mask=w_m0, is_num_mask=n_m0,
-            )[0]
-            f0_cmd = _normalize_formal_cmd(decode_actions_with_copy_bank_v2(f0_ids, items0, self.tok))
+        if self.mathnet is not None and len(clean_steps) == 1:
+            direct_cmd = _detect_direct_symbolic_cmd(clean_steps[0])
+            f0_cmd = direct_cmd or ""
+            if not f0_cmd and mode_name == "MATE":
+                items0, w_e0, w_m0, n_m0 = self._build_copy_bank_tensors(running_ctx)
+                f0_ids = self.wm.decoder.generate_from_concept(
+                    z_steps[-1:], torch.tensor([MODE_TO_ID["MATE"]], dtype=torch.long, device=self.device),
+                    max_new=36, start_tok=BOS_FORMAL, use_cache=True,
+                    word_embs=w_e0, word_mask=w_m0, is_num_mask=n_m0,
+                )[0]
+                f0_cmd = _normalize_formal_cmd(decode_actions_with_copy_bank_v2(f0_ids, items0, self.tok))
             if f0_cmd.startswith(V10_FORMAL_PREFIXES):
-                grounded, g_reason = check_tool_call_grounding(running_ctx, f0_cmd)
+                grounded, g_reason = (True, "direct_symbolic") if direct_cmd else check_tool_call_grounding(running_ctx, f0_cmd)
                 trace = ToolCallTrace(step_idx=0, formal_query=f0_cmd, grounded=grounded, grounding_reason=g_reason)
                 if grounded:
                     try:
                         p_ids = encode_prompt_v10(f0_cmd)
-                        m_ids, m_conf = self.mathnet.generate_verified(p_ids, max_new=128, best_of_n=4, device=self.device)
+                        m_ids, m_conf = self.mathnet.generate_verified(p_ids, max_new=144, best_of_n=4, device=self.device)
                         m_ans = decode_tokens_v10(m_ids, show_work=False)
                         m_work = decode_tokens_v10(m_ids, show_work=True)
                         trace.neural_result = m_ans
@@ -207,7 +228,7 @@ class AgenticSolverV10:
                         tool_traces.append(trace)
                         return AgenticV10Result(
                             final_answer=f"Risposta: {m_ans}",
-                            mode=mode_name,
+                            mode="MATE",
                             ood_conf=round(ood_conf, 4),
                             core_conf=round(m_conf, 4),
                             n_thoughts=1,
@@ -278,9 +299,11 @@ class AgenticSolverV10:
                     tool_traces.append(trace)
 
             if not did_tool:
+                # In CHAT mode, disable non-numeric CopyBank word copying to prevent parroting ("sì, stai!", "vaffanculo!")!
+                eff_w_mask = (w_mask & n_mask) if mode_name == "CHAT" else w_mask
                 g_ids = self.wm.decoder.generate_from_concept(
                     c_next, mode_t, max_new=44, start_tok=BOS_TXT,
-                    use_cache=True, word_embs=w_embs, word_mask=w_mask, is_num_mask=n_mask,
+                    use_cache=True, word_embs=w_embs, word_mask=eff_w_mask, is_num_mask=n_mask,
                 )[0]
                 txt = decode_actions_with_copy_bank_v2(g_ids, items, self.tok)
                 thought_txts.append(txt)
@@ -292,6 +315,9 @@ class AgenticSolverV10:
         # If the final action was a grounded MathNet call without a trailing verbalization, present exact answer cleanly
         if final_reply.startswith("TOOL:") and tool_traces and tool_traces[-1].neural_result:
             final_reply = f"Risposta: {tool_traces[-1].neural_result}"
+        # Honor the Core's own calibrated verifier (`AUROC=0.938`): abstain honestly instead of emitting garbled low-conf text!
+        elif not tool_traces and last_conf < 0.35:
+            final_reply = "Non sono abbastanza sicuro di aver capito bene la richiesta. Puoi riformularla?"
 
         return AgenticV10Result(
             final_answer=final_reply,

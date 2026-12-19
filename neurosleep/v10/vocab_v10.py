@@ -121,7 +121,8 @@ def decode_tokens_v10(ids: list[int], show_work: bool = False) -> str:
             _flush_digits()
             out.append(t)
     _flush_digits()
-    # Glue unary minus to following number when at start or right after separator/operator
+    # Glue decimal points (`309 . 95` -> `309.95`) and unary minus (`- 25` -> `-25`)
     res = " ".join(out)
+    res = re.sub(r"(\d)\s*\.\s*(\d)", r"\1.\2", res)
     res = re.sub(r"(^|[,;|=(+*/])\s*-\s+(\d)", r"\1 -\2", res).strip()
     return re.sub(r"\s+", " ", res)

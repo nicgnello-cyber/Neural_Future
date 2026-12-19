@@ -233,5 +233,30 @@ python -m neurosleep.v10.build_corpus_v10 --out data_v10 --vocab-size 8192
 - **Copertura `BOS_FORMAL` su TUTTE e 52 le famiglie** (includendo anche `disequazione`, `sistema`, `decimale`, `frazione`, `espandi`, `semplifica`, insiemi, `tautologia`, `soddisfa`, `sequenza`).
 - **Problemi multi-step `TOOL:/OBS:` realmente composizionali (2–4 step concatenati)** in cui ogni chiamata usa l'output `OBS:` precedente + **numeri distrattori irrilevanti** (es. date, età, numero di stanza) così il modello impara a selezionare solo gli operandi pertinenti.
 
+---
+
+## 7. Analisi Diagnostica dai Test Live `v10.1` (Cosa hanno rivelato e Fix in Stage 10.4b / 10.5b)
+
+Ogni test reale dell'utente ha smascherato un meccanismo strutturale preciso:
+
+1. **Verbi in 1ª persona confusi con `dividi` (`ho 33 euro, ne guadagno 56` → `dividi 33 56`; `ho 55 cavoli, ne perdo 3` → `dividi 55 3`):**
+   - *Cosa rivela:* `ConceptEncoderV10` era rimasto **congelato** durante il fine-tune `v10.1`, quindi lo slot `action` (`Slot 1`) non aveva mai separato `guadagno / perdo / spendo` in 1ª persona da `dividi`.
+   - *Fix (`Stage 10.5b`):* **fine-tune congiunto Encoder + Decoder** (`--joint-v102`) su `BOS_FORMAL` con verbi in 1ª/3ª persona (`guadagno → somma`, `perdo/spendo → sottrai`, `divido → dividi`).
+2. **Divisioni corte e `a < b` in `MathNet` (`dividi 55 3 → 184, 1` invece di `18, 1`; `dividi 33 56 → 50, 35`):**
+   - *Cosa rivela:* su `55 / 3` ha calcolato bene le prime 2 cifre (`18, 1`) ma poi ha aggiunto una 3ª cifra fantasma perché in training quasi tutti i quozienti avevano 3–4 cifre e non esistevano casi `a < b` (`0, a`).
+   - *Fix (`Stage 10.4b`):* bilanciare `dividi` su `10%` `a < b` (`0, a`), `35%` quozienti a 1–2 cifre, `55%` a 3–4 cifre.
+3. **Derivate di grado alto e riscrittura di comandi già canonici (`deriva 9*x^3-x^5` → riscritto in `deriva 9 * x ^ 3 - 9 * x + 5`):**
+   - *Cosa rivela:* (a) passare un comando **già canonico** attraverso `BOS_FORMAL` introduce distorsioni inutili; (b) `deriva` in `MathNet` aveva visto solo polinomi ordinati fino al 3° grado.
+   - *Fix (`Stage 10.4b` + `agentic_solver_v10.py`):* pass-through pulito (solo normalizzazione spazi) per comandi già canonici ed espressioni aritmetiche pure + `deriva` generalizzato a **grado `1..9` arbitrario** con coefficienti impliciti `±1` e termini in ordine libero!
+4. **Espressioni a 3 termini senza parentesi (`55*32-32` → `moltiplica 55 32`, troncato `- 32`) e frazioni proprie (`2*x=1` → `1` invece di `1 / 2`):**
+   - *Cosa rivela:* `calcola` mancava di forme 3-termini (`a*b ± c`, `a ± b*c`) con numeri a 2 cifre; `risolvi` aveva poche frazioni proprie (`c < a`).
+   - *Fix (`Stage 10.4b` + `math_prose_v10.py`):* aggiunti `a*b ± c` / `a ± b*c` fino a `99`, pass-through pulito per espressioni simboliche pure e `35%` frazioni proprie in `risolvi` (più fix spaziatura `.` in `decode_tokens_v10` per `decimale`).
+5. **Effetto pappagallo in `CHAT` (`come stai? → sì, stai!`, `vaffanculo → vaffanculo! in cosa posso aiutarti?`):**
+   - *Cosa rivela:* `CopyBank v2` copiava parole arbitrarie dell'input dentro i template di `CHAT`, dove invece serve generare dal vocabolario naturale.
+   - *Fix (`agentic_solver_v10.py` + `Stage 10.5b`):* in modalità `CHAT`, mascherare la copia di parole non-numeriche nel `CopyBank v2` + ri-bilanciare `CHAT` al 30% nel fine-tune Decoder.
+6. **Auto-verifica calibrata (`ho fame puerco dios`, `core_conf=0.272`), gibberish breve (`gjijaasdaf`) & binding entità-numero (`3 pugni a Marco, 2 a Matteo → ha preso 2` invece di `3`):**
+   - *Cosa rivela:* (a) il Core calibrato (`AUROC=0.938`) **ha già riconosciuto** la propria bassa confidenza (`0.272`), basta rispettare la soglia `core_conf < 0.35` in `agentic_solver_v10.py`! (b) `ood_head` va esposto a sequenze tastiera casuali con l'Encoder scongelato; (c) il binding `entità ↔ quantità` (`Marco→3, Matteo→2`) va rinforzato insieme a `world_state` (`WorldStateMemory`) in `Stage 10.5b`.
+
+
 
 

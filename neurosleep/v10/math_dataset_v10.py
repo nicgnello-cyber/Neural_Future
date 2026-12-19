@@ -255,13 +255,23 @@ def sample_v10_math_example(
 
     elif t == "dividi":
         b = rng.randint(2, min(99, 10 ** min(2, max_digits) - 1))
-        if rng.random() < 0.25 and max_digits >= 4:
-            # Quotients with interior zeros (e.g. 1040, 2005, 103) -> tough long-division edge case!
-            q = rng.randint(1, 9) * 1000 + rng.randint(0, 9) * 10 + rng.randint(1, 9)
+        r_div = rng.random()
+        if r_div < 0.12:
+            # a < b -> exact 0 quotient, remainder a (e.g. dividi 33 56 -> 0 , 33)!
+            a = rng.randint(1, b - 1)
+        elif r_div < 0.45:
+            # 1-2 digit quotients (e.g. dividi 55 3 -> 18 , 1) so model stops at exact last digit!
+            q = rng.randint(1, 99)
+            r = 0 if rng.random() < 0.55 else rng.randint(1, b - 1)
+            a = b * q + r
         else:
-            q = rng.randint(1, 10 ** min(4, max_digits) - 1)
-        r = 0 if rng.random() < 0.65 else rng.randint(1, b - 1)
-        a = b * q + r
+            if rng.random() < 0.30 and max_digits >= 4:
+                # Quotients with interior zeros (e.g. 1040, 2005, 8068)
+                q = rng.randint(1, 9) * 1000 + rng.randint(0, 9) * 10 + rng.randint(1, 9)
+            else:
+                q = rng.randint(100, 10 ** min(4, max_digits) - 1)
+            r = 0 if rng.random() < 0.60 else rng.randint(1, b - 1)
+            a = b * q + r
         prompt = f"dividi {a} {b}"
         cot, ans = _div_cot(a, b)
 
@@ -363,15 +373,40 @@ def sample_v10_math_example(
         ans = " * ".join(facs)
 
     elif t == "calcola":
-        a = rng.randint(1, 25)
-        b = rng.randint(1, 25)
-        c = rng.randint(2, 15)
-        d = rng.randint(1, 25)
+        a = rng.randint(1, 35)
+        b = rng.randint(1, 35)
+        c = rng.randint(2, 25)
+        d = rng.randint(1, 35)
         shape = rng.choice([
+            "mul_sub", "mul_add", "add_mul", "sub_mul",
             "p_add_mul", "p_sub_mul", "p_add_mul_sub", "p_sub_mul_add",
             "mul_add_mul", "mul_sub_mul", "add_mul_prec", "p_mul_p", "nested_prec",
         ])
-        if shape == "p_add_mul":
+        if shape == "mul_sub":
+            a, b, c = rng.randint(2, 95), rng.randint(2, 65), rng.randint(1, 95)
+            prompt = f"calcola {a} * {b} - {c}"
+            s1 = a * b
+            res = s1 - c
+            cot = f"{s1} - {c}"
+        elif shape == "mul_add":
+            a, b, c = rng.randint(2, 95), rng.randint(2, 65), rng.randint(1, 95)
+            prompt = f"calcola {a} * {b} + {c}"
+            s1 = a * b
+            res = s1 + c
+            cot = f"{s1} + {c}"
+        elif shape == "add_mul":
+            a, b, c = rng.randint(1, 95), rng.randint(2, 65), rng.randint(2, 65)
+            prompt = f"calcola {a} + {b} * {c}"
+            s1 = b * c
+            res = a + s1
+            cot = f"{a} + {s1}"
+        elif shape == "sub_mul":
+            a, b, c = rng.randint(10, 99), rng.randint(2, 35), rng.randint(2, 35)
+            prompt = f"calcola {a} - {b} * {c}"
+            s1 = b * c
+            res = a - s1
+            cot = f"{a} - {s1}"
+        elif shape == "p_add_mul":
             prompt = f"calcola ( {a} + {b} ) * {c}"
             s1 = a + b
             res = s1 * c
@@ -448,7 +483,13 @@ def sample_v10_math_example(
         shape = rng.choice(["ax_pm_b", "ax_eq_c", "x_pm_b", "both_sides", "parens"])
         if shape == "ax_eq_c":
             a = rng.randint(2, 15)
-            c = rng.randint(1, 120) if rng.random() < 0.4 else a * rng.randint(1, 25)
+            if rng.random() < 0.45:
+                # Proper fractions (`c < a`, e.g. `2 * x = 1 -> 1 / 2`, `3 * x = 2 -> 2 / 3`)!
+                c = rng.randint(1, a - 1)
+            elif rng.random() < 0.50:
+                c = rng.randint(1, 120)
+            else:
+                c = a * rng.randint(1, 25)
             prompt = f"risolvi {a} * x = {c}"
             ans = _fmt_fraction(Fraction(c, a))
             cot = f"dividi {c} {a} ; {ans}"
@@ -555,23 +596,67 @@ def sample_v10_math_example(
             ans = f"{lo_r}" if lo_r == hi_r else f"{lo_r} , {hi_r}"
 
     elif t == "deriva":
-        a = rng.randint(1, 15)
-        b = rng.randint(1, 20)
-        c = rng.randint(1, 30)
-        d_shape = rng.choice(["q_plus", "q_minus", "cubic", "linear"])
-        if d_shape == "q_plus":
+        # Arbitrary polynomial degree 1..9 with 1..3 terms, mixed `+`/`-` signs, implicit ±1 coeffs (`- x ^ 5`), any order!
+        d_shape = rng.choice(["q_plus", "q_minus", "cubic", "linear", "general_high", "general_high"])
+        if d_shape == "general_high":
+            n_terms = rng.choice([2, 2, 3])
+            pows = rng.sample(range(1, 10), k=n_terms)
+            if rng.random() < 0.5:
+                pows.sort(reverse=True)
+            p_parts: list[str] = []
+            c_parts: list[str] = []
+            a_parts: list[str] = []
+            for idx, pw in enumerate(pows):
+                coeff = rng.choice([1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12])
+                sgn = 1 if (idx == 0 and rng.random() < 0.85) else rng.choice([1, -1])
+                # Format input term cleanly (with implicit 1 like `- x ^ 5` 40% of the time!)
+                use_impl = (coeff == 1)
+                if pw == 1:
+                    t_core = "x" if use_impl else f"{coeff} * x"
+                else:
+                    t_core = f"x ^ {pw}" if use_impl else f"{coeff} * x ^ {pw}"
+                if idx == 0:
+                    p_parts.append(f"-{t_core}" if sgn < 0 else t_core)
+                else:
+                    p_parts.append(f"+ {t_core}" if sgn > 0 else f"- {t_core}")
+                dc = sgn * coeff * pw
+                dp = pw - 1
+                c_parts.append(f"{sgn * coeff} * {pw} = {dc}")
+                ac = abs(dc)
+                if dp == 0:
+                    d_core = f"{ac}"
+                elif dp == 1:
+                    d_core = f"{ac} * x"
+                else:
+                    d_core = f"{ac} * x ^ {dp}"
+                if idx == 0:
+                    a_parts.append(f"-{d_core}" if dc < 0 else d_core)
+                else:
+                    a_parts.append(f"+ {d_core}" if dc > 0 else f"- {d_core}")
+            # Optionally append a constant term (+ c) 35% of the time
+            if rng.random() < 0.35:
+                k_c = rng.randint(1, 25)
+                p_parts.append(f"+ {k_c}" if rng.random() < 0.6 else f"- {k_c}")
+            prompt = "deriva " + " ".join(p_parts)
+            cot = " ; ".join(c_parts)
+            ans = " ".join(a_parts)
+        elif d_shape == "q_plus":
+            a, b, c = rng.randint(1, 15), rng.randint(1, 20), rng.randint(1, 30)
             prompt = f"deriva {a} * x ^ 2 + {b} * x + {c}"
             cot = f"{a} * 2 = {2 * a} ; {b} * 1 = {b}"
             ans = f"{2 * a} * x + {b}"
         elif d_shape == "q_minus":
+            a, b, c = rng.randint(1, 15), rng.randint(1, 20), rng.randint(1, 30)
             prompt = f"deriva {a} * x ^ 2 - {b} * x + {c}"
             cot = f"{a} * 2 = {2 * a} ; -{b} * 1 = -{b}"
             ans = f"{2 * a} * x - {b}"
         elif d_shape == "linear":
+            a, c = rng.randint(1, 15), rng.randint(1, 30)
             prompt = f"deriva {a} * x + {c}"
             cot = f"{a} * 1 = {a}"
             ans = str(a)
         else:
+            a, b, c = rng.randint(1, 15), rng.randint(1, 20), rng.randint(1, 30)
             prompt = f"deriva {a} * x ^ 3 + {b} * x ^ 2 + {c}"
             cot = f"{a} * 3 = {3 * a} ; {b} * 2 = {2 * b}"
             ans = f"{3 * a} * x ^ 2 + {2 * b} * x"

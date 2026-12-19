@@ -150,6 +150,29 @@ FULL_52_WEIGHTS: dict[str, float] = {
     "velocita": 1.5,
 }
 
+# Stage 10.4b targeted polish weights: focuses heavily on the exact tasks <85% + upgraded dividi/deriva/calcola/risolvi!
+POLISH_52_WEIGHTS: dict[str, float] = {
+    "decimale": 7.0,
+    "sistema": 6.5,
+    "valuta": 6.0,
+    "calcola": 6.0,
+    "soddisfa": 5.5,
+    "disequazione": 5.5,
+    "filtra": 4.5,
+    "sequenza": 4.5,
+    "deriva": 4.5,
+    "dividi": 4.5,
+    "risolvi": 3.5,
+    "risolvi2": 3.5,
+    "ordina": 3.0,
+    "deduci": 3.0,
+    "deduci_neg": 3.0,
+    "moltiplica": 2.0,
+    "verifica": 2.0,
+    "frazione": 2.0,
+    "espandi": 2.0,
+}
+
 
 def train_mathnet_v10(
     out_dir: Path,
@@ -167,6 +190,7 @@ def train_mathnet_v10(
     reset_opt: bool = False,
     focus_arithmetic: bool = False,
     full_52: bool = False,
+    polish_52: bool = False,
     cfg_overrides: dict[str, Any] | None = None,
     seed: int = 1,
     device: str | None = None,
@@ -231,9 +255,10 @@ def train_mathnet_v10(
 
         seqs: list[list[int]] = []
         pfxs: list[int] = []
-        if full_52:
+        if full_52 or polish_52:
+            w52 = POLISH_52_WEIGHTS if polish_52 else FULL_52_WEIGHTS
             items = [
-                sample_v10_full_batch_item(rng, max_digits=cur_digits, task_weights=FULL_52_WEIGHTS, split="train")
+                sample_v10_full_batch_item(rng, max_digits=cur_digits, task_weights=w52, split="train")
                 for _ in range(batch_size)
             ]
             for it in items:
@@ -481,6 +506,7 @@ def main() -> None:
     ap.add_argument("--reset-opt", action="store_true")
     ap.add_argument("--focus-arithmetic", action="store_true")
     ap.add_argument("--full-52", action="store_true")
+    ap.add_argument("--polish-52", action="store_true")
     ap.add_argument("--ckpt", type=Path, default=None)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--device", type=str, default=None)
@@ -499,7 +525,8 @@ def main() -> None:
             resume_from=args.resume,
             reset_opt=args.reset_opt,
             focus_arithmetic=args.focus_arithmetic,
-            full_52=args.full_52,
+            full_52=args.full_52 or args.polish_52,
+            polish_52=args.polish_52,
             seed=args.seed,
             device=args.device,
         )

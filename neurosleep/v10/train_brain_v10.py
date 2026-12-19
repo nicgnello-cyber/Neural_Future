@@ -624,17 +624,165 @@ def train_v10_decoder(
     return rep
 
 
+def train_v10_joint_polish(
+    data_dir: Path,
+    wm_ckpt: Path,
+    out_dir: Path,
+    steps: int = 2500,
+    batch_size: int = 32,
+    lr: float = 1.2e-4,
+    seed: int = 12,
+    device: str | None = None,
+) -> dict[str, Any]:
+    """Stage 10.5b: Joint Encoder + Decoder fine-tuning (`BOS_FORMAL` 1st/3rd-person verbs + OOD keyboard mashes + balanced CHAT/world_state)!
+
+    Unfreezes `ConceptEncoderV10` (low lr, with EMA stability & mode/OOD/role supervision) jointly with
+    `ConceptDecoderV10` so `Slot 1 (action)` cleanly separates `guadagno -> somma`, `perdo/spendo -> sottrai`,
+    `divido -> dividi`, while restoring crisp natural CHAT and sharpening `ood_head` on gibberish like `gjijaasdaf`!
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    use_cuda = str(dev).startswith("cuda")
+    torch.manual_seed(seed)
+
+    tok = HybridItalianTokenizer.load(data_dir / "tokenizer.json")
+    wp = torch.load(wm_ckpt, map_location="cpu", weights_only=False)
+    cfg = ConceptConfigV10(**wp["cfg"])
+    wm = ConceptWorldModelV10(cfg).to(dev)
+    wm.load_state_dict(wp["world_model"])
+
+    enc = wm.encoder
+    dec = wm.decoder
+    core_frz = wm.core.eval().requires_grad_(False)
+    enc_anchor = copy.deepcopy(enc).eval().requires_grad_(False)
+
+    tr_ch = load_jsonl(data_dir / "chains_train.jsonl")
+    fp_tr = load_jsonl(data_dir / "formal_pairs_train.jsonl")
+    chat_pool = [c for c in tr_ch if c.get("mode") == "CHAT"]
+    ood_pool = [c for c in tr_ch if c.get("mode") == "INCERTO"]
+    sampler = _ModeBalancedSampler(tr_ch)
+
+    opt = torch.optim.AdamW([
+        {"params": enc.parameters(), "lr": lr * 0.5},
+        {"params": dec.parameters(), "lr": lr},
+    ], weight_decay=0.02, betas=(0.9, 0.98))
+    rng = random.Random(seed + 10500)
+    warmup = max(100, steps // 12)
+    t0 = time.perf_counter()
+    curve: list[dict[str, float]] = []
+
+    enc.train()
+    dec.train()
+    print(f"[Brain v10.2 Joint Enc+Dec] Resumed {wm_ckpt} for {steps} steps (enc_lr={lr*0.5:.1e}, dec_lr={lr:.1e})", flush=True)
+
+    for step in range(1, steps + 1):
+        scale = _cosine_lr(step, steps, 1.0, warmup)
+        opt.param_groups[0]["lr"] = lr * 0.5 * scale
+        opt.param_groups[1]["lr"] = lr * scale
+
+        opt.zero_grad(set_to_none=True)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_cuda):
+            r_mod = step % 10
+            if r_mod in (0, 2, 4, 6) and fp_tr:
+                # 40% Joint Encoder+Decoder BOS_FORMAL (separates guadagno/perdo/divido in concept space!)
+                fp_b = [fp_tr[rng.randrange(len(fp_tr))] for _ in range(min(batch_size, len(fp_tr)))]
+                x_fp = _pad_ids([tok.encode(p["prose"], add_end=True) for p in fp_b], dev)
+                z_fp, _, m_lg, ood_lg = enc(x_fp, return_aux=True)
+                with torch.no_grad():
+                    z_anc = enc_anchor(x_fp)
+                anchor_loss = (1.0 - (z_fp * z_anc).sum(dim=-1)).mean()
+                m_tgt = torch.tensor([MODE_TO_ID.get(p.get("mode", "MATE"), MODE_TO_ID["MATE"]) for p in fp_b], dtype=torch.long, device=dev)
+                ood_tgt = (m_tgt != MODE_TO_ID["INCERTO"]).float()
+                aux_loss = 0.25 * F.cross_entropy(m_lg.float(), m_tgt) + 0.25 * F.binary_cross_entropy_with_logits(ood_lg.float(), ood_tgt) + 0.35 * anchor_loss
+
+                banks, w_e, w_m, n_m = _make_copy_bank_v2_batch(enc_anchor, tok, [[p["prose"]] for p in fp_b], dev)
+                seqs = [encode_target_with_copy_bank_v2(p["formal"], b, tok, start_tok=BOS_FORMAL) for p, b in zip(fp_b, banks)]
+                x_d = _pad_ids([s[:-1] for s in seqs], dev)
+                y_d = _pad_ids([s[1:] for s in seqs], dev)
+                y_d = y_d.masked_fill(y_d == PAD, -100)
+                m_mate = torch.full((len(fp_b),), MODE_TO_ID["MATE"], dtype=torch.long, device=dev)
+                lp = dec.log_probs(z_fp, x_d, m_mate, word_embs=w_e, word_mask=w_m, is_num_mask=n_m)
+                loss = F.nll_loss(lp.float().reshape(-1, lp.size(-1)), y_d.reshape(-1), ignore_index=-100) + aux_loss
+            elif r_mod in (1, 5, 8) and chat_pool:
+                # 30% Clean natural CHAT (masking non-numeric CopyBank words so Decoder generates natural Italian!)
+                batch = [chat_pool[rng.randrange(len(chat_pool))] for _ in range(min(batch_size, len(chat_pool)))]
+                ctxs = [ch["steps"][:-1] if len(ch["steps"]) >= 2 else [ch["steps"][0]] for ch in batch]
+                txts = [ch["steps"][-1] for ch in batch]
+                x_in = _pad_ids([tok.encode(c[-1], add_end=True) for c in ctxs], dev)
+                z_in, _, m_lg, ood_lg = enc(x_in, return_aux=True)
+                with torch.no_grad():
+                    z_anc = enc_anchor(x_in)
+                    h_l = core_frz.encode_context(z_in.unsqueeze(1), causal=True)[:, -1]
+                    c_b = core_frz.predict_direct(h_l) if (step % 2 == 0) else _encode_texts_v10(enc_anchor, tok, txts, dev).to(dev)
+                m_t = torch.full((len(batch),), MODE_TO_ID["CHAT"], dtype=torch.long, device=dev)
+                aux_loss = 0.25 * F.cross_entropy(m_lg.float(), m_t) + 0.20 * F.binary_cross_entropy_with_logits(ood_lg.float(), torch.ones(len(batch), device=dev)) + 0.35 * (1.0 - (z_in * z_anc).sum(dim=-1)).mean()
+                banks, w_e, w_m, n_m = _make_copy_bank_v2_batch(enc_anchor, tok, ctxs, dev)
+                # Mask non-numeric words in CHAT copy bank so Decoder stops parroting input words!
+                w_m_chat = w_m & n_m
+                seqs = [encode_target_with_copy_bank_v2(t, [w if is_n else "\x00" for w, is_n in zip(b, nm_row.tolist())], tok, start_tok=BOS_TXT)
+                        for t, b, nm_row in zip(txts, banks, n_m)]
+                x_d = _pad_ids([s[:-1] for s in seqs], dev)
+                y_d = _pad_ids([s[1:] for s in seqs], dev)
+                y_d = y_d.masked_fill(y_d == PAD, -100)
+                lp = dec.log_probs(c_b, x_d, m_t, word_embs=w_e, word_mask=w_m_chat, is_num_mask=n_m)
+                loss = F.nll_loss(lp.float().reshape(-1, lp.size(-1)), y_d.reshape(-1), ignore_index=-100) + aux_loss
+            else:
+                # 30% Balanced multi-mode + OOD calibration (includes keyboard mashes `gjijaasdaf` for ood_head!)
+                batch = sampler.sample_batch(rng, min(batch_size, len(tr_ch)))
+                if ood_pool and r_mod == 9:
+                    # Half batch INCERTO/gibberish to sharpen `ood_head` on keyboard mashes!
+                    half_n = len(batch) // 2
+                    batch = batch[:half_n] + [ood_pool[rng.randrange(len(ood_pool))] for _ in range(len(batch) - half_n)]
+                ctxs = [ch["steps"][:-1] if len(ch["steps"]) >= 2 else [ch["steps"][0]] for ch in batch]
+                txts = [ch["steps"][-1] for ch in batch]
+                m_ids = [int(ch.get("mode_id", MODE_TO_ID["RAGIONAMENTO"])) for ch in batch]
+                x_in = _pad_ids([tok.encode(c[-1], add_end=True) for c in ctxs], dev)
+                z_in, _, m_lg, ood_lg = enc(x_in, return_aux=True)
+                with torch.no_grad():
+                    z_anc = enc_anchor(x_in)
+                    c_b = _encode_texts_v10(enc_anchor, tok, txts, dev).to(dev)
+                m_t = torch.tensor(m_ids, dtype=torch.long, device=dev)
+                ood_tgt = (m_t != MODE_TO_ID["INCERTO"]).float()
+                aux_loss = 0.30 * F.cross_entropy(m_lg.float(), m_t) + 0.40 * F.binary_cross_entropy_with_logits(ood_lg.float(), ood_tgt) + 0.35 * (1.0 - (z_in * z_anc).sum(dim=-1)).mean()
+                banks, w_e, w_m, n_m = _make_copy_bank_v2_batch(enc_anchor, tok, ctxs, dev)
+                seqs = [encode_target_with_copy_bank_v2(t, b, tok, start_tok=BOS_TXT) for t, b in zip(txts, banks)]
+                x_d = _pad_ids([s[:-1] for s in seqs], dev)
+                y_d = _pad_ids([s[1:] for s in seqs], dev)
+                y_d = y_d.masked_fill(y_d == PAD, -100)
+                lp = dec.log_probs(c_b, x_d, m_t, word_embs=w_e, word_mask=w_m, is_num_mask=n_m)
+                loss = F.nll_loss(lp.float().reshape(-1, lp.size(-1)), y_d.reshape(-1), ignore_index=-100) + aux_loss
+
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(list(enc.parameters()) + list(dec.parameters()), 1.0)
+        opt.step()
+
+        if step % 250 == 0 or step == steps:
+            el = time.perf_counter() - t0
+            row = dict(step=step, loss=round(float(loss.item()), 4), seconds=round(el, 1))
+            curve.append(row)
+            print(f"[Brain v10.2 Joint] step {step}/{steps} loss={row['loss']:.4f} ({el:.0f}s)", flush=True)
+        if step % 1000 == 0 and step < steps:
+            torch.save(dict(cfg=cfg.to_dict(), world_model=wm.state_dict(), step=step), out_dir / "world_model_v10.pt")
+
+    torch.save(dict(cfg=cfg.to_dict(), world_model=wm.state_dict()), out_dir / "world_model_v10.pt")
+    rep = dict(phase="v102_joint_enc_dec", steps=steps, curve=curve, train_seconds=round(time.perf_counter() - t0, 1))
+    (out_dir / "joint_v102_report.json").write_text(json.dumps(rep, indent=2, ensure_ascii=False), encoding="utf-8")
+    return rep
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Train NeuroSleep v10 ConceptBrain (Phase 10.1 Enc -> 10.2 Core -> 10.3 Dec)")
+    ap = argparse.ArgumentParser(description="Train NeuroSleep v10 ConceptBrain (Phase 10.1 Enc -> 10.2 Core -> 10.3 Dec -> 10.5b Joint)")
     ap.add_argument("--data", type=Path, default=Path("data_v10"))
     ap.add_argument("--out", type=Path, default=Path("runs/v10_brain/seed-1"))
-    ap.add_argument("--phase", choices=("enc", "core", "dec", "all"), default="all")
+    ap.add_argument("--phase", choices=("enc", "core", "dec", "joint", "all"), default="all")
     ap.add_argument("--enc-steps", type=int, default=4500)
     ap.add_argument("--core-steps", type=int, default=5500)
     ap.add_argument("--dec-steps", type=int, default=3600)
+    ap.add_argument("--joint-steps", type=int, default=2500)
     ap.add_argument("--batch-size", type=int, default=48)
     ap.add_argument("--core-lr", type=float, default=4.5e-4)
     ap.add_argument("--dec-lr", type=float, default=3.5e-4)
+    ap.add_argument("--joint-lr", type=float, default=1.2e-4)
     ap.add_argument("--resume-core", type=Path, default=None)
     ap.add_argument("--resume-wm", type=Path, default=None)
     ap.add_argument("--focus-v101", action="store_true")
@@ -655,6 +803,12 @@ def main() -> None:
             args.data, args.out / "encoder_v10.pt", args.out / "core_v10.pt", args.out,
             steps=args.dec_steps, batch_size=args.batch_size, lr=args.dec_lr,
             resume_wm=args.resume_wm, focus_v101=args.focus_v101, seed=args.seed, device=args.device,
+        )
+    if args.phase == "joint":
+        train_v10_joint_polish(
+            args.data, args.resume_wm or (args.out / "world_model_v10.pt"), args.out,
+            steps=args.joint_steps, batch_size=args.batch_size, lr=args.joint_lr,
+            seed=args.seed, device=args.device,
         )
 
 
