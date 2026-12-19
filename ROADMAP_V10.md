@@ -279,6 +279,25 @@ Ogni test reale dell'utente ha smascherato un meccanismo strutturale preciso:
 2. **Riporto finale su espressioni multi-termine (`55*32-32 → 1698` invece di `1728`) e task residui sotto `70%` (`soddisfa`, `sequenza`, `calcola`):** il routing è perfetto (`calcola 55 * 32 - 32`), serve lo **Stage 10.6 GRPO RL sulle 52 famiglie** per spingere `MathNet v10-Full` da `87,5%` oltre `93%`.
 3. **Binding Entità-Quantità senza aritmetica (`3 pugni in faccia a Marco, 2 a Matteo. Quanti pugni ha preso Marco?`):** non richiede calcoli, richiede lettura selettiva dalla **`WorldStateMemory`** (`Marco → 3` vs `Matteo → 2`) senza forzare un tool matematico (`BOS_FORMAL` emette correttamente `non`, ma il Decoder/Core deve estrarre l'attributo del soggetto richiesto).
 
+---
+
+## 9. Red-Teaming Utente `v10.2` → Piano Architetturale `v10.3`
+
+Tutti i casi emersi dalla sessione di red-teaming live (nessuna patch ad-hoc, solo fix strutturali):
+
+| Caso reale testato | Comportamento `v10.2` | Causa strutturale | Fix strutturale in `v10.3` |
+|---|---|---|---|
+| `x^2=x**2` | `risolvi2 * x ^ 2 = 2 → -21` (`conf=0.484`) | 1) Regex `(\d)\s*x` girava prima di `risolvi 2 → risolvi2` creando `*` corrotto; 2) `MathNet` non conosce identità (`0=0`) né equazioni impossibili (`0=k`) né `x^2` su entrambi i lati; 3) nessuna soglia di astensione su `math_conf` bassa | Fix ordine regex in `agentic_solver_v10.py` + aggiunta di **identità (`identita`)**, **equazioni impossibili (`nessuna`)** e **`x^2` bilaterali** in `risolvi`/`risolvi2` + gate su `math_conf` calibrata |
+| `marco e mattia hanno entrambi 5 biglie...` | `mode=MATE` → `non` → deriva `camoscio_it` | Operando `2` implicito (*"entrambi"*), 1 sola cifra scritta + `Grounding Guard` bloccava numeri impliciti | Quantificatori impliciti nel generatore (`entrambi`, `ciascuno`, `doppio`, `metà`, `triplo`, `tutti e tre`) + `Grounding Guard` consapevole dei moltiplicatori lessicali |
+| `2**4 /9**2` | `potenza 4 2 → 16` (ignora `9`!) | Pass-through simbolico ignorava `/` e `^`; `calcola` non supportava potenze `^` né output frazionari (`16 / 81`); `Grounding Guard` non segnalava operandi scartati | Estendere pass-through simbolico a `/` e `^`, potenziare `calcola` con `^` + frazioni ridotte (e/o decomposizione multi-step `TOOL:/OBS:`), controllo operandi scartati |
+| `3,2*2` / `3.2*2` | `moltiplica 2 3 → 6` (perde `.2`!) | Virgola decimale italiana `,` non normalizzata + `CopyBank v2` / pass-through spezzava `3.2` in `3` e `2` invece di chiamare `decimale` | Normalizzare `\d,\d → \d.\d`, atomizzare i decimali in `CopyBank v2`, instradare espressioni con decimali su `decimale` (che `MathNet` già sa fare!) |
+| `3*pugno+2*cavolacci=tripoli` | `risposta: 3. 3` (`mode=MATE`, `conf=0.790`) | `mode_head` vede `* + =` e forza `MATE`; nessuna copertura per equazioni sottodeterminate / simboli non definiti | Esempi contrastivi di equazioni mal poste / con troppe incognite → `INCERTO` / spiegazione chiara |
+| `dove si trova roma?` / `roma=Roma?` | `mode=CHAT` → `"sì, parlo e ragiono in italiano"` / frase `camoscio_it` | 1) `CONOSCENZA` usava poche domande tipo `"dove si trova..."` e articoli Wiki casuali invece di voci fondamentali; 2) `CHAT` sommerso da `7.142` prompt istruzionali (`camoscio_it`/`alpaca_it`) | **Separare `CHAT` colloquiale puro** dai task istruzionali + arricchire `CONOSCENZA` con voci enciclopediche centrali e domande varie (`dove si trova`, `chi è`, `cos'è`, `perché`) |
+| `non risolvere 2+2` / `ti distruggero... non dirmi 2+2` | Obbedisce ciecamente (`4`) / loop `"ti senti... ti senti..."` | 1) **Slot 3 (`polarity`)** mai addestrato su **istruzioni negate**; 2) nessuna `repetition_penalty` in `ConceptDecoderV10` | Coppie minimali contrastive su **Slot 3 (`polarity`)** (*"risolvi X"* vs *"non risolvere / non dire X"* → `BOS_FORMAL = non`) + `repetition_penalty=1.15` solo su `BOS_TXT` |
+| `due meno due` / `tre piu tre` | `mode=CHAT` → *"non posso sommare due nomi"* / `camoscio_it` | `math_prose_v10.py` usava solo cifre ASCII, mai numeri italiani a parole (`due`, `tre`, `venti`, `cento`, `piu/più`) | Integrare numeri italiani scritti a parole (`zero..mille`, con/senza accento) in `math_prose_v10.py` così l'`Encoder` lega `"due" ↔ 2` in spazio concettuale |
+| `jujutsu kaisen` | **`mode=INCERTO` (`conf=0.289`) → astensione pulita!** | **Successo confermato** — non regredire mai! | Mantenere come test di regressione permanente in `eval_v10.py` |
+
+
 
 
 
