@@ -141,21 +141,33 @@ python -m neurosleep.v10.build_corpus_v10 --out data_v10 --vocab-size 8192
 
 ---
 
-## 5. Bug reali scoperti nei test live in chat (priorità per domani mattina!)
+## 5. Principio Anti-Microfamiglie & Piano di Pulizia Corpus (`v10.1`, priorità prossima sessione!)
 
-1. **Attrattore `"è un comune italiano della provincia di Ferrara"` in `CONOSCENZA` (`parlami di gesu`, `parlami di narrativa`):**
-   - *Causa:* troppi stub di comuni italiani nei primi `1.200` articoli di `wikimedia/wikipedia` (`20231101.it`).
-   - *Fix:* filtrare `"è un comune italiano"` / `"è una frazione"` in `convert_wikipedia_italian` + insegnare risposta onesta *"Non ho informazioni affidabili su questo argomento"* per entità sconosciute.
-2. **Attrattore `chat_identity` su prompt brevi (`come stai? → sì, parlo e ragiono in stai`, `andiamo a casa? → in casa`):**
-   - *Causa:* i prompt corti di 2–4 parole in `CHAT` sono dominati da `chat_identity` (`542` righe) e `CopyBank v2` copia l'ultima parola dentro il template.
-   - *Fix:* bilanciare `chat_identity` (~`180` righe) e aggiungere dialogo quotidiano breve naturale + non abusare del copy su risposte conversazionali brevi.
-3. **Verbo `"perde"` tradotto come `somma` invece di `sottrai` (`Marco ha 70 monete, ne perde 98917827`) + 8 cifre OOD su `MathNet v10`:**
-   - *Causa:* `BOS_FORMAL` sotto-addestrato in Phase 10.3 (`1.200` step) + `MathNet v10` addestrato a `max_digits=6` (a 8 cifre ha azzeccato 7 cifre su 8!).
-   - *Fix:* **Stage 10.3b** (`BOS_FORMAL` + `world_state` + `arith_prose` + `CHAT`) + **Stage 10.4** (`MathNet v10-Full` 52 famiglie + `max_digits=8..10` su `somma`/`sottrai` + `dividi` esplicito).
-4. **Trappola entità assente (`marco ha 37 monete, anna 79. Quante monete ha mattia?`):**
-   - *Causa:* manca una famiglia esplicita di domande su una terza persona mai nominata nel contesto.
-   - *Fix:* aggiungere `missing_entity_trap` in `math_prose_v10.py` (`RAGIONAMENTO` / `noop_trap` → *"Nel testo non ci sono informazioni su Mattia, non è determinabile."*).
-5. **Rumore su query miste/insulti + matematica (`vaffanculo 1+1` → `PAWS-X domanda: le due frasi...`):**
-   - *Causa:* `PAWS-X` (`domanda: le due frasi hanno lo stesso significato?`) scatta su prompt insoliti classificati `CHAT`/`RAGIONAMENTO`.
-   - *Fix:* isolare meglio i prompt PAWS-X (prefisso esplicito `"Frase 1: ... | Frase 2: ..."`) così non trapelano mai in chat libera!
+> **Regola progettuale permanente (anti *whack-a-mole*):**  
+> **NON** creare micro-famiglie sintetiche ad hoc per tappare singoli bug o casi d'angolo (`cascato_trap`, `mattia_trap`, ecc.). Quasi tutte le risposte robotiche/allucinate nei test live nascono dall'eccesso di template sintetici ripetitivi che diventano attrattori. Prima di aggiungere dati, **potare e ripulire gli attrattori** e puntare su dati umani reali + meccanismi strutturali generali (`WorldStateMemory` + astensione calibrata + `MathNet v10-Full`).
+
+### Potatura chirurgica di `chains_train.jsonl` (mantenendo intatti i dati reali & `equivalence`/`formal_pairs`)
+1. **`paraphrase_it` (PAWS-X, oggi `5.525` catene):**
+   - *Problema live:* sputa `"domanda: le due frasi hanno lo stesso significato? → no"` su frasi libere (es. `vaffanculo 1+1`).
+   - *Azione:* **TENERE al 100% in `equivalence_train.jsonl`** (oro per l'Encoder JEPA!), **RIMUOVERE da `chains_train.jsonl`** così il Core non impara mai quel template come risposta di chat.
+2. **`chat_identity` (oggi `542` catene):**
+   - *Problema live:* sui prompt corti (2–3 parole) crea l'attrattore `"sì, parlo e ragiono in stai / in casa"` tramite `CopyBank v2`.
+   - *Azione:* ridurre da `542` → **`~50` esempi essenziali** e far dominare il dialogo umano reale (`chat_it`, `camoscio_it`, `alpaca_it` + scambi brevi naturali).
+3. **`incomplete_query` (`897`) + `uncertain_ood` (`1.103`) + `noop_trap` (`2.500`) = `4.500` micro-trappole:**
+   - *Problema live:* template rigido `"manca il secondo numero per fare la somma con 43"` su `modulo di 43` e overfitting di frasi fisse.
+   - *Azione:* **fondere in un'unica classe leggera e varia di astensione/incertezza generale (`~800` esempi totali)** per rompere il bias *"ogni domanda ha sempre una risposta numerica"* senza creare template-pappagallo; niente micro-famiglie separate per singole trappole!
+4. **Vecchi template `arith_prose` (`3.000`) di `v9`:**
+   - *Problema live:* su *"marco ha 37 monete, anna 79, quante ne ha mattia?"* rigurgita `"stato finale: somma 79 = 105 quante"`.
+   - *Azione:* **tenere in `formal_pairs` (`BOS_FORMAL`)** per il routing verso `MathNet v10`, ma snellire/rimuovere i vecchi template rigidi da `chains_train.jsonl` lasciando spazio ai **`4.976` problemi reali `gsm8k_it`** e alle catene pulite `TOOL:/OBS:`.
+5. **`wiki_it` (Wikipedia Italia):**
+   - *Problema live:* attrattore `"è un comune italiano della provincia di Ferrara"` su `parlami di gesu` e `parlami di narrativa`.
+   - *Azione:* filtrare in `convert_wikipedia_italian` tutti gli stub geografici (`"è un comune italiano"`, `"è una frazione"`, `"è una località"`).
+6. **`MathNet v10-Full` (Stage 10.4) + `BOS_FORMAL` & `world_state` (Stage 10.3b):**
+   - Estendere `MathNet v10` a tutte e **52 le famiglie unificate (`v7+v10`)**, portare `somma`/`sottrai` a **8–10 cifre** (a 8 cifre OOD ne ha già azzeccate 7/8!) + **`dividi` lungo esplicito**.
+   - Rifinire `ConceptDecoderV10` su `BOS_FORMAL` (`"perde" → sottrai`, non `somma`!) e `world_state` + corpus pulito `v10.1`.
+
+### Cosa TENERE sempre (dati umani reali + capacità strutturali vere)
+- Dati reali umani: `gsm8k_it`, `chat_it`, `camoscio_it`, `alpaca_it`, `reading_qa_it` (SQuAD-it), `science_explain_it`, `wiki_it` (pulita dai comuni), `nli_it` (LingNLI), 19 libri locali (`NARRATIVA` al `5%`) + eventuali PDF in `data_raw_it/conoscenza/`.
+- 4 domini strutturali insostituibili: `world_state`, `causal_prose`, `syllogism_prose`, `logic_prose`.
+
 
