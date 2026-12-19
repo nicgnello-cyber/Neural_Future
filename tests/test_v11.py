@@ -1,0 +1,171 @@
+"""Comprehensive Architectural Purity, Causality, Relational Compiler & 4 GB VRAM Benchmark Tests for NeuroSleep v11."""
+from __future__ import annotations
+
+import random
+import time
+
+import torch
+
+from neurosleep.models import SparseMoEFFN
+from neurosleep.v11.agentic_v11 import (
+    AgenticSolverV11,
+    check_relational_grounding_v11,
+    normalize_formal_cmd_v11,
+)
+from neurosleep.v11.brain_v11 import BrainConfigV11, RelationalBrainV11
+from neurosleep.v11.data_pipeline_v11 import (
+    passes_educational_quality_filter,
+    passes_wiki_quality_filter,
+)
+from neurosleep.v11.math_dataset_v11 import ALL_V11_MATH_TASKS, sample_math_batch_item_v11
+from neurosleep.v11.mathnet_v11 import (
+    VOCAB_SIZE_V11,
+    MathNetV11,
+    MathNetV11Config,
+    decode_tokens_v11,
+    encode_example_v11,
+    encode_prompt_v11,
+)
+from neurosleep.v11.relational_compiler_v11 import build_relational_dataset_v11, int_to_italian_words
+from neurosleep.v11.tokenizer_v11 import ASSISTANT_ID, ItalianTokenizerV11
+
+
+def test_brain_v11_token_free_purity_and_strict_causality() -> None:
+    cfg = BrainConfigV11(
+        vocab_size=256, width=64, concept_dim=48, heads=4,
+        chunk_size=6, slots_per_chunk=2, enc_layers=2, core_layers=2, dec_layers=2,
+    )
+    model = RelationalBrainV11(cfg).eval()
+
+    # 1. Strict 100% Token-Free Core purity: ZERO vocab_size, ZERO token embedding table in Core!
+    assert not hasattr(model.core, "vocab_size")
+    assert not hasattr(model.core, "tok")
+    assert not hasattr(model.core, "tok_emb")
+    assert not hasattr(model.core, "lm_head")
+
+    # 2. Strict Future-Causality Audit on Stage 1 pretraining!
+    # Perturbing tokens >= 12 (chunk 2+) MUST NOT alter logits at positions 0..11 (chunks 0..1)!
+    x1 = torch.randint(16, 250, (1, 24))
+    x2 = x1.clone()
+    x2[0, 12:] = torch.randint(16, 250, (12,))
+
+    with torch.no_grad():
+        c1, v1 = model.encoder(x1[:, :-1])
+        h1 = model.core.forward_states(c1, chunk_valid=v1, causal=True)
+        bos = model.core.bos_state.expand(1, 1, -1)
+        m1 = torch.cat((bos, h1[:, :-1, :]), dim=1)
+        cm = model._build_strict_causal_cross_mask(x1.size(1) - 1, m1.size(1), x1.device)
+        lg1 = model.decoder(x1[:, :-1], m1, cross_mask=cm)
+
+        c2, v2 = model.encoder(x2[:, :-1])
+        h2 = model.core.forward_states(c2, chunk_valid=v2, causal=True)
+        m2 = torch.cat((bos, h2[:, :-1, :]), dim=1)
+        lg2 = model.decoder(x2[:, :-1], m2, cross_mask=cm)
+
+    max_diff_past = float((lg1[0, :12] - lg2[0, :12]).abs().max().item())
+    assert max_diff_past < 1e-5, f"FUTURE LEAKAGE DETECTED! max_diff={max_diff_past}"
+
+    # 3. End-to-end gradient flow into Encoder, Core (Relational + WorldMemory), and Decoder!
+    model.train()
+    ema = model.make_ema_encoder()
+    loss, met = model.forward_pretrain(x1, ema_enc=ema, run_bridge_jepa=True)
+    loss.backward()
+    assert model.core.world_memory.write_val.weight.grad is not None
+    assert model.core.blocks[0].rel_layer.rel_basis.grad is not None
+    assert model.encoder.chunk_queries.grad is not None
+    assert met["lm"] > 0.0
+
+
+def test_mathnet_v11_dense_55_tasks_and_vocab() -> None:
+    cfg = MathNetV11Config(width=128, heads=4, enc_layers=1, core_layers=1, dec_layers=1)
+    mn = MathNetV11(cfg)
+    # 100% DENSE: ZERO SparseMoEFFN anywhere!
+    assert not any(isinstance(m, SparseMoEFFN) for m in mn.modules())
+    assert VOCAB_SIZE_V11 == 131
+
+    rng = random.Random(11)
+    assert len(ALL_V11_MATH_TASKS) == 55
+    for t in ALL_V11_MATH_TASKS:
+        ex = sample_math_batch_item_v11(rng, task=t, max_digits=6)
+        seq, pfx_len = ex["seq_ids"], ex["pfx_len"]
+        assert pfx_len > 0 and len(seq) > pfx_len
+        dec = decode_tokens_v11(seq[pfx_len:], show_work=False)
+        assert dec == ex["answer_str"], f"Roundtrip mismatch on {t}: {dec!r} != {ex['answer_str']!r}"
+
+    # Verify new decimal comma normalization & identita token
+    ids = encode_prompt_v11("decimale 3,2 * 2 =")
+    assert decode_tokens_v11(ids, show_work=True) == "decimale 3.2 * 2 ="
+
+
+def test_relational_compiler_and_grounding_and_quality_filters() -> None:
+    assert int_to_italian_words(0) == "zero"
+    assert int_to_italian_words(23) == "ventitre"
+    assert int_to_italian_words(105) == "centocinque"
+
+    # Regression fix: NO bogus `*` after `risolvi2`!
+    assert normalize_formal_cmd_v11("risolvi 2 x ^ 2 = 4") == "risolvi2 x ^ 2 = 4"
+    assert normalize_formal_cmd_v11("decimale 3,2*2") == "decimale 3.2 * 2"
+
+    # Grounding guard understands Italian word-numbers & implicit quantifiers!
+    ok1, _ = check_relational_grounding_v11("marco e mattia hanno entrambi 5 biglie", "moltiplica 2 5")
+    ok2, _ = check_relational_grounding_v11("due meno due", "sottrai 2 2")
+    ok3, _ = check_relational_grounding_v11("ho 5 mele", "somma 5 999")
+    assert ok1 and ok2 and (not ok3)
+
+    # Disjoint train/test entities in relational compiler
+    tr = build_relational_dataset_v11(200, seed=1, split="train")
+    te = build_relational_dataset_v11(50, seed=2, split="test")
+    assert len(tr) == 200 and len(te) == 50
+
+    # Quality filters reject Italian municipality stubs & cookie banners!
+    ferrara_stub = "Poggio Renatico è un comune italiano di 9 700 abitanti della provincia di Ferrara in Emilia-Romagna. " * 25
+    assert not passes_wiki_quality_filter("Poggio Renatico", ferrara_stub)
+    cookie_web = "Questo sito utilizza cookie. Accetta tutti i cookie e leggi la privacy policy per continuare. " * 15
+    assert not passes_educational_quality_filter(cookie_web)
+
+
+def test_v11_kv_cache_and_agentic_smoke() -> None:
+    tok = ItalianTokenizerV11.train_from_iterator(["ciao come stai due piu due 3.2 * 2"], vocab_size=256, min_frequency=1)
+    cfg = BrainConfigV11(
+        vocab_size=tok.vocab_size, width=64, concept_dim=48, heads=4,
+        chunk_size=4, slots_per_chunk=2, enc_layers=1, core_layers=1, dec_layers=2,
+    )
+    brain = RelationalBrainV11(cfg)
+    mn = MathNetV11(MathNetV11Config(width=64, heads=4, enc_layers=1, core_layers=1, dec_layers=1))
+    solver = AgenticSolverV11(brain, tok, mathnet=mn, device="cpu")
+    res = solver.solve("ciao come stai?", max_new_per_turn=10)
+    assert isinstance(res.answer, str) and 0.0 <= res.epistemic_prob <= 1.0
+
+
+def test_full_scale_v11_fits_in_4gb_vram_if_cuda() -> None:
+    if not torch.cuda.is_available():
+        return
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+
+    cfg = BrainConfigV11(vocab_size=16384, use_checkpoint=True)
+    model = RelationalBrainV11(cfg).to("cuda")
+    ema = model.make_ema_encoder().to("cuda")
+    opt = torch.optim.AdamW(model.parameters(), lr=3e-4)
+
+    n_params = sum(p.numel() for p in model.parameters())
+    x = torch.randint(16, 16380, (8, 513), device="cuda")
+
+    # 1 warmup step + 3 timed steady-state steps
+    for wi in range(4):
+        if wi == 1:
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+        opt.zero_grad(set_to_none=True)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            loss, met = model.forward_pretrain(x, ema_enc=ema, run_bridge_jepa=(wi % 2 == 0))
+        loss.backward()
+        opt.step()
+    torch.cuda.synchronize()
+    dt = (time.perf_counter() - t0) / 3.0
+    peak_gb = torch.cuda.max_memory_allocated() / 1e9
+    print(f"\n[RTX 3050 STEADY-STATE] Brain v11 params={n_params:,} | bs=8 seq=512 | peak_vram={peak_gb:.2f} GB | step={dt:.3f}s ({8*512/dt:.0f} tok/s)")
+    assert peak_gb < 3.6, f"VRAM exceeded 4 GB budget: {peak_gb:.2f} GB!"
+
+    del model, ema, opt, x, loss
+    torch.cuda.empty_cache()
