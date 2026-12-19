@@ -55,9 +55,10 @@ flowchart LR
 | **10.1-B** | **`ConceptBrain v10` — Phase 10.1 (`Encoder`)** (`11,77M`, 4 slot ortogonali, Semantic Roles, Mode/OOD, CopyBank v2, `BOS_FORMAL`) | `[x]` Completato | `4.500` step (`29m`), `rec=0.0018`, `erank=32.2`, `role_cos=0.722` (`runs/v10_brain/seed-1/encoder_v10.pt`) |
 | **10.2-B** | **`ConceptBrain v10` — Phase 10.2 (`Core` 100% Token-Free)** (`17,16M`, Next-Concept JEPA, Masked-Span Text-JEPA, `WorldStateMemory` 24 slot, `tool_head`, Verifier calibrato) | `[x]` Completato | `5.500` step (`1h07m`), **`AUROC=0.904`**, **`ECE=0.067`** (`pos=0.788, neg=0.202`, `n=420`), `span_cos=0.89–0.91`, `dir_cos=0.87–0.88` (`core_v10.pt`) |
 | **10.3-B** | **`ConceptBrain v10` — Phase 10.3 (`Decoder`)** (`14,40M`, mode-conditioned + CopyBank v2 + `BOS_FORMAL` -> `world_model_v10.pt`) | `[x]` Completato | `3.600` step (`12m42s`), `loss=0.0161` -> `runs/v10_brain/seed-1/world_model_v10.pt` |
-| **10.3b** | **Rifinitura mirata `ConceptDecoderV10`** (`BOS_FORMAL` 27/52 comandi + `world_state` + `arith_prose` + `CHAT`) | `[ ]` Consigliato (~12 min) | Da `world_model_v10.pt`: alza `BOS_FORMAL pos` (`52%` -> `>90%`), `world_state` (`15%` -> `>80%`), `E2E_TEST_SYNTH` (`57,5%` -> `>85%`) e `HUMAN_OOD` (`46,7%` -> `>80%`) |
-| **10.4-M** | **`MathNet v10-Full` (52 famiglie unificate `v7+v10` + `dividi` potenziato + GRPO RL)** | `[ ]` Codice pronto (`--full-52`) | Riparte da `mathnet_v10_grpo.pt` (zero reset!): aggiunge tutti i 25 task di `v6/v7` (`disequazione`, `sistema`, `espandi`, `semplifica`, insiemi, frazioni/decimali, SAT/FOL, `sequenza`) + divisione lunga esplicita `qd*b=p ; rem-p=r` |
-| **10.5** | **Benchmark End-to-End, Quality Gates & Chat UI (`v10` default + Wake→Sleep)** | `[~]` Prima eval fatta (`eval_v10.py`) | Live stress tests vinti (`come ti chiami?`, `kokkode`, `8783 cascato`, `5+5=13`, `x**2=4`, `2+2`, `2*x=1`, `2*x=880`, `deriva`), `Mode=99,0%`, `BOS_FORMAL neg=100%`, `causal=100%`, `syllogism=100%`; restano `BOS_FORMAL pos=52%` & `world_state=15%` -> vedi `10.3b` |
+| **10.3b** | **Rifinitura `ConceptBrain v10.1`** sul corpus potato `v10.1` (zero catene PAWS-X, zero comuni Ferrara in `wiki_it`, `chat_identity=64`, `4.500` nuovi problemi matematici vari + `BOS_FORMAL` 52 famiglie) | `[x]` Completato | `Core CAL`: **`AUROC=0.938`**, **`ECE=0.033`** (`pos=0.789, neg=0.163`, `n=420`); `HUMAN_OOD=53,3%`, `Mode=99,0%`, `BOS_FORMAL neg=99,1%`. Risolti live: **`70 - 98917827 = -98917757`**, **`294389 - 57 = 294332`**, **`calcola (3+5)*2 = 16`**, **`disequazione 3x+4>19`**, zero Ferrara/PAWS-X/Tolstoj! |
+| **10.4-M** | **`MathNet v10-Full` (52 famiglie unificate `v7+v10` + `max_digits=8` + `dividi` lungo esplicito + 9 forme PEMDAS + `x` su entrambi i lati)** | `[x]` Completato (`4.500` step) | **`83,3%`** medio su tutte e **52** le famiglie (`n=312`, 8 cifre!), **`AUROC=0.895`**, **`ECE=0.087`**, **`29/52` al `100%`**, **`40/52` tra `83–100%`**, **`dividi` `20% -> 83,3%`** (`532537/66 -> 8068, 49`), **`modulo=100%`**, **`somma/sottrai 8 cifre=100%`**, **`risolvi=100%`** (`runs/v10_mathnet/seed-1_full52/mathnet_v10.pt`) |
+| **10.4b-M** | **GRPO RL + Polish mirato `MathNet v10-Full`** (su `disequazione`, `sistema`, `decimale`, `calcola` 9 forme, `valuta`, `soddisfa`, `filtra`) | `[ ]` Prossimo | Porta i pochi task rimasti sotto `80%` in `seed-1_full52` verso `90–95%+` e alza `overall_acc` 52-task oltre `92%`! |
+| **10.5** | **Benchmark End-to-End & Chat UI (`Avvia_NeuroSleep_v10.cmd` + Wake→Sleep)** | `[x]` Attivo (`dialogo_v10.py`) | Carica automaticamente `seed-1_full52/mathnet_v10.pt` + `world_model_v10.pt` + `wake_buffer.pt`. Prossimo focus `v10.2`: ri-bilanciare `CHAT` nel Decoder + Encoder/Core dedicato per `world_state` (`5% -> 80%+`) |
 | **10.6** | **Eventuale rifinitura corpus `data_raw_it/conoscenza/` + Sleep Consolidation** | `[ ]` Opzionale | Ingestione PDF divulgativi moderni utente in `CONOSCENZA` + consolidamento EWC su correzioni reali in chat |
 
 ---
@@ -67,33 +68,33 @@ flowchart LR
 > **Regola ferrea:** ogni nuova versione di `MathNet` deve coprire **tutte e 52** queste famiglie (mai regredire su capacità già presenti in `v6/v7`!). Tutti i 130 token (`0..116` v7 + `117..129` v10) restano retrocompatibili.
 
 ### A. Aritmetica & Teoria dei Numeri (13 — v10)
-- [x] `somma` (colonna cifra-per-cifra con riporto `r`, fino a 6+ cifre — `100%`)
-- [x] `sottrai` (segno + colonna cifra-per-cifra con prestito `r 1` — `100%`)
-- [x] `moltiplica` (cifra-per-cifra / somme parziali cumulative — `100%`)
-- [ ] `dividi` (potenziare da `20%` -> `>90%` in **Stage 10.4** con CoT esplicito `rem / b = qd ; qd * b = prod ; rem - prod = new_rem`)
+- [x] `somma` (colonna cifra-per-cifra con riporto `r`, fino a 8 cifre + edge cases — `100%`)
+- [x] `sottrai` (segno + colonna cifra-per-cifra con prestito `r 1`, fino a 8 cifre — `100%`)
+- [x] `moltiplica` (cifra-per-cifra / somme parziali cumulative — `83,3%–100%`)
+- [x] `dividi` (**`20% -> 83,3%`!** CoT esplicito `rem / b = qd ; qd * b = prod ; rem - prod = new_rem`, es. `532537 / 66 -> 8068 , 49`)
 - [x] `confronta` (confronto lunghezza-cifre prima — `100%`)
-- [x] `modulo` (resti euclidei — `80%`, target `>95%` in Stage 10.4)
+- [x] `modulo` (resti euclidei — **`100%`**!)
 - [x] `ass` (valore assoluto — `100%`)
 - [x] `potenza` (`100%`)
 - [x] `radice` (radice intera — `100%`)
-- [x] `mcd` (`60%`, target `>90%` in Stage 10.4)
+- [x] `mcd` (`83,3%`)
 - [x] `mcm` (`100%`)
 - [x] `primo` (`100%`)
 - [x] `fattorizza` (`100%`)
 
 ### B. Algebra, Espressioni, Verifica & Calcolo (12 — v10 + v6/v7)
-- [x] `calcola` (espressioni PEMDAS con parentesi — `80%`)
-- [x] `verifica` (verifica di verità `verifica 5 + 5 = 13 -> falso , 10` — `100%`)
-- [x] `risolvi` (equazioni lineari 1° grado — `80%`)
-- [x] `risolvi2` (equazioni 2° grado con discriminante `delta = b^2 - 4*a*c` — `100%`)
-- [x] `deriva` (derivata simbolica polinomiale — `100%`)
-- [ ] `disequazione` (**Stage 10.4** — incl. cambio verso con coefficiente negativo)
-- [ ] `sistema` (**Stage 10.4** — sistemi lineari 2×2 in `x, y`)
-- [ ] `decimale` (**Stage 10.4** — aritmetica decimale con allineamento virgola)
-- [ ] `frazione` (**Stage 10.4** — riduzione e operazioni con frazioni)
-- [ ] `valuta` (**Stage 10.4** — sostituzione e valutazione espressioni con `x`)
-- [ ] `espandi` (**Stage 10.4** — espansione prodotti polinomiali `(ax+b)(cx+d)`)
-- [ ] `semplifica` (**Stage 10.4** — riduzione termini simili)
+- [~] `calcola` (espressioni PEMDAS ampliate a 9 forme incl. `(a+b)*c` -> fare polish in **Stage 10.4b**)
+- [x] `verifica` (verifica di verità `verifica 5 + 5 = 13 -> falso , 10` — `83,3%–100%`)
+- [x] `risolvi` (equazioni lineari 1° grado incl. `x` su entrambi i lati e parentesi — **`100%`**!)
+- [x] `risolvi2` (equazioni 2° grado con discriminante `delta = b^2 - 4*a*c` + radici negative — `66,7%–100%`)
+- [x] `deriva` (derivata simbolica polinomiale incl. segni `-` — **`100%`**!)
+- [~] `disequazione` (`50%` al primo pass -> alzare a `90%+` in **Stage 10.4b**)
+- [~] `sistema` (`16,7%` al primo pass -> alzare in **Stage 10.4b**)
+- [ ] `decimale` (fix spaziatura `.` in `decode_tokens_v10` + polish in **Stage 10.4b**)
+- [x] `frazione` (`83,3%`)
+- [~] `valuta` (`16,7%` -> polish in **Stage 10.4b**)
+- [x] `espandi` (`83,3%`)
+- [x] `semplifica` (**`100%`**!)
 
 ### C. Combinatoria, Statistica, Geometria, Fisica & Sequenze (12 — v10 + v6/v7)
 - [x] `fattoriale` (`100%`)
@@ -102,31 +103,31 @@ flowchart LR
 - [x] `mediana` (`100%`)
 - [x] `ipotenusa` (Pitagora — `100%`)
 - [x] `spazio` (`s = v * t` — `100%`)
-- [x] `velocita` (`v = s / t` — `80%`)
+- [x] `velocita` (`v = s / t` — **`100%`**!)
 - [x] `ohm` (`V = R * I` — `100%`)
-- [ ] `minimo` (**Stage 10.4**)
-- [ ] `massimo` (**Stage 10.4**)
-- [ ] `ordina` (**Stage 10.4** — ordinamento insiemi/liste numeriche)
-- [ ] `sequenza` (**Stage 10.4** — prosecuzione sequenze aritmetiche/Fibonacci/geometriche)
+- [x] `minimo` (**`100%`**!)
+- [x] `massimo` (**`100%`**!)
+- [x] `ordina` (`66,7%`)
+- [~] `sequenza` (`50%` -> polish in **Stage 10.4b**)
 
-### D. Teoria degli Insiemi (6 — v6/v7 -> Stage 10.4)
-- [ ] `appartiene`
-- [ ] `cardinalita`
-- [ ] `unione`
-- [ ] `intersezione`
-- [ ] `differenza`
-- [ ] `sottoinsieme`
+### D. Teoria degli Insiemi (6 — TUTTI AL 100%!)
+- [x] `appartiene` (`100%`)
+- [x] `cardinalita` (`100%`)
+- [x] `unione` (`100%`)
+- [x] `intersezione` (`100%`)
+- [x] `differenza` (`100%`)
+- [x] `sottoinsieme` (`100%`)
 
 ### E. Logica Proposizionale, SAT/DPLL & First-Order Logic (9 — v10 + v6/v7)
-- [x] `logica` (valutazione proposizionale — `100%`)
-- [ ] `deduci` (**Stage 10.4** — Modus Ponens multi-step)
-- [ ] `deduci_neg` (**Stage 10.4** — Modus Tollens + contraddizione)
-- [ ] `soddisfa` (**Stage 10.4** — Mini-SAT / DPLL con backtracking)
-- [ ] `tautologia` (**Stage 10.4** — verifica tautologia con controesempio)
-- [ ] `quantifica` (**Stage 10.4** — quantificatori `ogni` / `esiste`)
-- [ ] `filtra` (**Stage 10.4** — filtraggio insiemi per predicato)
-- [ ] `sillogismo` (**Stage 10.4** — sillogismi categorici formali)
-- [ ] `logica_smt` (**Stage 10.4** — logica + vincoli aritmetici SMT)
+- [x] `logica` (`100%`)
+- [x] `deduci` (`66,7%`)
+- [x] `deduci_neg` (`66,7%`)
+- [~] `soddisfa` (`33,3%` -> polish in **Stage 10.4b**)
+- [x] `tautologia` (`83,3%`)
+- [x] `quantifica` (`83,3%`)
+- [~] `filtra` (`50%` -> polish in **Stage 10.4b**)
+- [x] `sillogismo` (`83,3%`)
+- [x] `logica_smt` (`83,3%`)
 
 ### F. Backlog Futuro (`v11+` — da non scordare!)
 - [ ] Integrali polinomiali indefiniti/definiti (`integra`), limiti elementari (`limite`)

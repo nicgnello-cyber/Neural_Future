@@ -39,10 +39,15 @@ from neurosleep.v9.dataset import (
 
 
 def _pick_num(rng: random.Random, split: str, lo: int, hi: int) -> int:
-    cands = [n for n in range(lo, hi + 1) if _num_split(n) == split]
+    # Fast O(1) rejection sampling for large ranges (avoids scanning 900k SHA-256 hashes!)
+    if hi - lo > 400:
+        for _ in range(128):
+            cand = rng.randint(lo, hi)
+            if _num_split(cand) == split:
+                return cand
+    cands = [n for n in range(lo, min(hi, lo + 2000) + 1) if _num_split(n) == split]
     if not cands:
-        # Fallback within expanded bounds while preserving split partition
-        cands = [n for n in range(max(0, lo), hi + 60) if _num_split(n) == split]
+        cands = [n for n in range(max(0, lo), lo + 200) if _num_split(n) == split]
     return rng.choice(cands) if cands else lo
 
 
@@ -90,8 +95,18 @@ def sample_math_v10_item(rng: random.Random, split: str) -> tuple[dict[str, Any]
         b = _pick_num(rng, split, 2, 18)
         c = _pick_num(rng, split, 2, 12)
         d = _pick_num(rng, split, 1, 15)
-        shape = rng.choice(["add_mul_sub", "sub_mul_add", "mul_add_mul"])
-        if shape == "add_mul_sub":
+        shape = rng.choice(["add_mul", "sub_mul", "add_mul_sub", "sub_mul_add", "mul_add_mul", "p_mul_p"])
+        if shape == "add_mul":
+            expr = f"( {a} + {b} ) * {c}"
+            compact = f"({a}+{b})*{c}"
+            res = (a + b) * c
+        elif shape == "sub_mul":
+            if a < b:
+                a, b = b, a
+            expr = f"( {a} - {b} ) * {c}"
+            compact = f"({a}-{b})*{c}"
+            res = (a - b) * c
+        elif shape == "add_mul_sub":
             expr = f"( {a} + {b} ) * {c} - {d}"
             compact = f"({a}+{b})*{c}-{d}"
             res = (a + b) * c - d
@@ -101,6 +116,10 @@ def sample_math_v10_item(rng: random.Random, split: str) -> tuple[dict[str, Any]
             expr = f"( {a} - {b} ) * {c} + {d}"
             compact = f"({a}-{b})*{c}+{d}"
             res = (a - b) * c + d
+        elif shape == "p_mul_p":
+            expr = f"( {a} + {b} ) * ( {c} + {d} )"
+            compact = f"({a}+{b})*({c}+{d})"
+            res = (a + b) * (c + d)
         else:
             expr = f"{a} * {b} + {c} * {d}"
             compact = f"{a}*{b}+{c}*{d}"
@@ -109,6 +128,7 @@ def sample_math_v10_item(rng: random.Random, split: str) -> tuple[dict[str, Any]
         ans = str(res)
         views = [
             f"Calcola {compact}",
+            f"calcola {expr}",
             f"Quanto fa {compact}?",
             f"Valore dell'espressione {expr}",
             compact,
@@ -470,6 +490,288 @@ def sample_multistep_agentic_item(rng: random.Random, split: str) -> dict[str, A
 
 
 # ---------------------------------------------------------------------------
+# 3b. Rich Natural Italian Math Prose (`reversed operand order` + `distractors` + `52-family BOS_FORMAL`)
+# ---------------------------------------------------------------------------
+
+def sample_varied_natural_math_item(rng: random.Random, split: str) -> tuple[dict[str, Any], list[tuple[str, str]]]:
+    """Generate highly diverse natural Italian math queries -> canonical `MathNet v10-Full` formal commands!
+
+    Explicitly trains:
+      - Reversed operand order (`ho perso 57 euro dal mio patrimonio di 294389` -> `sottrai 294389 57`!)
+      - Asymmetric large numbers (`Marco ha 70 monete, ne perde 98917827` -> `sottrai 70 98917827`!)
+      - Irrelevant numeric distractors (years/ages ignored when building `TOOL:`)
+      - Natural Italian routing for the extended v7 families (`disequazione`, `sistema`, `decimale`,
+        `frazione`, `espandi`, `semplifica`, `unione`, `intersezione`, `minimo`, `massimo`, `ordina`,
+        `tautologia`, `sequenza`) so `BOS_FORMAL` covers all 52 families!
+    """
+    name = rng.choice(NAMES_SPLIT[split])
+    obj_pl, _, _ = rng.choice(OBJECTS_SPLIT[split])
+    kind = rng.choice([
+        "sub_reversed", "sub_direct", "sub_large", "add_varied", "mul_varied", "div_varied",
+        "eq_natural", "disequazione", "frazione", "decimale", "espandi", "semplifica",
+        "insiemi", "min_max_ordina", "sequenza", "tautologia",
+    ])
+    pairs: list[tuple[str, str]] = []
+
+    if kind == "sub_reversed":
+        # Subtrahend appears BEFORE minuend in Italian prose!
+        b = _pick_num(rng, split, 3, 450)
+        a = b + _pick_num(rng, split, 10, 9500)
+        res = a - b
+        formal = f"sottrai {a} {b}"
+        qs = [
+            f"Ho perso {b} euro dal mio patrimonio di {a}. Quanto mi è rimasto?",
+            f"Ho speso {b} euro dei miei {a} euro. Quanti euro mi restano?",
+            f"Se tolgo {b} da {a}, quanto ottengo?",
+            f"Sottrai {b} da {a}.",
+            f"Ho pagato una spesa di {b} euro partendo da {a} euro. Qual è il saldo?",
+        ]
+        q = rng.choice(qs)
+        for v in qs[:3]:
+            pairs.append((v, formal))
+        steps = [q, f"TOOL: {formal}", f"OBS: {res}", f"Risposta: {res}"]
+        ans = str(res)
+
+    elif kind == "sub_direct":
+        a = _pick_num(rng, split, 20, 5000)
+        b = _pick_num(rng, split, 2, 5000)
+        res = a - b
+        formal = f"sottrai {a} {b}"
+        qs = [
+            f"{name} ha {a} {obj_pl}, ne perde {b}. Quanti {obj_pl} ha ora?",
+            f"{name} aveva {a} euro e ne ha spesi {b}. Quanto gli resta?",
+            f"Quanto fa {a} meno {b}?",
+            f"{a} - {b}",
+            f"Calcola la differenza tra {a} e {b}.",
+        ]
+        q = rng.choice(qs)
+        for v in qs[:3]:
+            pairs.append((v, formal))
+        steps = [q, f"TOOL: {formal}", f"OBS: {res}", f"Risposta: {res}"]
+        ans = str(res)
+
+    elif kind == "sub_large":
+        # Asymmetric large numbers (5..8 digits paired with 2..3 digits, including negative results!)
+        small = _pick_num(rng, split, 11, 899)
+        big = _pick_num(rng, split, 12000, 950000)
+        if rng.random() < 0.5:
+            a, b = big, small
+        else:
+            a, b = small, big
+        res = a - b
+        formal = f"sottrai {a} {b}"
+        q = f"{name} ha {a} monete, ne perde {b}. Quante monete ha ora?"
+        pairs.append((q, formal))
+        pairs.append((f"{a} - {b}", formal))
+        steps = [q, f"TOOL: {formal}", f"OBS: {res}", f"Risposta: {res}"]
+        ans = str(res)
+
+    elif kind == "add_varied":
+        a = _pick_num(rng, split, 2, 9000)
+        b = _pick_num(rng, split, 2, 9000)
+        res = a + b
+        formal = f"somma {a} {b}"
+        yr = rng.choice([2021, 2022, 2023, 2024, 2025])
+        qs = [
+            f"Nel {yr} {name} aveva {a} {obj_pl} e ne ha ricevuti altri {b}. Quanti ne ha in totale?",
+            f"Quanto fa {a} più {b}?",
+            f"{a} + {b}",
+            f"{name} guadagna {a} euro a gennaio e {b} euro a febbraio. Quanto guadagna in tutto?",
+        ]
+        q = rng.choice(qs)
+        for v in qs[:3]:
+            pairs.append((v, formal))
+        steps = [q, f"TOOL: {formal}", f"OBS: {res}", f"Risposta: {res}"]
+        ans = str(res)
+
+    elif kind == "mul_varied":
+        a = _pick_num(rng, split, 2, 180)
+        b = _pick_num(rng, split, 2, 45)
+        res = a * b
+        formal = f"moltiplica {a} {b}"
+        qs = [
+            f"Ci sono {a} scatole con {b} {obj_pl} ciascuna. Quanti {obj_pl} ci sono in tutto?",
+            f"Quanto fa {a} per {b}?",
+            f"{a} * {b}",
+            f"Calcola il prodotto tra {a} e {b}.",
+        ]
+        q = rng.choice(qs)
+        for v in qs[:3]:
+            pairs.append((v, formal))
+        steps = [q, f"TOOL: {formal}", f"OBS: {res}", f"Risposta: {res}"]
+        ans = str(res)
+
+    elif kind == "div_varied":
+        b = _pick_num(rng, split, 2, 35)
+        q_val = _pick_num(rng, split, 2, 250)
+        a = b * q_val
+        formal = f"dividi {a} {b}"
+        qs = [
+            f"{name} divide equamente {a} {obj_pl} tra {b} amici. Quanti ne riceve ciascuno?",
+            f"Quanto fa {a} diviso {b}?",
+            f"{a} / {b}",
+            f"Calcola il quoziente di {a} diviso {b}.",
+        ]
+        q = rng.choice(qs)
+        for v in qs[:3]:
+            pairs.append((v, formal))
+        steps = [q, f"TOOL: {formal}", f"OBS: {q_val}", f"Risposta: {q_val}"]
+        ans = str(q_val)
+
+    elif kind == "eq_natural":
+        a = _pick_num(rng, split, 2, 9)
+        x_v = _pick_num(rng, split, 1, 25)
+        b = _pick_num(rng, split, 1, 30)
+        if rng.random() < 0.5:
+            c = a * x_v + b
+            formal = f"risolvi {a} * x + {b} = {c}"
+            qs = [f"{a}*x + {b} = {c}", f"Risolvi {a}x + {b} = {c}", f"Trova x se {a} * x + {b} = {c}."]
+        else:
+            c = a * x_v - b
+            formal = f"risolvi {a} * x - {b} = {c}"
+            qs = [f"{a}*x - {b} = {c}", f"Risolvi {a}x - {b} = {c}", f"Trova x in {a} * x - {b} = {c}."]
+        q = rng.choice(qs)
+        for v in qs:
+            pairs.append((v, formal))
+        steps = [q, f"TOOL: {formal}", f"OBS: {x_v}", f"Risposta: {x_v}"]
+        ans = str(x_v)
+
+    elif kind == "disequazione":
+        a = _pick_num(rng, split, 2, 8)
+        x_v = _pick_num(rng, split, 1, 20)
+        b = _pick_num(rng, split, 1, 25)
+        c = a * x_v + b
+        op = rng.choice([">", "<"])
+        formal = f"disequazione {a} * x + {b} {op} {c}"
+        ans = f"x {op} {x_v}"
+        qs = [
+            f"Risolvi la disequazione {a}x + {b} {op} {c}.",
+            f"disequazione {a} * x + {b} {op} {c}",
+            f"Per quali valori di x vale {a}*x + {b} {op} {c}?",
+        ]
+        q = rng.choice(qs)
+        for v in qs:
+            pairs.append((v, formal))
+        steps = [q, f"TOOL: {formal}", f"OBS: {ans}", f"Risposta: {ans}"]
+
+    elif kind == "frazione":
+        k = _pick_num(rng, split, 2, 9)
+        n0 = _pick_num(rng, split, 1, 12)
+        d0 = _pick_num(rng, split, 2, 12)
+        g = math.gcd(n0, d0)
+        n0, d0 = n0 // g, d0 // g
+        if d0 == 1:
+            d0 = 3
+        formal = f"frazione {n0 * k} / {d0 * k}"
+        ans = f"{n0} / {d0}"
+        qs = [f"Semplifica la frazione {n0 * k}/{d0 * k}.", f"Riduci ai minimi termini {n0 * k} / {d0 * k}."]
+        q = rng.choice(qs)
+        for v in qs:
+            pairs.append((v, formal))
+        steps = [q, f"TOOL: {formal}", f"OBS: {ans}", f"Risposta: {ans}"]
+
+    elif kind == "decimale":
+        a10 = _pick_num(rng, split, 11, 250)
+        b10 = _pick_num(rng, split, 11, 250)
+        sa = f"{a10 // 10}.{a10 % 10}"
+        sb = f"{b10 // 10}.{b10 % 10}"
+        tot10 = a10 + b10
+        ans = str(tot10 // 10) if tot10 % 10 == 0 else f"{tot10 // 10}.{tot10 % 10}"
+        formal = f"decimale {sa} + {sb}"
+        qs = [f"Quanto fa {sa} + {sb}?", f"Somma i decimali {sa} e {sb}."]
+        q = rng.choice(qs)
+        for v in qs:
+            pairs.append((v, formal))
+        steps = [q, f"TOOL: {formal}", f"OBS: {ans}", f"Risposta: {ans}"]
+
+    elif kind == "espandi":
+        a = _pick_num(rng, split, 1, 6)
+        b = _pick_num(rng, split, 1, 9)
+        c = _pick_num(rng, split, 1, 6)
+        d = _pick_num(rng, split, 1, 9)
+        formal = f"espandi ( {a} * x + {b} ) * ( {c} * x + {d} )"
+        c2, c1, c0 = a * c, a * d + b * c, b * d
+        ans = f"{c2} * x ^ 2 + {c1} * x + {c0}"
+        qs = [f"Espandi ({a}x + {b})({c}x + {d}).", f"Sviluppa il prodotto ( {a} * x + {b} ) * ( {c} * x + {d} )."]
+        q = rng.choice(qs)
+        for v in qs:
+            pairs.append((v, formal))
+        steps = [q, f"TOOL: {formal}", f"OBS: {ans}", f"Risposta: {ans}"]
+
+    elif kind == "semplifica":
+        a = _pick_num(rng, split, 1, 15)
+        b = _pick_num(rng, split, 1, 15)
+        c = _pick_num(rng, split, 1, 15)
+        formal = f"semplifica {a} * x + {b} * x + {c}"
+        ans = f"{a + b} * x + {c}"
+        qs = [f"Semplifica l'espressione {a}x + {b}x + {c}.", f"Riduci i termini simili in {a} * x + {b} * x + {c}."]
+        q = rng.choice(qs)
+        for v in qs:
+            pairs.append((v, formal))
+        steps = [q, f"TOOL: {formal}", f"OBS: {ans}", f"Risposta: {ans}"]
+
+    elif kind == "insiemi":
+        s1 = sorted({_pick_num(rng, split, 1, 30) for _ in range(3)})
+        s2 = sorted({_pick_num(rng, split, 1, 30) for _ in range(3)})
+        s1_str = "{ " + " , ".join(map(str, s1)) + " }"
+        s2_str = "{ " + " , ".join(map(str, s2)) + " }"
+        if rng.random() < 0.5:
+            u = sorted(set(s1) | set(s2))
+            formal = f"unione {s1_str} ; {s2_str}"
+            ans = "{ " + " , ".join(map(str, u)) + " }"
+            q = f"Qual è l'unione degli insiemi {s1_str} e {s2_str}?"
+        else:
+            inter = sorted(set(s1) & set(s2))
+            formal = f"intersezione {s1_str} ; {s2_str}"
+            ans = "{ " + " , ".join(map(str, inter)) + " }" if inter else "vuoto"
+            q = f"Qual è l'intersezione tra {s1_str} e {s2_str}?"
+        pairs.append((q, formal))
+        steps = [q, f"TOOL: {formal}", f"OBS: {ans}", f"Risposta: {ans}"]
+
+    elif kind == "min_max_ordina":
+        vals = [_pick_num(rng, split, 1, 90) for _ in range(4)]
+        s_str = "{ " + " , ".join(map(str, vals)) + " }"
+        op = rng.choice(["minimo", "massimo", "ordina"])
+        formal = f"{op} {s_str}"
+        if op == "minimo":
+            ans = str(min(vals))
+            q = f"Qual è il minimo tra {', '.join(map(str, vals))}?"
+        elif op == "massimo":
+            ans = str(max(vals))
+            q = f"Qual è il massimo tra {', '.join(map(str, vals))}?"
+        else:
+            ans = "{ " + " , ".join(map(str, sorted(vals))) + " }"
+            q = f"Ordina in ordine crescente i numeri {', '.join(map(str, vals))}."
+        pairs.append((q, formal))
+        steps = [q, f"TOOL: {formal}", f"OBS: {ans}", f"Risposta: {ans}"]
+
+    elif kind == "sequenza":
+        start = _pick_num(rng, split, 1, 20)
+        step = _pick_num(rng, split, 2, 12)
+        seq = [start + i * step for i in range(4)]
+        nxt = start + 4 * step
+        formal = f"sequenza {' , '.join(map(str, seq))}"
+        ans = str(nxt)
+        q = f"Qual è il prossimo numero della sequenza {', '.join(map(str, seq))}?"
+        pairs.append((q, formal))
+        steps = [q, f"TOOL: {formal}", f"OBS: {ans}", f"Risposta: {ans}"]
+
+    else:  # tautologia
+        formal, ans, expr_it = rng.choice([
+            ("tautologia a o non a", "si", "a o non a"),
+            ("tautologia ( a e b ) implica a", "si", "(a e b) implica a"),
+            ("tautologia a e non a", "no", "a e non a"),
+            ("tautologia a implica b", "no", "a implica b"),
+        ])
+        q = f"La formula logica '{expr_it}' è una tautologia?"
+        pairs.append((q, formal))
+        steps = [q, f"TOOL: {formal}", f"OBS: {ans}", f"Risposta: {ans}"]
+
+    chain = dict(domain="math_v10", mode="MATE", split=split, steps=steps, answer=ans, formal=formal)
+    return chain, pairs
+
+
+# ---------------------------------------------------------------------------
 # 4. Common-Sense No-Op Traps ("avevo 8783 euro, poi sono cascato -> 8783!")
 # ---------------------------------------------------------------------------
 
@@ -524,7 +826,11 @@ def sample_noop_trap_item(rng: random.Random, split: str) -> tuple[dict[str, Any
 _CHAT_SEED_PAIRS: list[tuple[str, str]] = [
     # Saluti & aperture
     ("Ciao!", "Ciao! Come posso aiutarti oggi?"),
-    ("Ciao, come stai?", "Ciao! Tutto bene, grazie. Su cosa vuoi lavorare oggi?"),
+    ("Ciao, come stai?", "Ciao! Tutto bene, grazie. Tu come stai?"),
+    ("Come stai?", "Tutto bene, grazie! Tu come stai oggi?"),
+    ("Dove sei?", "Sono un programma in esecuzione in locale sul tuo computer!"),
+    ("Andiamo a casa?", "Io vivo già sul tuo computer, ma se sei stanco fai bene a tornare a casa e riposarti!"),
+    ("Mi sento bene", "Mi fa molto piacere sentirlo! Cosa ti va di fare oggi?"),
     ("Buongiorno", "Buongiorno! Dimmi pure cosa ti serve."),
     ("Buonasera", "Buonasera! Come posso esserti utile?"),
     ("Buonanotte", "Buonanotte! Riposa bene, a domani."),
@@ -604,37 +910,15 @@ _CHAT_SEED_PAIRS: list[tuple[str, str]] = [
 ]
 
 
-def build_chat_identity_chains(rng: random.Random, n_train: int = 700, n_test: int = 45) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Generate diverse modern 1st/2nd-person Italian conversational chains (mode='CHAT', low duplication!)."""
-    variants_prefix = ("", "Scusa, ", "Senti, ", "Ehi, ")
-    all_pairs: list[tuple[str, str]] = []
-    for q, a in _CHAT_SEED_PAIRS:
-        all_pairs.append((q, a))
-        all_pairs.append((q.lower().rstrip("!?"), a))
-        for pfx in variants_prefix[1:]:
-            q_low = q[0].lower() + q[1:] if len(q) > 1 else q.lower()
-            all_pairs.append((pfx + q_low, a))
-
-    # Deduplicate exact questions
-    seen_q: set[str] = set()
-    uniq_pairs: list[tuple[str, str]] = []
-    for q, a in all_pairs:
-        ql = q.strip().lower()
-        if ql not in seen_q:
-            seen_q.add(ql)
-            uniq_pairs.append((q, a))
-
+def build_chat_identity_chains(rng: random.Random, n_train: int = 80, n_test: int = 12) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Generate clean, low-weight Italian conversational identity pairs (mode='CHAT', ZERO cloning attractors!)."""
+    uniq_pairs = list(_CHAT_SEED_PAIRS)
     rng.shuffle(uniq_pairs)
-    te_raw = uniq_pairs[:min(n_test, len(uniq_pairs) // 6)]
+    te_raw = uniq_pairs[:min(n_test, max(6, len(uniq_pairs) // 6))]
     tr_raw = uniq_pairs[len(te_raw):]
 
-    tr: list[dict[str, Any]] = []
-    for i in range(min(n_train, len(tr_raw) * 2)):
-        q, a = tr_raw[i % len(tr_raw)]
-        tr.append(dict(domain="chat_identity", mode="CHAT", split="train", steps=[q, a], answer=a))
-    te: list[dict[str, Any]] = []
-    for q, a in te_raw:
-        te.append(dict(domain="chat_identity", mode="CHAT", split="test", steps=[q, a], answer=a))
+    tr = [dict(domain="chat_identity", mode="CHAT", split="train", steps=[q, a], answer=a) for q, a in tr_raw[:n_train]]
+    te = [dict(domain="chat_identity", mode="CHAT", split="test", steps=[q, a], answer=a) for q, a in te_raw]
     return tr, te
 
 
@@ -646,22 +930,36 @@ def _random_gibberish(rng: random.Random) -> str:
 
 
 def sample_uncertain_item(rng: random.Random, split: str) -> tuple[dict[str, Any], tuple[str, str]]:
-    """Generate OOD gibberish or incomplete queries (`mode='INCERTO'`, `formal='non'`) for calibrated uncertainty!"""
-    if rng.random() < 0.55:
+    """Generate varied general abstention & OOD uncertainty examples (`mode='INCERTO'`, `formal='non'`) — NO rigid templates!"""
+    r = rng.random()
+    if r < 0.45:
         q = _random_gibberish(rng)
-        a = "Non riesco a capire questo messaggio. Puoi scrivere la domanda in italiano chiaro?"
+        a = rng.choice([
+            "Non riesco a capire questo messaggio. Puoi scriverlo in italiano chiaro?",
+            "Questa sequenza non sembra avere un significato chiaro. Puoi riformulare?",
+            "Non capisco cosa intendi: prova a spiegarmi meglio la tua richiesta.",
+        ])
         dom = "uncertain_ood"
-    else:
+    elif r < 0.78:
         n = _pick_num(rng, split, 2, 200)
         q, a = rng.choice([
-            (f"modulo di {n}", f"Per calcolare il modulo (resto) servono due numeri (es. {n} mod 5). Se invece intendevi il valore assoluto |{n}|, vale {n}."),
-            (f"somma {n}", f"Manca il secondo numero per fare la somma con {n}. Quale altro numero vuoi sommare?"),
-            (f"dividi {n}", f"Per quale numero vuoi dividere {n}?"),
-            (f"moltiplica {n}", f"Per quale numero vuoi moltiplicare {n}?"),
-            ("quanto fa?", "Manca l'operazione da calcolare! Scrivi per esempio '2 + 2' oppure un'equazione."),
-            ("risolvi l'equazione", "Quale equazione vuoi che risolva? Scrivila pure, ad esempio '2*x + 3 = 11'."),
-            (f"se {n} allora", "La frase sembra incompleta: manca la conseguenza da valutare."),
+            (f"modulo di {n}", f"Per il resto (modulo) servono due numeri, ad esempio '{n} mod 5'. Se intendevi il valore assoluto |{n}|, è {n}."),
+            (f"dividi {n}", f"Manca il divisore: per quale numero vuoi dividere {n}?"),
+            (f"moltiplica {n}", f"Manca il secondo fattore: per cosa vuoi moltiplicare {n}?"),
+            (f"somma {n}", f"Manca il secondo addendo da sommare a {n}."),
+            ("quanto fa?", "Manca l'espressione o l'operazione da calcolare."),
+            ("risolvi l'equazione", "Scrivi pure l'equazione che vuoi risolvere, per esempio '2*x + 3 = 11'."),
+            (f"se {n} allora", "La frase è incompleta: manca la conseguenza."),
         ])
+        dom = "incomplete_query"
+    else:
+        # General missing-information abstention (e.g. asking about an entity not mentioned in the context!)
+        names = rng.sample(NAMES_SPLIT[split], 3)
+        obj_pl, _, _ = rng.choice(OBJECTS_SPLIT[split])
+        a_n = _pick_num(rng, split, 3, 90)
+        b_n = _pick_num(rng, split, 3, 90)
+        q = f"{names[0]} ha {a_n} {obj_pl} e {names[1]} ne ha {b_n}. Quanti {obj_pl} ha {names[2]}?"
+        a = f"Nel testo non ci sono informazioni su {names[2]}, quindi non è possibile determinarlo."
         dom = "incomplete_query"
 
     chain = dict(domain=dom, mode="INCERTO", split=split, steps=[q, a], answer=a)

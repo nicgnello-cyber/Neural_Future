@@ -60,6 +60,7 @@ from neurosleep.v10.math_prose_v10 import (
     sample_multistep_agentic_item,
     sample_noop_trap_item,
     sample_uncertain_item,
+    sample_varied_natural_math_item,
 )
 from neurosleep.v10.modes import MODE_TO_ID, V10_FORMAL_PREFIXES, infer_mode_from_domain
 from neurosleep.v10.roles import annotate_chain_roles, extract_italian_semantic_roles
@@ -79,6 +80,10 @@ _WIKI_SKIP_TITLE_RE = re.compile(
 )
 _WIKI_TAIL_CUT_RE = re.compile(
     r"\n\s*(?:Note|Bibliografia|Voci correlate|Altri progetti|Collegamenti esterni|Fonti|Riferimenti)\s*\n",
+    re.IGNORECASE,
+)
+_WIKI_GEO_STUB_RE = re.compile(
+    r"\bè\s+(?:un\s+comune|una\s+frazione|una\s+località|un\s+villaggio|un\s+quartiere|un\s+distretto|una\s+parrocchia|un\s+municipio)\b",
     re.IGNORECASE,
 )
 
@@ -357,6 +362,9 @@ def convert_wikipedia_italian(
             continue
         if len(raw_text) < 800 or "può riferirsi a" in raw_text[:260].lower():
             continue
+        # Reject repetitive geographic municipality/frazione stubs ("X è un comune italiano della provincia di...")!
+        if _WIKI_GEO_STUB_RE.search(raw_text[:320]):
+            continue
         # Cut trailing Wikipedia boilerplate sections (Note, Bibliografia, Voci correlate, ...)
         m_cut = _WIKI_TAIL_CUT_RE.search(raw_text)
         body = raw_text[:m_cut.start()] if m_cut else raw_text
@@ -416,15 +424,17 @@ def build_v10_corpus(
     n_synth_test_chains: int = 1500,
     n_math_v10_train: int = 6000,
     n_math_v10_test: int = 400,
+    n_varied_math_train: int = 4500,
+    n_varied_math_test: int = 300,
     n_verify_train: int = 2500,
     n_verify_test: int = 200,
     n_multistep_train: int = 2500,
     n_multistep_test: int = 200,
-    n_noop_train: int = 2500,
-    n_noop_test: int = 200,
-    n_uncertain_train: int = 2000,
-    n_uncertain_test: int = 150,
-    n_chat_id_train: int = 700,
+    n_noop_train: int = 450,
+    n_noop_test: int = 100,
+    n_uncertain_train: int = 600,
+    n_uncertain_test: int = 120,
+    n_chat_id_train: int = 70,
     chat_conv_rows: int = 5000,
     camoscio_rows: int = 5000,
     alpaca_rows: int = 3000,
@@ -441,6 +451,7 @@ def build_v10_corpus(
     redix_test: int = 200,
     wiki_rows: int = 1200,
     book_span_len: int = 6,
+    reuse_tokenizer: Path | None = None,
     offline_only: bool = False,
     seed: int = 10001,
 ) -> dict[str, Any]:
@@ -454,7 +465,17 @@ def build_v10_corpus(
     # 1. Core 6-domain synthetic reasoning (tagged with RAGIONAMENTO / MATE)
     tr_cl = [_tag_record(sample_equivalence_cluster(V9_DOMAINS[i % len(V9_DOMAINS)], rng, "train")) for i in range(n_synth_train_clusters)]
     te_cl = [_tag_record(sample_equivalence_cluster(V9_DOMAINS[i % len(V9_DOMAINS)], rng, "test")) for i in range(n_synth_test_clusters)]
-    tr_ch = [_tag_record(sample_state_chain(V9_DOMAINS[i % len(V9_DOMAINS)], rng, "train")) for i in range(n_synth_train_chains)]
+    tr_ch_raw = [_tag_record(sample_state_chain(V9_DOMAINS[i % len(V9_DOMAINS)], rng, "train")) for i in range(n_synth_train_chains)]
+    # Anti-Microfamilies pruning: slim legacy v9 `arith_prose` rigid `"stato finale:"` chains in chains_train
+    # (keep ALL arith_prose formal_pairs + real gsm8k_it + clean varied TOOL:/OBS: chains!)
+    tr_ch: list[dict[str, Any]] = []
+    _n_arith_kept = 0
+    for ch in tr_ch_raw:
+        if ch["domain"] == "arith_prose":
+            if _n_arith_kept >= 800:
+                continue
+            _n_arith_kept += 1
+        tr_ch.append(ch)
     te_ch = [_tag_record(sample_state_chain(V9_DOMAINS[i % len(V9_DOMAINS)], rng, "test")) for i in range(n_synth_test_chains)]
 
     # Keep dedicated positive/negative formal pairs for MathNet v10 router (`BOS_FORMAL` / `tool_head`)!
@@ -515,6 +536,18 @@ def build_v10_corpus(
     for _ in range(n_multistep_test):
         v10_te_ch.append(_tag_record(sample_multistep_agentic_item(rng, "test"), "MATE"))
 
+    # 2b. Rich natural Italian math prose (reversed operand order, large asymmetric subtractions, 52-family BOS_FORMAL!)
+    for _ in range(n_varied_math_train):
+        ch, pairs = sample_varied_natural_math_item(rng, "train")
+        v10_tr_ch.append(_tag_record(ch, "MATE"))
+        for v_pr, fm in pairs:
+            fp_tr_pos.append(dict(prose=v_pr, formal=fm, mode="MATE", domain="math_v10"))
+    for _ in range(n_varied_math_test):
+        ch, pairs = sample_varied_natural_math_item(rng, "test")
+        v10_te_ch.append(_tag_record(ch, "MATE"))
+        for v_pr, fm in pairs[:1]:
+            fp_te_pos.append(dict(prose=v_pr, formal=fm, mode="MATE", domain="math_v10"))
+
     for _ in range(n_noop_train):
         ch, (pr, fm) = sample_noop_trap_item(rng, "train")
         v10_tr_ch.append(_tag_record(ch, "RAGIONAMENTO"))
@@ -533,7 +566,7 @@ def build_v10_corpus(
         v10_te_ch.append(_tag_record(ch, "INCERTO"))
         fp_te_neg.append(dict(prose=pr, formal=fm, mode="INCERTO", domain=ch["domain"]))
 
-    chat_id_tr, chat_id_te = build_chat_identity_chains(rng, n_train=n_chat_id_train, n_test=60)
+    chat_id_tr, chat_id_te = build_chat_identity_chains(rng, n_train=n_chat_id_train, n_test=12)
     for c in chat_id_tr:
         v10_tr_ch.append(_tag_record(c, "CHAT"))
         fp_tr_neg.append(dict(prose=c["steps"][0], formal="non", mode="CHAT", domain="chat_identity"))
@@ -607,17 +640,16 @@ def build_v10_corpus(
         ext_te_ch.extend(fi_te)
         ext_stats["fine_instructions_it"] = dict(tr_ch=len(fi_tr), te_ch=len(fi_te))
 
-        # 3e. [RAGIONAMENTO] PAWS-X Italian (cached!)
-        print("[v10-corpus] Loading ZurichNLP/paws-x-italian ([RAGIONAMENTO]) ...", flush=True)
+        # 3e. [RAGIONAMENTO] PAWS-X Italian: KEEP 100% in equivalence clusters (Encoder JEPA gold!),
+        #     REMOVE from chains_train so Core NEVER leaks `"domanda: le due frasi hanno lo stesso significato?"`!
+        print("[v10-corpus] Loading ZurichNLP/paws-x-italian (equivalence clusters ONLY!) ...", flush=True)
         p_tr = fetch_hf_rows("ZurichNLP/paws-x-italian", None, "train", paws_train, cache_dir)
         p_te = fetch_hf_rows("ZurichNLP/paws-x-italian", None, "test", paws_test, cache_dir)
-        pcl_tr, pch_tr = convert_paws_italian(p_tr, "train")
-        pcl_te, pch_te = convert_paws_italian(p_te, "test")
+        pcl_tr, _ = convert_paws_italian(p_tr, "train")
+        pcl_te, _ = convert_paws_italian(p_te, "test")
         ext_tr_cl.extend(_tag_record(c, "RAGIONAMENTO") for c in pcl_tr)
         ext_te_cl.extend(_tag_record(c, "RAGIONAMENTO") for c in pcl_te)
-        ext_tr_ch.extend(_tag_record(c, "RAGIONAMENTO") for c in pch_tr)
-        ext_te_ch.extend(_tag_record(c, "RAGIONAMENTO") for c in pch_te)
-        ext_stats["paws_x_it"] = dict(tr_cl=len(pcl_tr), tr_ch=len(pch_tr), te_cl=len(pcl_te), te_ch=len(pch_te))
+        ext_stats["paws_x_it"] = dict(tr_cl=len(pcl_tr), tr_ch=0, te_cl=len(pcl_te), te_ch=0)
 
         # 3f. [RAGIONAMENTO] LingNLI Italian (cached!)
         print("[v10-corpus] Loading maximoss/lingnli-multi ([RAGIONAMENTO]) ...", flush=True)
@@ -825,15 +857,21 @@ def build_v10_corpus(
         tagged_hum = [_tag_record(dict(h)) for h in STARTER_HUMAN_OOD]
         save_jsonl(human_path, tagged_hum)
 
-    # 7. Train 8,192-token Hybrid Italian BPE Tokenizer STRICTLY on train texts (digits 0..9 atomic!)
-    all_train_strings = (
-        [v for c in all_tr_cl for v in c["views"]]
-        + [s for ch in all_tr_ch for s in ch["steps"]]
-    )
-    t_bpe = time.perf_counter()
-    tok = HybridItalianTokenizer.fit(all_train_strings, target_vocab=vocab_size, min_freq=3)
-    tok.save(out_dir / "tokenizer.json")
-    print(f"[v10-corpus] Trained HybridItalianTokenizer vocab={tok.vocab_size} on {len(all_train_strings):,} train texts in {time.perf_counter()-t_bpe:.1f}s!", flush=True)
+    # 7. Train or Reuse 8,192-token Hybrid Italian BPE Tokenizer (digits 0..9 strictly atomic!)
+    if reuse_tokenizer is not None and reuse_tokenizer.exists():
+        tok = HybridItalianTokenizer.load(reuse_tokenizer)
+        if reuse_tokenizer.resolve() != (out_dir / "tokenizer.json").resolve():
+            tok.save(out_dir / "tokenizer.json")
+        print(f"[v10-corpus] Reused existing HybridItalianTokenizer vocab={tok.vocab_size} from {reuse_tokenizer}!", flush=True)
+    else:
+        all_train_strings = (
+            [v for c in all_tr_cl for v in c["views"]]
+            + [s for ch in all_tr_ch for s in ch["steps"]]
+        )
+        t_bpe = time.perf_counter()
+        tok = HybridItalianTokenizer.fit(all_train_strings, target_vocab=vocab_size, min_freq=3)
+        tok.save(out_dir / "tokenizer.json")
+        print(f"[v10-corpus] Trained HybridItalianTokenizer vocab={tok.vocab_size} on {len(all_train_strings):,} train texts in {time.perf_counter()-t_bpe:.1f}s!", flush=True)
 
     mode_counts_tr = dict(Counter(c["mode"] for c in all_tr_ch))
     mode_counts_te = dict(Counter(c["mode"] for c in all_te_ch))
@@ -871,6 +909,7 @@ def main() -> None:
     ap.add_argument("--raw-dir", type=Path, default=Path("data_raw_it"))
     ap.add_argument("--vocab-size", type=int, default=8192)
     ap.add_argument("--book-span-len", type=int, default=6)
+    ap.add_argument("--reuse-tokenizer", type=Path, default=None)
     ap.add_argument("--offline-only", action="store_true")
     ap.add_argument("--seed", type=int, default=10001)
     args = ap.parse_args()
@@ -880,6 +919,7 @@ def main() -> None:
         raw_dir=args.raw_dir,
         vocab_size=args.vocab_size,
         book_span_len=args.book_span_len,
+        reuse_tokenizer=args.reuse_tokenizer,
         offline_only=args.offline_only,
         seed=args.seed,
     )

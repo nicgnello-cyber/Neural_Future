@@ -254,8 +254,8 @@ def train_mathnet_v10(
         ans_mask = (pos >= (pfx_t[:, None] - 1)) & (y_tgt != PAD)
         y_masked = y_tgt.masked_fill(~ans_mask, -100)
 
-        # Build matched hard-negative batch for Calibrated Internal Verifier (every 2nd step for speed!)
-        do_ver = (step % 2 == 0) and (ver_weight > 0.0)
+        # Build matched hard-negative batch for Calibrated Internal Verifier (every 3rd step on full_52 for speed!)
+        do_ver = (step % (3 if full_52 else 2) == 0) and (ver_weight > 0.0)
         do_eq = (step % 3 == 0) and (eq_weight > 0.0)
 
         opt.zero_grad(set_to_none=True)
@@ -284,13 +284,14 @@ def train_mathnet_v10(
                     neg_pfxs.append(p_orig)
                 xn = _pad_seqs(neg_seqs, dev)
                 pn = torch.tensor(neg_pfxs, dtype=torch.long, device=dev)
-                if focus_arithmetic or full_52:
-                    # Allow soft end-to-end gradient into backbone so post-| verification representation sharpens!
+                if focus_arithmetic and not full_52:
+                    # Allow soft end-to-end gradient into backbone when first calibrating post-| verifier
                     hn_neg, _ = model.forward_hidden(xn, prefix_lens=pn)
                     hp_neg, ha_neg = model.pool_prompt_and_answer(hn_neg, xn, pn)
                     pos_logits = model.score_verification(h_p[:half], h_a[:half])
                     neg_logits = model.score_verification(hp_neg, ha_neg)
                 else:
+                    # Keep peak VRAM strictly inside 4 GB dedicated GPU memory on long 52-task batches!
                     with torch.no_grad():
                         hn_neg, _ = model.forward_hidden(xn, prefix_lens=pn)
                         hp_neg, ha_neg = model.pool_prompt_and_answer(hn_neg, xn, pn)

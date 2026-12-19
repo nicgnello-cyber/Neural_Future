@@ -350,6 +350,7 @@ def train_v10_core(
     steps: int = 5500,
     batch_size: int = 48,
     lr: float = 4.5e-4,
+    resume_core: Path | None = None,
     seed: int = 1,
     device: str | None = None,
 ) -> dict[str, Any]:
@@ -370,6 +371,10 @@ def train_v10_core(
     sampler = _ModeBalancedSampler(tr_ch)
 
     core = PredictiveConceptCoreV10(cfg).to(dev)
+    if resume_core is not None and resume_core.exists():
+        cp = torch.load(resume_core, map_location="cpu", weights_only=False)
+        core.load_state_dict(cp["core"] if "core" in cp else cp)
+        print(f"[Brain v10 Core] Resumed weights from {resume_core} for {steps} steps @ lr={lr}", flush=True)
     opt = torch.optim.AdamW(core.parameters(), lr=lr, weight_decay=0.02, betas=(0.9, 0.98))
     rng = random.Random(seed + 10200)
     warmup = max(200, steps // 12)
@@ -486,6 +491,8 @@ def train_v10_decoder(
     steps: int = 3600,
     batch_size: int = 48,
     lr: float = 3.5e-4,
+    resume_wm: Path | None = None,
+    focus_v101: bool = False,
     seed: int = 1,
     device: str | None = None,
 ) -> dict[str, Any]:
@@ -506,11 +513,18 @@ def train_v10_decoder(
     core_frz.load_state_dict(core_payload["core"])
 
     dec = ConceptDecoderV10(cfg).to(dev)
-    if "decoder" in enc_payload:
+    if resume_wm is not None and resume_wm.exists():
+        wp = torch.load(resume_wm, map_location="cpu", weights_only=False)
+        wm_sd = wp["world_model"]
+        dec_sd = {k[len("decoder."):]: v for k, v in wm_sd.items() if k.startswith("decoder.")}
+        dec.load_state_dict(dec_sd, strict=False)
+        print(f"[Brain v10 Dec] Resumed decoder weights from {resume_wm} (focus_v101={focus_v101}, steps={steps}, lr={lr})", flush=True)
+    elif "decoder" in enc_payload:
         dec.load_state_dict(enc_payload["decoder"], strict=False)
 
     tr_ch = load_jsonl(data_dir / "chains_train.jsonl")
     fp_tr = load_jsonl(data_dir / "formal_pairs_train.jsonl")
+    ws_pool = [c for c in tr_ch if c.get("domain") == "world_state"]
     sampler = _ModeBalancedSampler(tr_ch)
 
     opt = torch.optim.AdamW(dec.parameters(), lr=lr, weight_decay=0.02, betas=(0.9, 0.98))
@@ -527,7 +541,8 @@ def train_v10_decoder(
 
         opt.zero_grad(set_to_none=True)
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_cuda):
-            if step % 3 == 0 and fp_tr:
+            do_fp = (step % (2 if focus_v101 else 3) == 0) and bool(fp_tr)
+            if do_fp:
                 fp_b = [fp_tr[rng.randrange(len(fp_tr))] for _ in range(min(batch_size, len(fp_tr)))]
                 z_fp = _encode_texts_v10(ema_enc, tok, [p["prose"] for p in fp_b], dev).to(dev)
                 banks, w_e, w_m, n_m = _make_copy_bank_v2_batch(ema_enc, tok, [[p["prose"]] for p in fp_b], dev)
@@ -538,7 +553,11 @@ def train_v10_decoder(
                 m_t = torch.full((len(fp_b),), MODE_TO_ID["MATE"], dtype=torch.long, device=dev)
                 lp = dec.log_probs(z_fp, x_d, m_t, word_embs=w_e, word_mask=w_m, is_num_mask=n_m)
             else:
-                batch = sampler.sample_batch(rng, min(batch_size, len(tr_ch)))
+                if focus_v101 and ws_pool and step % 5 == 0:
+                    # Dedicated world_state multi-entity CopyBank v2 grounding batch!
+                    batch = [ws_pool[rng.randrange(len(ws_pool))] for _ in range(min(batch_size, len(ws_pool)))]
+                else:
+                    batch = sampler.sample_batch(rng, min(batch_size, len(tr_ch)))
                 # Predict final concept from frozen Core (50%) or gold EMA target (50%) — fully batched on GPU!
                 use_core = (step % 2 == 0)
                 ctxs: list[list[str]] = []
@@ -614,6 +633,11 @@ def main() -> None:
     ap.add_argument("--core-steps", type=int, default=5500)
     ap.add_argument("--dec-steps", type=int, default=3600)
     ap.add_argument("--batch-size", type=int, default=48)
+    ap.add_argument("--core-lr", type=float, default=4.5e-4)
+    ap.add_argument("--dec-lr", type=float, default=3.5e-4)
+    ap.add_argument("--resume-core", type=Path, default=None)
+    ap.add_argument("--resume-wm", type=Path, default=None)
+    ap.add_argument("--focus-v101", action="store_true")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--device", type=str, default=None)
     args = ap.parse_args()
@@ -621,9 +645,17 @@ def main() -> None:
     if args.phase in ("enc", "all"):
         train_v10_encoder(args.data, args.out, steps=args.enc_steps, batch_size=args.batch_size, seed=args.seed, device=args.device)
     if args.phase in ("core", "all"):
-        train_v10_core(args.data, args.out / "encoder_v10.pt", args.out, steps=args.core_steps, batch_size=args.batch_size, seed=args.seed, device=args.device)
+        train_v10_core(
+            args.data, args.out / "encoder_v10.pt", args.out,
+            steps=args.core_steps, batch_size=args.batch_size, lr=args.core_lr,
+            resume_core=args.resume_core, seed=args.seed, device=args.device,
+        )
     if args.phase in ("dec", "all"):
-        train_v10_decoder(args.data, args.out / "encoder_v10.pt", args.out / "core_v10.pt", args.out, steps=args.dec_steps, batch_size=args.batch_size, seed=args.seed, device=args.device)
+        train_v10_decoder(
+            args.data, args.out / "encoder_v10.pt", args.out / "core_v10.pt", args.out,
+            steps=args.dec_steps, batch_size=args.batch_size, lr=args.dec_lr,
+            resume_wm=args.resume_wm, focus_v101=args.focus_v101, seed=args.seed, device=args.device,
+        )
 
 
 if __name__ == "__main__":

@@ -157,7 +157,7 @@ class AgenticSolverV10:
             )[0]
             reply = decode_actions_with_copy_bank_v2(g_ids, items, self.tok)
             has_num_or_op = bool(re.search(r"\d|modulo|somma|sottrai|dividi|moltiplica|risolvi|calcola|deriva|potenza|radice", " ".join(clean_steps).lower()))
-            if not reply or (not has_num_or_op and "numero" in reply.lower()):
+            if not reply or (not has_num_or_op and any(w in reply.lower() for w in ("numero", "fattore", "addendo", "divisore", "equazione", "operazione"))):
                 reply = "Non riesco a capire chiaramente la richiesta. Puoi riformularla?"
             return AgenticV10Result(
                 final_answer=reply, mode="INCERTO", ood_conf=round(ood_conf, 4),

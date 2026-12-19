@@ -114,21 +114,22 @@ def _factorize_exact(n: int) -> str:
 
 
 def _solve_linear_eq(body: str) -> str:
-    """Solve canonical 1st-degree equation `a * x + b = c` / `a * x = c` / `x + b = c` exactly."""
+    """Solve any canonical 1st-degree equation `L(x) = R(x)` (including `x` on both sides and parentheses!)."""
     lhs, rhs = [p.strip() for p in body.split("=", 1)]
-    c = Fraction(int(rhs))
-    # Normalize spaces: e.g. "3 * x - 9" or "2 * x" or "x + 5"
-    m = re.fullmatch(r"(?:(-?\d+)\s*\*\s*)?x(?:\s*([+-])\s*(\d+))?", lhs.replace(" ", ""))
-    if not m:
-        raise ValueError(f"Unsupported linear equation LHS: {lhs}")
-    a = Fraction(int(m.group(1))) if m.group(1) else Fraction(1)
-    if m.group(2) and m.group(3):
-        b = Fraction(int(m.group(3))) * (1 if m.group(2) == "+" else -1)
-    else:
-        b = Fraction(0)
-    if a == 0:
-        raise ValueError("Zero coefficient for x")
-    return _fmt_fraction((c - b) / a)
+
+    def _sub_x(expr: str, val: int) -> Fraction:
+        # Insert implicit `*` if written like `2x` and substitute `x` cleanly
+        s = re.sub(r"(\d)\s*x\b", r"\1*x", expr.replace(" ", ""))
+        s = re.sub(r"\bx\b", f"({val})", s)
+        return _eval_exact_fraction(s)
+
+    f0 = _sub_x(lhs, 0) - _sub_x(rhs, 0)
+    f1 = _sub_x(lhs, 1) - _sub_x(rhs, 1)
+    f2 = _sub_x(lhs, 2) - _sub_x(rhs, 2)
+    m = f1 - f0
+    if m == 0 or (f2 - f1) != m:
+        raise ValueError(f"Non-linear or degenerate equation: {body}")
+    return _fmt_fraction(-f0 / m)
 
 
 def _solve_quadratic_eq(body: str) -> str:

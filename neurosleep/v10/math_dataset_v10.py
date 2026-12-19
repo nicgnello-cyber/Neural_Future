@@ -193,28 +193,73 @@ def sample_v10_math_example(
         t = rng.choice(ALL_V10_MATH_TASKS)
 
     if t == "somma":
-        a = _rand_ndigit(rng, 1, max_digits)
-        b = _rand_ndigit(rng, 1, max_digits)
-        if rng.random() < 0.12:
-            b = a
+        r_edge = rng.random()
+        if r_edge < 0.08:
+            # Cascading carries (e.g. 99999 + 7, 999999 + 1)
+            k = rng.randint(2, max(3, min(max_digits, 8)))
+            a = 10 ** k - rng.randint(1, min(9, 10 ** (k - 1)))
+            b = rng.randint(1, 99)
+        elif r_edge < 0.16 and max_digits >= 5:
+            # Asymmetric digit lengths (e.g. 70 + 98917827!)
+            a = _rand_ndigit(rng, 1, 2)
+            b = _rand_ndigit(rng, max(5, max_digits - 2), max_digits)
+            if rng.random() < 0.5:
+                a, b = b, a
+        elif r_edge < 0.22:
+            # Interior zeros (e.g. 100405 + 200309)
+            a = int("".join(rng.choice("000123456789") for _ in range(rng.randint(3, max(4, min(max_digits, 8))))).lstrip("0") or "101")
+            b = int("".join(rng.choice("000123456789") for _ in range(rng.randint(3, max(4, min(max_digits, 8))))).lstrip("0") or "205")
+        else:
+            a = _rand_ndigit(rng, 1, max_digits)
+            b = a if rng.random() < 0.12 else _rand_ndigit(rng, 1, max_digits)
         prompt = f"somma {a} {b}"
         cot, ans = _add_cot(a, b)
 
     elif t == "sottrai":
-        a = _rand_ndigit(rng, 1, max_digits)
-        b = _rand_ndigit(rng, 1, max_digits)
+        r_edge = rng.random()
+        if r_edge < 0.10:
+            # Cascading borrows (e.g. 100000 - 1, 10005 - 9998)
+            k = rng.randint(2, max(3, min(max_digits, 8)))
+            a = 10 ** k + rng.randint(0, 9)
+            b = rng.randint(1, 99) if rng.random() < 0.5 else (10 ** k - rng.randint(1, 9))
+            if rng.random() < 0.35:
+                a, b = b, a
+        elif r_edge < 0.18 and max_digits >= 5:
+            # Asymmetric digit lengths (including negative result `70 - 98917827`!)
+            a = _rand_ndigit(rng, 1, 2)
+            b = _rand_ndigit(rng, max(5, max_digits - 2), max_digits)
+            if rng.random() < 0.55:
+                a, b = b, a
+        else:
+            a = _rand_ndigit(rng, 1, max_digits)
+            b = _rand_ndigit(rng, 1, max_digits)
         prompt = f"sottrai {a} {b}"
         cot, ans = _sub_cot(a, b)
 
     elif t == "moltiplica":
-        a = _rand_ndigit(rng, 1, min(4, max_digits))
-        b = _rand_ndigit(rng, 1, min(3, max_digits))
+        r_edge = rng.random()
+        if r_edge < 0.10:
+            a = _rand_ndigit(rng, 1, min(5, max_digits))
+            b = rng.choice([0, 1, 10, 100])
+        elif r_edge < 0.20:
+            # Interior zeros (e.g. 1004 * 205)
+            a = rng.randint(1, 9) * 1000 + rng.randint(1, 9)
+            b = rng.randint(1, 9) * 100 + rng.randint(1, 9)
+        else:
+            a = _rand_ndigit(rng, 1, min(4, max_digits))
+            b = _rand_ndigit(rng, 1, min(3, max_digits))
+        if rng.random() < 0.25:
+            a, b = b, a
         prompt = f"moltiplica {a} {b}"
         cot, ans = _mul_cot(a, b)
 
     elif t == "dividi":
         b = rng.randint(2, min(99, 10 ** min(2, max_digits) - 1))
-        q = rng.randint(1, 10 ** min(4, max_digits) - 1)
+        if rng.random() < 0.25 and max_digits >= 4:
+            # Quotients with interior zeros (e.g. 1040, 2005, 103) -> tough long-division edge case!
+            q = rng.randint(1, 9) * 1000 + rng.randint(0, 9) * 10 + rng.randint(1, 9)
+        else:
+            q = rng.randint(1, 10 ** min(4, max_digits) - 1)
         r = 0 if rng.random() < 0.65 else rng.randint(1, b - 1)
         a = b * q + r
         prompt = f"dividi {a} {b}"
@@ -322,8 +367,23 @@ def sample_v10_math_example(
         b = rng.randint(1, 25)
         c = rng.randint(2, 15)
         d = rng.randint(1, 25)
-        shape = rng.choice(["p_add_mul_sub", "p_sub_mul_add", "mul_add_mul", "add_mul_prec"])
-        if shape == "p_add_mul_sub":
+        shape = rng.choice([
+            "p_add_mul", "p_sub_mul", "p_add_mul_sub", "p_sub_mul_add",
+            "mul_add_mul", "mul_sub_mul", "add_mul_prec", "p_mul_p", "nested_prec",
+        ])
+        if shape == "p_add_mul":
+            prompt = f"calcola ( {a} + {b} ) * {c}"
+            s1 = a + b
+            res = s1 * c
+            cot = f"{s1} * {c}"
+        elif shape == "p_sub_mul":
+            if a < b:
+                a, b = b, a
+            prompt = f"calcola ( {a} - {b} ) * {c}"
+            s1 = a - b
+            res = s1 * c
+            cot = f"{s1} * {c}"
+        elif shape == "p_add_mul_sub":
             prompt = f"calcola ( {a} + {b} ) * {c} - {d}"
             s1 = a + b
             s2 = s1 * c
@@ -343,6 +403,24 @@ def sample_v10_math_example(
             s2 = c * d
             res = s1 + s2
             cot = f"{s1} + {s2}"
+        elif shape == "mul_sub_mul":
+            prompt = f"calcola {a} * {b} - {c} * {d}"
+            s1 = a * b
+            s2 = c * d
+            res = s1 - s2
+            cot = f"{s1} - {s2}"
+        elif shape == "p_mul_p":
+            prompt = f"calcola ( {a} + {b} ) * ( {c} + {d} )"
+            s1 = a + b
+            s2 = c + d
+            res = s1 * s2
+            cot = f"{s1} * {s2}"
+        elif shape == "nested_prec":
+            prompt = f"calcola ( {a} + {b} * {c} ) + {d}"
+            s1 = b * c
+            s2 = a + s1
+            res = s2 + d
+            cot = f"( {a} + {s1} ) + {d} ; {s2} + {d}"
         else:
             prompt = f"calcola {a} + {b} * {c} - {d}"
             s1 = b * c
@@ -367,7 +445,7 @@ def sample_v10_math_example(
             ans = f"falso , {true_v}"
 
     elif t == "risolvi":
-        shape = rng.choice(["ax_pm_b", "ax_eq_c", "x_pm_b"])
+        shape = rng.choice(["ax_pm_b", "ax_eq_c", "x_pm_b", "both_sides", "parens"])
         if shape == "ax_eq_c":
             a = rng.randint(2, 15)
             c = rng.randint(1, 120) if rng.random() < 0.4 else a * rng.randint(1, 25)
@@ -386,6 +464,39 @@ def sample_v10_math_example(
                 res = c + b
                 cot = f"somma {c} {b} = {res}"
             ans = str(res)
+        elif shape == "both_sides":
+            # `a * x + b = d * x + c` (x on BOTH sides!)
+            d_c = rng.randint(1, 7)
+            diff_a = rng.randint(1, 8)
+            a = d_c + diff_a
+            x_v = rng.randint(-12, 20)
+            b = rng.randint(1, 25)
+            c = diff_a * x_v + b
+            if c >= 0:
+                prompt = f"risolvi {a} * x + {b} = {d_c} * x + {c}"
+                rhs = c - b
+                cot = f"sottrai {a} {d_c} = {diff_a} ; sottrai {c} {b} = {rhs} ; dividi {rhs} {diff_a}"
+            else:
+                prompt = f"risolvi {a} * x + {b} = {d_c} * x - {-c}"
+                rhs = c - b
+                cot = f"sottrai {a} {d_c} = {diff_a} ; sottrai {c} {b} = {rhs} ; dividi {rhs} {diff_a}"
+            ans = str(x_v)
+        elif shape == "parens":
+            # `a * ( x +- b ) = c`
+            a = rng.randint(2, 9)
+            b = rng.randint(1, 15)
+            x_v = rng.randint(1, 20)
+            if rng.random() < 0.5:
+                c = a * (x_v + b)
+                prompt = f"risolvi {a} * ( x + {b} ) = {c}"
+                q = c // a
+                cot = f"dividi {c} {a} = {q} ; sottrai {q} {b} = {x_v}"
+            else:
+                c = a * (x_v - b)
+                prompt = f"risolvi {a} * ( x - {b} ) = {c}"
+                q = x_v - b
+                cot = f"dividi {c} {a} = {q} ; somma {q} {b} = {x_v}"
+            ans = str(x_v)
         else:
             a = rng.randint(2, 12)
             b = rng.randint(1, 50)
@@ -403,7 +514,7 @@ def sample_v10_math_example(
                 cot = f"somma {c} {b} = {rhs} ; dividi {rhs} {a}"
 
     elif t == "risolvi2":
-        shape = rng.choice(["pure", "factored", "no_real"])
+        shape = rng.choice(["pure", "factored_pos", "factored_neg", "zero_root", "no_real"])
         if shape == "pure":
             r = rng.randint(1, 25)
             sq = r * r
@@ -415,6 +526,22 @@ def sample_v10_math_example(
             prompt = f"risolvi2 x ^ 2 = -{k}"
             cot = f"delta -{k} < 0"
             ans = "nessuna"
+        elif shape == "zero_root":
+            b = rng.randint(1, 20)
+            prompt = f"risolvi2 x ^ 2 - {b} * x = 0"
+            cot = f"x * ( x - {b} ) = 0"
+            ans = f"0 , {b}"
+        elif shape == "factored_neg":
+            r1 = rng.randint(1, 12)
+            r2 = rng.randint(1, 12)
+            lo_r, hi_r = sorted((-r1, -r2))
+            s = r1 + r2
+            p = r1 * r2
+            disc = s * s - 4 * p
+            sd = math.isqrt(disc)
+            prompt = f"risolvi2 x ^ 2 + {s} * x + {p} = 0"
+            cot = f"delta {s * s} - {4 * p} = {disc} ; radice {disc} = {sd}"
+            ans = f"{lo_r}" if lo_r == hi_r else f"{lo_r} , {hi_r}"
         else:
             r1 = rng.randint(1, 14)
             r2 = rng.randint(1, 14)
@@ -431,10 +558,19 @@ def sample_v10_math_example(
         a = rng.randint(1, 15)
         b = rng.randint(1, 20)
         c = rng.randint(1, 30)
-        if rng.random() < 0.75:
+        d_shape = rng.choice(["q_plus", "q_minus", "cubic", "linear"])
+        if d_shape == "q_plus":
             prompt = f"deriva {a} * x ^ 2 + {b} * x + {c}"
             cot = f"{a} * 2 = {2 * a} ; {b} * 1 = {b}"
             ans = f"{2 * a} * x + {b}"
+        elif d_shape == "q_minus":
+            prompt = f"deriva {a} * x ^ 2 - {b} * x + {c}"
+            cot = f"{a} * 2 = {2 * a} ; -{b} * 1 = -{b}"
+            ans = f"{2 * a} * x - {b}"
+        elif d_shape == "linear":
+            prompt = f"deriva {a} * x + {c}"
+            cot = f"{a} * 1 = {a}"
+            ans = str(a)
         else:
             prompt = f"deriva {a} * x ^ 3 + {b} * x ^ 2 + {c}"
             cot = f"{a} * 3 = {3 * a} ; {b} * 2 = {2 * b}"
@@ -622,9 +758,30 @@ def corrupt_ids_hard_negative(seq_ids: list[int], pfx_len: int, rng: random.Rand
         out[idx] = flips[out[idx]]
         return out
 
-    # 2. Mutate one digit in the final answer by a non-zero offset (hard single-digit negative!)
+    # 2. Realistic neural hard negatives on numeric final answers:
+    #    - 50% off-by-1 carry error on a digit (`(d ± 1) % 10`),
+    #    - 25% sign flip (`-` inserted or removed before answer),
+    #    - 25% dropped interior digit (when >= 3 digits) or arbitrary digit mutation!
     dig_idxs = [i for i in span if 0 <= out[i] <= 9]
     if dig_idxs:
+        r_kind = rng.random()
+        if r_kind < 0.50:
+            idx = rng.choice(dig_idxs)
+            step = rng.choice([-1, 1])
+            out[idx] = (out[idx] + step) % 10
+            return out
+        if r_kind < 0.75:
+            _id_minus = TOKEN_TO_ID_V10["-"]
+            if out[ans_start] == _id_minus:
+                del out[ans_start]
+                return out
+            elif out[dig_idxs[0]] != 0 or len(dig_idxs) > 1:
+                out.insert(ans_start, _id_minus)
+                return out
+        if len(dig_idxs) >= 3 and rng.random() < 0.5:
+            # Drop a middle digit (classic neural slip on 6-8 digit numbers!)
+            del out[dig_idxs[len(dig_idxs) // 2]]
+            return out
         idx = rng.choice(dig_idxs)
         out[idx] = (out[idx] + rng.randint(1, 9)) % 10
         return out
