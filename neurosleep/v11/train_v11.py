@@ -40,6 +40,7 @@ from neurosleep.v11.mathnet_v11 import (
     encode_example_v11,
     encode_prompt_v11,
 )
+from neurosleep.v11.relational_compiler_v11 import sample_negated_instruction_pair
 from neurosleep.v11.tokenizer_v11 import ASSISTANT_ID, END_ID, PAD_ID, ItalianTokenizerV11
 
 
@@ -73,6 +74,7 @@ def train_brain_pretrain_v11(
     save_every: int = 1000,
     eval_every: int = 1000,
     log_every: int = 100,
+    anneal_frac: float = 0.20,
     resume: Path | None = None,
     seed: int = 11,
     device: str | None = None,
@@ -86,8 +88,12 @@ def train_brain_pretrain_v11(
     tok = ItalianTokenizerV11.load(data_dir / "tokenizer_v11.json")
     tr_mm = np.memmap(data_dir / "pretrain_train.bin", dtype=np.uint16, mode="r")
     va_mm = np.memmap(data_dir / "pretrain_val.bin", dtype=np.uint16, mode="r")
+    hq_path = data_dir / "pretrain_hq_anneal.bin"
+    hq_mm = np.memmap(hq_path, dtype=np.uint16, mode="r") if hq_path.exists() else None
     n_tr = len(tr_mm)
     n_va = len(va_mm)
+    n_hq = len(hq_mm) if hq_mm is not None else 0
+    anneal_start_step = int(steps * (1.0 - max(0.0, min(0.5, anneal_frac)))) if hq_mm is not None else steps + 1
 
     cfg = BrainConfigV11(vocab_size=tok.vocab_size, use_checkpoint=use_cuda)
     start_step = 0
@@ -148,6 +154,12 @@ def train_brain_pretrain_v11(
         for g in opt.param_groups:
             g["lr"] = cur_lr
 
+        # Concept-Native JEPA warmup: ramp JEPA & Bridge weights smoothly after initial Encoder grounding!
+        jepa_ramp = min(1.0, step / max(1, int(steps * 0.10)))
+        cur_jepa_w = 0.05 + 0.30 * jepa_ramp
+        cur_bridge_w = 0.22 * jepa_ramp
+        in_anneal = (hq_mm is not None) and (step >= anneal_start_step)
+
         opt.zero_grad(set_to_none=True)
         lm_acc = 0.0
         jepa_acc = 0.0
@@ -155,9 +167,16 @@ def train_brain_pretrain_v11(
         run_bridge = (step % 2 == 0)
 
         for _ in range(grad_accum):
-            xb = _sample_batch(tr_mm, n_tr, micro_batch)
+            if in_anneal and hq_mm is not None:
+                # High-IQ Cooldown (80% High-IQ Edu/Wiki/Dialogue/STEM/Cross-Fact + 20% broad replay!)
+                xb = _sample_batch(hq_mm, n_hq, micro_batch) if rng.random() < 0.80 else _sample_batch(tr_mm, n_tr, micro_batch)
+            else:
+                xb = _sample_batch(tr_mm, n_tr, micro_batch)
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_cuda):
-                loss, m = model.forward_pretrain(xb, ema_enc=ema_enc, run_bridge_jepa=run_bridge)
+                loss, m = model.forward_pretrain(
+                    xb, ema_enc=ema_enc, run_bridge_jepa=run_bridge,
+                    jepa_weight=cur_jepa_w, bridge_weight=cur_bridge_w, vicreg_weight=0.04,
+                )
                 loss = loss / grad_accum
             loss.backward()
             lm_acc += m["lm"] / grad_accum
@@ -236,6 +255,8 @@ def train_brain_sft_v11(
             g["lr"] = cur_lr
         opt.zero_grad(set_to_none=True)
         lm_acc, ep_acc = 0.0, 0.0
+        # Coconut Latent Thought Unrolling Curriculum: 1 -> 2 -> 3 continuous thoughts as SFT progresses!
+        cur_think = 1 if step <= steps // 4 else (2 if step <= (3 * steps) // 4 else 3)
 
         for _ in range(grad_accum):
             batch = [rows[rng.randrange(len(rows))] for _ in range(micro_batch)]
@@ -245,11 +266,20 @@ def train_brain_sft_v11(
             p_t = _pad_seqs(p_seqs, PAD_ID, dev)
             t_t = _pad_seqs(t_seqs, PAD_ID, dev)
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_cuda):
-                loss, m = model.forward_sft(p_t, t_t, epistemic_targets=ep_tgts)
+                loss, m = model.forward_sft(p_t, t_t, epistemic_targets=ep_tgts, n_think=cur_think)
                 loss = loss / grad_accum
             loss.backward()
             lm_acc += m["sft_lm"] / grad_accum
             ep_acc += m.get("ep_acc", 0.0) / grad_accum
+
+        # Every 5th step: Contrastive Polarity Margin Loss in continuous thought space (`risolvi X` vs `non risolvere X`)!
+        if step % 5 == 0:
+            pairs = [sample_negated_instruction_pair(rng) for _ in range(min(4, micro_batch))]
+            pos_t = _pad_seqs([tok.encode(f"<USER> {p.prompt} <ASSISTANT>", add_bos=True)[:128] for p, _ in pairs], PAD_ID, dev)
+            neg_t = _pad_seqs([tok.encode(f"<USER> {n.prompt} <ASSISTANT>", add_bos=True)[:128] for _, n in pairs], PAD_ID, dev)
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_cuda):
+                pol_loss, _ = model.contrastive_polarity_loss(pos_t, neg_t, margin=0.30)
+                (0.20 * pol_loss).backward()
 
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()

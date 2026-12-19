@@ -65,7 +65,22 @@ def test_brain_v11_token_free_purity_and_strict_causality() -> None:
     max_diff_past = float((lg1[0, :12] - lg2[0, :12]).abs().max().item())
     assert max_diff_past < 1e-5, f"FUTURE LEAKAGE DETECTED! max_diff={max_diff_past}"
 
-    # 3. End-to-end gradient flow into Encoder, Core (Relational + WorldMemory), and Decoder!
+    # 3. Local-Window Anti-Shortcut Proof: with fixed mem_states, token 0 MUST NOT leak past `dec_local_window`!
+    cfg_lw = BrainConfigV11(
+        vocab_size=256, width=64, concept_dim=48, heads=4,
+        chunk_size=4, slots_per_chunk=2, enc_layers=1, core_layers=1, dec_layers=1, dec_local_window=8,
+    )
+    m_lw = RelationalBrainV11(cfg_lw).eval()
+    xa = torch.randint(16, 250, (1, 20))
+    xb = xa.clone()
+    xb[0, 0] = (int(xa[0, 0]) + 17) % 200 + 16
+    zero_mem = torch.zeros(1, 5, 64)
+    with torch.no_grad():
+        lga = m_lw.decoder(xa, zero_mem)
+        lgb = m_lw.decoder(xb, zero_mem)
+    assert float((lga[0, 19] - lgb[0, 19]).abs().max().item()) < 1e-5, "Local-Window Decoder shortcut leaked!"
+
+    # 4. End-to-end gradient flow into Encoder, Core (Multi-Horizon JEPA, VICReg, Relational, WorldMemory), and Decoder!
     model.train()
     ema = model.make_ema_encoder()
     loss, met = model.forward_pretrain(x1, ema_enc=ema, run_bridge_jepa=True)
@@ -73,7 +88,12 @@ def test_brain_v11_token_free_purity_and_strict_causality() -> None:
     assert model.core.world_memory.write_val.weight.grad is not None
     assert model.core.blocks[0].rel_layer.rel_basis.grad is not None
     assert model.encoder.chunk_queries.grad is not None
+    assert "vicreg" in met and "jepa_cos" in met and "jepa3_cos" in met
     assert met["lm"] > 0.0
+
+    # 5. Contrastive Polarity Loss in Token-Free Core space!
+    pol_loss, pol_cos = model.contrastive_polarity_loss(x1[:, :12], x2[:, :12], margin=0.30)
+    assert torch.isfinite(pol_loss) and -1.01 <= pol_cos <= 1.01
 
 
 def test_mathnet_v11_dense_55_tasks_and_vocab() -> None:

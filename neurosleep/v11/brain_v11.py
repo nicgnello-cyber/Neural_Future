@@ -122,9 +122,13 @@ class FlashSelfAttentionV11(nn.Module):
             if "k" in kv_cache:
                 k = torch.cat((kv_cache["k"], k), dim=2)
                 v = torch.cat((kv_cache["v"], v), dim=2)
+            # Enforce strict Local-Window bound in KV-cache too (O(W_local) memory & prevents token shortcut!)
+            if "max_window" in kv_cache and k.size(2) > int(kv_cache["max_window"]):
+                w_max = int(kv_cache["max_window"])
+                k = k[:, :, -w_max:, :]
+                v = v[:, :, -w_max:, :]
             kv_cache["k"] = k
             kv_cache["v"] = v
-            # Single-token step sees full cached history with no causal mask needed
             use_causal = is_causal and (T > 1) and (attn_mask is None)
         else:
             use_causal = is_causal and (attn_mask is None)
@@ -195,6 +199,8 @@ class BrainConfigV11:
     n_world_slots: int = 32          # Chunk-level Entity-Relation-Value Working Memory
     n_think_chunks: int = 2          # Continuous latent thought chunks appended before Decoder speaks!
     dec_layers: int = 6
+    dec_local_window: int = 24       # Local-Window Decoder self-attn (forces long-range reasoning into Token-Free Core!)
+    jepa_horizons: int = 3           # Multi-Horizon Concept JEPA: predict chunks m+1, m+2, m+3 (6, 12, 18 tokens ahead!)
     max_seq_len: int = 1024
     dropout: float = 0.0
     use_checkpoint: bool = False     # Enable gradient checkpointing during 4 GB VRAM training!
@@ -247,8 +253,9 @@ class DynamicChunkEncoderV11(nn.Module):
         self.pool_norm = RMSNormV11(W)
         self.concept_proj = nn.Sequential(nn.Linear(W, W, bias=False), nn.SiLU(), nn.Linear(W, D, bias=False))
 
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, x: torch.Tensor, return_raw: bool = False) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Encode token IDs `(B, T)` -> `(concepts_unit (B, M, K, D), chunk_valid_mask (B, M))`.
+        When `return_raw=True`, also returns pre-normalized `c_raw` for VICReg anti-collapse regularization.
         Each chunk of `C=chunk_size` tokens is encoded locally with zero cross-chunk future peeking!
         """
         B, T = x.shape
@@ -298,7 +305,27 @@ class DynamicChunkEncoderV11(nn.Module):
 
         c_raw = self.concept_proj(pooled)  # (BM, K, D)
         c_unit = F.normalize(c_raw.float(), dim=-1).to(h.dtype).view(B, M, K, self.cfg.concept_dim)
+        if return_raw:
+            return c_unit, chunk_valid, c_raw.float().view(B, M, K, self.cfg.concept_dim)
         return c_unit, chunk_valid
+
+
+def vicreg_concept_loss(c_raw: torch.Tensor, chunk_valid: torch.Tensor | None = None, eps: float = 1e-4) -> torch.Tensor:
+    """VICReg Variance + Covariance anti-collapse regularization on continuous concepts `(B, M, K, D)`!"""
+    B, M, K, D = c_raw.shape
+    flat = c_raw.reshape(B * M * K, D)
+    if chunk_valid is not None:
+        m = chunk_valid.unsqueeze(-1).expand(B, M, K).reshape(-1)
+        flat = flat[m]
+    if flat.size(0) < 4:
+        return torch.zeros((), device=c_raw.device)
+    flat = flat - flat.mean(dim=0, keepdim=True)
+    std = torch.sqrt(flat.var(dim=0, unbiased=False) + eps)
+    var_loss = F.relu(1.0 - std).mean()
+    cov = (flat.T @ flat) / max(1, flat.size(0) - 1)
+    off_diag = cov - torch.diag(torch.diag(cov))
+    cov_loss = off_diag.pow(2).sum() / D
+    return var_loss + 0.04 * cov_loss
 
 
 # ---------------------------------------------------------------------------
@@ -501,8 +528,12 @@ class RelationalConceptCoreV11(nn.Module):
         ])
         self.norm = RMSNormV11(W)
 
-        # Continuous JEPA & Epistemic Decision Heads (ZERO tokens!)
-        self.next_chunk_head = nn.Sequential(nn.Linear(W, W, bias=False), nn.SiLU(), nn.Linear(W, K * D, bias=False))
+        # Continuous Multi-Horizon JEPA (k=1..jepa_horizons), Bridge-JEPA & Epistemic Decision Heads (ZERO tokens!)
+        self.jepa_horizons = max(1, int(cfg.jepa_horizons))
+        self.horizon_heads = nn.ModuleList([
+            nn.Sequential(nn.Linear(W, W, bias=False), nn.SiLU(), nn.Linear(W, K * D, bias=False))
+            for _ in range(self.jepa_horizons)
+        ])
         self.bridge_head = nn.Sequential(nn.Linear(W, W, bias=False), nn.SiLU(), nn.Linear(W, K * D, bias=False))
         self.epistemic_head = nn.Sequential(nn.Linear(W, W // 2), nn.SiLU(), nn.Linear(W // 2, 1))
 
@@ -549,8 +580,8 @@ class RelationalConceptCoreV11(nn.Module):
                     h = blk(h, cos, sin, attn_mask=attn_mask, is_causal=causal and (attn_mask is None))
         return self.norm(h)
 
-    def predict_next_concepts(self, h_states: torch.Tensor) -> torch.Tensor:
-        raw = self.next_chunk_head(h_states.float())
+    def predict_next_concepts(self, h_states: torch.Tensor, horizon_idx: int = 0) -> torch.Tensor:
+        raw = self.horizon_heads[min(horizon_idx, len(self.horizon_heads) - 1)](h_states.float())
         return F.normalize(raw.view(*h_states.shape[:-1], self.slots_per_chunk, self.concept_dim), dim=-1)
 
     def predict_bridge_concepts(self, h_states: torch.Tensor) -> torch.Tensor:
@@ -661,17 +692,23 @@ class _DecoderBlockV11(nn.Module):
         mem: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
+        self_mask: torch.Tensor | None = None,
         cross_mask: torch.Tensor | None = None,
         kv_cache: dict[str, torch.Tensor] | None = None,
         pos_offset: int = 0,
     ) -> torch.Tensor:
-        x = x + self.self_attn(self.n1(x), cos, sin, is_causal=True, kv_cache=kv_cache, pos_offset=pos_offset)
+        x = x + self.self_attn(self.n1(x), cos, sin, attn_mask=self_mask, is_causal=(self_mask is None), kv_cache=kv_cache, pos_offset=pos_offset)
         x = x + self.cross_attn(self.n_cross(x), mem, cross_mask=cross_mask, kv_cache=kv_cache)
         return x + self.ffn(self.n2(x))
 
 
 class CrossAttendingDecoderV11(nn.Module):
-    """Causal Flash-SDPA Decoder cross-attending to full continuous relational thoughts & memory."""
+    """Local-Window Causal Flash-SDPA Decoder cross-attending to full continuous relational thoughts & memory!
+
+    Because self-attention is strictly restricted to a local sliding window (`dec_local_window=24` tokens),
+    the Decoder has fluent local Italian grammar while being PHYSICALLY FORCED to read all long-range
+    facts, entity bindings, relations, and user instructions from the 100% Token-Free Relational Core!
+    """
 
     def __init__(self, cfg: BrainConfigV11, shared_tok_emb: nn.Embedding):
         super().__init__()
@@ -681,6 +718,14 @@ class CrossAttendingDecoderV11(nn.Module):
         self.blocks = nn.ModuleList([_DecoderBlockV11(W, cfg.heads, cfg.dropout) for _ in range(cfg.dec_layers)])
         self.norm = RMSNormV11(W)
         # Weight-tied output head via `F.linear(h, self.tok_emb.weight)`!
+
+    def _build_local_window_mask(self, T: int, device: torch.device) -> torch.Tensor | None:
+        w = int(self.cfg.dec_local_window)
+        if w <= 0 or T <= 1:
+            return None
+        pos = torch.arange(T, device=device)
+        diff = pos[:, None] - pos[None, :]  # (T, T)
+        return ((diff >= 0) & (diff < w))[None, None, :, :]  # (1, 1, T, T) boolean!
 
     def forward(
         self,
@@ -694,12 +739,13 @@ class CrossAttendingDecoderV11(nn.Module):
         h = self.tok_emb(x_ids)
         hd = self.cfg.width // self.cfg.heads
         cos, sin = _rope_cos_sin(pos_offset + T, hd, x_ids.device, h.dtype)
+        self_mask = self._build_local_window_mask(T, x_ids.device) if (kv_caches is None or T > 1) else None
         for i, blk in enumerate(self.blocks):
             cache_i = kv_caches[i] if kv_caches is not None else None
             if self.cfg.use_checkpoint and self.training and cache_i is None:
-                h = grad_checkpoint(blk, h, mem_states, cos, sin, cross_mask, None, pos_offset, use_reentrant=False)
+                h = grad_checkpoint(blk, h, mem_states, cos, sin, self_mask, cross_mask, None, pos_offset, use_reentrant=False)
             else:
-                h = blk(h, mem_states, cos, sin, cross_mask=cross_mask, kv_cache=cache_i, pos_offset=pos_offset)
+                h = blk(h, mem_states, cos, sin, self_mask=self_mask, cross_mask=cross_mask, kv_cache=cache_i, pos_offset=pos_offset)
         h = self.norm(h)
         return F.linear(h, self.tok_emb.weight)
 
@@ -751,13 +797,15 @@ class RelationalBrainV11(nn.Module):
         x_seq: torch.Tensor,
         ema_enc: DynamicChunkEncoderV11 | None = None,
         run_bridge_jepa: bool = True,
-        jepa_weight: float = 0.25,
-        bridge_weight: float = 0.20,
+        jepa_weight: float = 0.30,
+        bridge_weight: float = 0.22,
+        vicreg_weight: float = 0.04,
     ) -> tuple[torch.Tensor, dict[str, float]]:
-        """Stage 1 End-to-End Pretraining Forward:
-          1. Strictly Causal Next-Token LM conditioned on Token-Free Relational Core states (ZERO future leak!)
-          2. Next-Chunk JEPA (predicts EMA target concept of chunk `m+1`)
+        """Stage 1 End-to-End Concept-Native Pretraining Forward:
+          1. Local-Window (`W=24`) Decoder LM strictly conditioned on Token-Free Relational Core (ZERO future leak!)
+          2. Multi-Horizon Concept JEPA (`m+1`, `m+2`, `m+3` = 6, 12, 18 tokens ahead in EMA concept space!)
           3. Bridge-JEPA (reconstructs masked interior relational bridges `[Fact A, MASK, Conclusion C]`)
+          4. VICReg anti-collapse on `DynamicChunkEncoderV11` concepts!
         """
         B, T = x_seq.shape
         x_in = x_seq[:, :-1]   # (B, T-1)
@@ -765,7 +813,7 @@ class RelationalBrainV11(nn.Module):
         T_dec = x_in.size(1)
 
         # 1. Encode all chunks of x_in locally (zero cross-chunk future peeking!)
-        c_online, chunk_valid = self.encoder(x_in)  # (B, M, K, D), (B, M)
+        c_online, chunk_valid, c_raw = self.encoder(x_in, return_raw=True)  # (B, M, K, D), (B, M), (B, M, K, D)
         M = c_online.size(1)
 
         # 2. Evolve 100% Token-Free Relational Core causally over chunks
@@ -779,14 +827,20 @@ class RelationalBrainV11(nn.Module):
             mem_states = bos_s
         cross_mask = self._build_strict_causal_cross_mask(T_dec, mem_states.size(1), x_seq.device)
 
-        # 4. Context-Aware Cross-Attending Decoder LM loss (gradients flow end-to-end into Core & Encoder!)
+        # 4. Local-Window Cross-Attending Decoder LM loss (forces long-range gradients into Token-Free Core!)
         logits = self.decoder(x_in, mem_states, cross_mask=cross_mask)
         lm_loss = F.cross_entropy(logits.float().reshape(-1, logits.size(-1)), y_tgt.reshape(-1), ignore_index=PAD_ID)
 
         total = lm_loss
         met: dict[str, float] = {"lm": float(lm_loss.item())}
 
-        # 5. Next-Chunk JEPA + Bridge-JEPA in EMA continuous space
+        # 5. VICReg anti-collapse on continuous concepts
+        if vicreg_weight > 0.0:
+            vr_loss = vicreg_concept_loss(c_raw, chunk_valid=chunk_valid)
+            total = total + vicreg_weight * vr_loss
+            met["vicreg"] = float(vr_loss.item())
+
+        # 6. Multi-Horizon Concept JEPA (k = 1, 2, 3 chunks ahead!) + Bridge-JEPA in EMA continuous space
         with torch.no_grad():
             if ema_enc is not None:
                 c_ema, _ = ema_enc(x_in)
@@ -794,13 +848,24 @@ class RelationalBrainV11(nn.Module):
                 c_ema = c_online.detach()
 
         if M >= 2 and jepa_weight > 0.0:
-            c_pred_next = self.core.predict_next_concepts(h_core[:, :-1, :])  # (B, M-1, K, D)
-            c_tgt_next = c_ema[:, 1:, :, :].float()
-            v_next = chunk_valid[:, 1:].float()
-            cos_next = (c_pred_next * c_tgt_next).sum(dim=-1).mean(dim=-1)
-            jepa_loss = ((1.0 - cos_next) * v_next).sum() / v_next.sum().clamp_min(1.0)
-            total = total + jepa_weight * jepa_loss
-            met["jepa_cos"] = float((cos_next * v_next).sum().item() / v_next.sum().clamp_min(1.0).item())
+            h_weights = (0.55, 0.30, 0.15)
+            jepa_sum = torch.zeros((), device=x_seq.device)
+            w_sum = 0.0
+            for k_idx in range(min(self.core.jepa_horizons, M - 1)):
+                k_step = k_idx + 1
+                c_pred_k = self.core.predict_next_concepts(h_core[:, :-k_step, :], horizon_idx=k_idx)
+                c_tgt_k = c_ema[:, k_step:, :, :].float()
+                v_k = chunk_valid[:, k_step:].float()
+                cos_k = (c_pred_k * c_tgt_k).sum(dim=-1).mean(dim=-1)
+                loss_k = ((1.0 - cos_k) * v_k).sum() / v_k.sum().clamp_min(1.0)
+                wk = h_weights[k_idx] if k_idx < len(h_weights) else 0.10
+                jepa_sum = jepa_sum + wk * loss_k
+                w_sum += wk
+                if k_step == 1:
+                    met["jepa_cos"] = float((cos_k * v_k).sum().item() / v_k.sum().clamp_min(1.0).item())
+                elif k_step == 3:
+                    met["jepa3_cos"] = float((cos_k * v_k).sum().item() / v_k.sum().clamp_min(1.0).item())
+            total = total + jepa_weight * (jepa_sum / max(1e-6, w_sum))
 
         if run_bridge_jepa and M >= 3 and bridge_weight > 0.0:
             b_loss, b_cos = self.core.bridge_jepa_loss(c_online, c_ema, chunk_valid)
@@ -809,6 +874,23 @@ class RelationalBrainV11(nn.Module):
 
         met["total"] = float(total.item())
         return total, met
+
+    def contrastive_polarity_loss(
+        self,
+        pos_prompt_ids: torch.Tensor,
+        neg_prompt_ids: torch.Tensor,
+        margin: float = 0.30,
+    ) -> tuple[torch.Tensor, float]:
+        """Push minimal polarity pairs (`risolvi 2+2` vs `non risolvere 2+2`) apart in the Token-Free Core's thought space!"""
+        c_pos, v_pos = self.encoder(pos_prompt_ids)
+        c_neg, v_neg = self.encoder(neg_prompt_ids)
+        h_pos, _, _ = self.core.think_latent_steps(c_pos, prompt_valid=v_pos, adaptive_loops=False)
+        h_neg, _, _ = self.core.think_latent_steps(c_neg, prompt_valid=v_neg, adaptive_loops=False)
+        z_p = F.normalize(h_pos[:, -1].float(), dim=-1)
+        z_n = F.normalize(h_neg[:, -1].float(), dim=-1)
+        cos = (z_p * z_n).sum(dim=-1)
+        loss = F.relu(cos - margin).mean()
+        return loss, float(cos.mean().item())
 
     def forward_sft(
         self,
@@ -874,7 +956,10 @@ class RelationalBrainV11(nn.Module):
         c_p, v_p = self.encoder(p_t)
         h_mem, ep_prob, loops_used = self.core.think_latent_steps(c_p, prompt_valid=v_p, adaptive_loops=adaptive_loops)
 
-        kv_caches: list[dict[str, torch.Tensor]] = [{} for _ in range(self.cfg.dec_layers)]
+        kv_caches: list[dict[str, torch.Tensor]] = [
+            {"max_window": self.cfg.dec_local_window} if self.cfg.dec_local_window > 0 else {}
+            for _ in range(self.cfg.dec_layers)
+        ]
         cur_id = torch.tensor([[start_tok]], dtype=torch.long, device=device)
         generated: list[int] = []
         in_tool = False
