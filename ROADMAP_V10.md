@@ -138,3 +138,24 @@ python -m neurosleep.v10.train_math_v10 --out runs/v10_mathnet/seed-1_full52 --s
 # Rigenerazione corpus (se aggiungi nuovi PDF in data_raw_it/conoscenza/)
 python -m neurosleep.v10.build_corpus_v10 --out data_v10 --vocab-size 8192
 ```
+
+---
+
+## 5. Bug reali scoperti nei test live in chat (priorità per domani mattina!)
+
+1. **Attrattore `"è un comune italiano della provincia di Ferrara"` in `CONOSCENZA` (`parlami di gesu`, `parlami di narrativa`):**
+   - *Causa:* troppi stub di comuni italiani nei primi `1.200` articoli di `wikimedia/wikipedia` (`20231101.it`).
+   - *Fix:* filtrare `"è un comune italiano"` / `"è una frazione"` in `convert_wikipedia_italian` + insegnare risposta onesta *"Non ho informazioni affidabili su questo argomento"* per entità sconosciute.
+2. **Attrattore `chat_identity` su prompt brevi (`come stai? → sì, parlo e ragiono in stai`, `andiamo a casa? → in casa`):**
+   - *Causa:* i prompt corti di 2–4 parole in `CHAT` sono dominati da `chat_identity` (`542` righe) e `CopyBank v2` copia l'ultima parola dentro il template.
+   - *Fix:* bilanciare `chat_identity` (~`180` righe) e aggiungere dialogo quotidiano breve naturale + non abusare del copy su risposte conversazionali brevi.
+3. **Verbo `"perde"` tradotto come `somma` invece di `sottrai` (`Marco ha 70 monete, ne perde 98917827`) + 8 cifre OOD su `MathNet v10`:**
+   - *Causa:* `BOS_FORMAL` sotto-addestrato in Phase 10.3 (`1.200` step) + `MathNet v10` addestrato a `max_digits=6` (a 8 cifre ha azzeccato 7 cifre su 8!).
+   - *Fix:* **Stage 10.3b** (`BOS_FORMAL` + `world_state` + `arith_prose` + `CHAT`) + **Stage 10.4** (`MathNet v10-Full` 52 famiglie + `max_digits=8..10` su `somma`/`sottrai` + `dividi` esplicito).
+4. **Trappola entità assente (`marco ha 37 monete, anna 79. Quante monete ha mattia?`):**
+   - *Causa:* manca una famiglia esplicita di domande su una terza persona mai nominata nel contesto.
+   - *Fix:* aggiungere `missing_entity_trap` in `math_prose_v10.py` (`RAGIONAMENTO` / `noop_trap` → *"Nel testo non ci sono informazioni su Mattia, non è determinabile."*).
+5. **Rumore su query miste/insulti + matematica (`vaffanculo 1+1` → `PAWS-X domanda: le due frasi...`):**
+   - *Causa:* `PAWS-X` (`domanda: le due frasi hanno lo stesso significato?`) scatta su prompt insoliti classificati `CHAT`/`RAGIONAMENTO`.
+   - *Fix:* isolare meglio i prompt PAWS-X (prefisso esplicito `"Frase 1: ... | Frase 2: ..."`) così non trapelano mai in chat libera!
+
