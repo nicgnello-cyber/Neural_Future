@@ -81,10 +81,10 @@ def test_mathnet_v11_dense_55_tasks_and_vocab() -> None:
     mn = MathNetV11(cfg)
     # 100% DENSE: ZERO SparseMoEFFN anywhere!
     assert not any(isinstance(m, SparseMoEFFN) for m in mn.modules())
-    assert VOCAB_SIZE_V11 == 131
+    assert VOCAB_SIZE_V11 == 133
 
     rng = random.Random(11)
-    assert len(ALL_V11_MATH_TASKS) == 55
+    assert len(ALL_V11_MATH_TASKS) == 60
     for t in ALL_V11_MATH_TASKS:
         ex = sample_math_batch_item_v11(rng, task=t, max_digits=6)
         seq, pfx_len = ex["seq_ids"], ex["pfx_len"]

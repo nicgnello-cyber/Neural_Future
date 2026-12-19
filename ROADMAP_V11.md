@@ -50,13 +50,15 @@ flowchart LR
   - **`repetition_penalty` calibrata** sul testo libero (mai sui tag `<TOOL>`).
 
 ### B. Emisfero B — `MathNet v11` (`~18M` — 100% DENSE, ZERO MoE, ZERO Python a inferenza!)
-- **100% Denso (`width=448`, `heads=8`, `enc=2`, `core=2`, `dec=2`, Flash SDPA + ALiBi + Shift-Pointer Bookmark + Adaptive Universal Loops `2 → 4`)**.
-- **55+ Famiglie Unificate** (tutte le 52 di `v7+v10` **PIÙ** le 4 nuove capacità emerse dal red-teaming):
-  - **#53 `identita` / `impossibile` in `risolvi` & `risolvi2`:** `x^2 = x^2 → identita`, `2*x+1 = 2*x+1 → identita`, `x = x + 1 → nessuna`, `2*x^2 = x^2 + 9 → -3 , 3`.
-  - **#54 `calcola` esteso a potenze `^` e divisioni frazionarie ridotte:** `2 ^ 4 / 9 ^ 2 → 16 / 81`, `(3 + 5) * 2 ^ 3 → 64`, `55 * 32 - 32 → 1728`.
-  - **#55 `decimale` unificato e ad alta precisione:** addizione/sottrazione/moltiplicazione/divisione decimale esatta (`3.2 * 2 → 6.4`), con virgola italiana `,` normalizzata a `.`.
-  - **#56 `prosa_multi_step` / composizione agentica:** sequenze `TOOL → OBS → TOOL` per scomporre calcoli complessi.
-- **Math-JEPA (Latent-Step + Algebraic-Equivalence) + Verifier post-`|` + GRPO RL completo su tutte le 55+ famiglie** (target **`95%+`**!).
+- **100% Denso (`width=448`, `heads=8`, `enc=2`, `core=2`, `dec=2`, Flash SDPA + ALiBi + Shift-Pointer Bookmark + Adaptive Universal Loops `2 → 4`, `VOCAB_SIZE_V11 = 133` con `identita`, `<=`, `>=` atomici!)**.
+- **60 Famiglie Unificate** (tutte le 52 di `v7+v10` **PIÙ** 8 nuovi generatori compositivi di frontiera):
+  - **#53 `identita_eq`:** identità algebriche (`x^2 = x^2 → identita`, `3*(x+2) = 3*x+6 → identita`) ed equazioni impossibili (`x = x+1 → nessuna`, `x^2 = -9 → nessuna`).
+  - **#54 `calcola_potenze_frazioni` & #55 `calcola_ast`:** compilatore ricorsivo **AST** (profondità `2..3`) con `+ - * / ^ ( )` e frazioni irriducibili (`2^4 / 9^2 → 16 / 81`, `55*32-32 → 1728`).
+  - **#56 `risolvi_avanzato` & #57 `risolvi2_bilaterale`:** equazioni lineari con parentesi su entrambi i lati + quadratiche bilaterali (`a*x^2+b*x+c = d*x^2+e*x+f`) e radici razionali/negative.
+  - **#58 `disequazione_avanzata`:** disequazioni bilaterali con cambio verso su coefficienti negativi (`-3*x + 4 > 19 → x < -5`) e `<=`/`>=`.
+  - **#59 `decimale_avanzato`:** `+ - * /` decimali esatti fino a 3 cifre decimali, risultati negativi e trappole di riporto (`99.95 + 0.08 = 100.03`, `3.2 * 2 = 6.4`).
+  - **#60 `sequenza_cot`:** CoT algoritmico esplicito su differenze 1°/2° ordine, rapporti geometrici e Fibonacci!
+- **Math-JEPA (Latent-Step + Algebraic-Equivalence incl. decimali e disequazioni invertite) + Verifier post-`|` + GRPO RL completo su tutte e 60 le famiglie** (target **`95%+`**!).
 
 ---
 
@@ -79,7 +81,7 @@ flowchart LR
 
 | Stage | Obiettivo | Hardware / Tempo Stimato | Metriche Target |
 |---|---|---|---|
-| **11.0** | **Architettura `v11` + Compilatore Relazionale + Download/Filtro/Tokenizzazione `410M+` token (`data_v11/`)** | `[x]` Completato (`24m`) | **`410,13M`** train + **`4,00M`** val token (`820,26 MB` `uint16` memmap, `16.384` Rust BPE cifre atomiche): `125,45M` Wiki IT (`48.005` voci ricche zero-stub), `3,09M` Cross-Fact (`7.287` coppie/catene), `16,10M` Relazionale+QA (`150.000` SFT train / `2.500` test), `269,48M` FineWeb-2 Edu (`392.960` doc). **`5/5` pytest PASSED**, `Brain v11` (`69,48M`) misurato a **`2,04 GB` VRAM picco** (`bs=8, seq=512`, `4.176 tok/s`)! |
+| **11.0** | **Architettura `v11` + Generatore AST 60-Task + Corpus Italiano `1,06 MILIARDI` di token (`data_v11/`)** | `[x]` Completato (`1h02m` tot) | **`1.050,04M`** train + **`10,00M`** val token (**`1,06 MILIARDI`** totali, `2,12 GB` `uint16` memmap, `16.384` Rust BPE cifre atomiche, cache pulita!): **`660,20M`** FineWeb-2 Edu (`952.320` doc), **`365,55M`** Wikipedia IT (`168.005` articoli ricchi zero-stub!), **`28,03M`** Relazionale+Math Multi-Step (`330.000` SFT train / `3.500` test disgiunto), **`6,27M`** Cross-Fact (`15.248` catene `<FACT>...<REL>`). **`5/5` pytest PASSED**, `Brain v11` (`69,48M`) misurato a **`2,04 GB` VRAM picco**! |
 | **11.1-M** | **`MathNet v11` (18M, 100% DENSE, 55+ famiglie + identità/impossibili/potenze-frazioni/decimali) SFT + GRPO RL** | RTX 3050 (`~1.5–2h`) | **`>= 94–95%`** medio sulle 55+ famiglie fino a 8 cifre, `AUROC >= 0.94`, `2^4/9^2 = 16/81`, `x^2=x^2 = identita`, `3.2*2 = 6.4`, `55*32-32 = 1728` |
 | **11.1-B** | **Stage 1 — Pretraining `RelationalBrain v11` (`52M`) su `400M+` token italiani alta qualità + `Bridge-JEPA` (End-to-End!)** | RTX 3050 BF16 + Flash SDPA + GradCheckpointing (`~7–8h`, ideale notturno `/goal`, checkpoint ogni 30 min!) | Perplexity italiano fluido `< 18–22`, `Bridge-JEPA cos > 0.85`, conoscenza reale (*Roma è nel Lazio, in Italia*), zero pappagallo! |
 | **11.2-B** | **Stage 2 — Latent Reasoning, `RelationalWorldMemory`, Multi-Tool `MathNet v11` & Pragmatica Relazionale** | RTX 3050 (`~1.5–2h`) | `HUMAN_OOD >= 85%`, `world_state >= 90%`, `Marco=3 / Matteo=2` risolto, `due meno due → 0`, `entrambi 5 → 10`, `non risolvere 2+2 → rispettato!` |

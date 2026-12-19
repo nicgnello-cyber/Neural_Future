@@ -489,11 +489,210 @@ def build_v11_corpus(
     return manifest
 
 
+def expand_v11_corpus(
+    out_dir: Path,
+    cache_dir: Path,
+    target_total_tokens: int = 1_050_000_000,
+    wiki_extra_tokens: int = 240_000_000,
+    relational_sft_count: int = 250_000,
+    wiki_start_shard: int = 1,
+    fw_start_shard: int = 1,
+    cleanup_parquet_cache: bool = True,
+    seed: int = 111,
+) -> dict[str, Any]:
+    """Expand an existing `data_v11/` corpus (`410M` -> `1.05B+` tokens!) reusing `tokenizer_v11.json`
+    and streaming ONLY untouched Wikipedia IT (`1..9`) & FineWeb-2 (`1..N`) shards with zero re-download!
+    """
+    import shutil
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    t0 = time.perf_counter()
+    tok = ItalianTokenizerV11.load(out_dir / "tokenizer_v11.json")
+    prev_manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    stats = dict(prev_manifest["stats"])
+    train_bin = out_dir / "pretrain_train.bin"
+    val_bin = out_dir / "pretrain_val.bin"
+    val_target_tokens = 10_000_000
+
+    seen_hashes: set[int] = set()
+    wiki_articles: list[tuple[str, str]] = []
+    rng = random.Random(seed)
+
+    def _append_batch(docs: list[str], f_tr, f_val, key: str) -> None:
+        if not docs:
+            return
+        enc_batch = tok.encode_batch(docs)
+        tr_buf: list[int] = []
+        va_buf: list[int] = []
+        for ids in enc_batch:
+            if not ids:
+                continue
+            if stats["val_tokens"] < val_target_tokens and (len(ids) % 97 == 0):
+                va_buf.extend(ids)
+                va_buf.append(END_ID)
+                stats["val_tokens"] += len(ids) + 1
+            else:
+                tr_buf.extend(ids)
+                tr_buf.append(END_ID)
+                stats["train_tokens"] += len(ids) + 1
+            stats[key] = stats.get(key, 0) + len(ids) + 1
+        if tr_buf:
+            np.asarray(tr_buf, dtype=np.uint16).tofile(f_tr)
+        if va_buf:
+            np.asarray(va_buf, dtype=np.uint16).tofile(f_val)
+
+    print(f"[v11 Expand -> 1B+] Starting from {stats['train_tokens']/1e6:.1f}M train tokens -> target {target_total_tokens/1e6:.0f}M!", flush=True)
+
+    with open(train_bin, "ab") as f_tr, open(val_bin, "ab") as f_val:
+        # 1. Stream untouched Wikipedia IT shards 1..9!
+        print(f"[v11 Expand] 1/3 Streaming Wikipedia IT shards {wiki_start_shard}..end (zero stubs!)...", flush=True)
+        wiki_urls = list_hf_parquet_urls("wikimedia/wikipedia", "20231101.it")
+        wiki_added = 0
+        wiki_scanned = 0
+        buf: list[str] = []
+        for idx in range(wiki_start_shard, len(wiki_urls)):
+            if wiki_added >= wiki_extra_tokens or stats["train_tokens"] >= target_total_tokens:
+                break
+            pq_file = download_parquet_file(wiki_urls[idx], cache_dir / "parquet" / f"wiki_{idx:03d}.parquet")
+            for row in iter_parquet_rows(pq_file, ["title", "text"]):
+                wiki_scanned += 1
+                title = str(row.get("title") or "")
+                text = str(row.get("text") or "")
+                if not passes_wiki_quality_filter(title, text, min_chars=1500):
+                    continue
+                cleaned = clean_wiki_article(title, text)
+                h64 = _text_hash64(cleaned)
+                if h64 in seen_hashes:
+                    continue
+                seen_hashes.add(h64)
+                buf.append(cleaned)
+                if len(wiki_articles) < 120_000:
+                    wiki_articles.append((title, cleaned))
+                if len(buf) >= 256:
+                    before = stats["wiki_tokens"]
+                    _append_batch(buf, f_tr, f_val, "wiki_tokens")
+                    wiki_added += stats["wiki_tokens"] - before
+                    buf.clear()
+                    if wiki_added >= wiki_extra_tokens:
+                        break
+            if buf:
+                before = stats["wiki_tokens"]
+                _append_batch(buf, f_tr, f_val, "wiki_tokens")
+                wiki_added += stats["wiki_tokens"] - before
+                buf.clear()
+            if cleanup_parquet_cache and pq_file.exists():
+                pq_file.unlink(missing_ok=True)
+            print(
+                f"  [Wiki shard {idx+1}/{len(wiki_urls)}] kept_new={len(wiki_articles):,} scanned={wiki_scanned:,} "
+                f"wiki_added={wiki_added/1e6:.1f}M total_train={stats['train_tokens']/1e6:.1f}M",
+                flush=True,
+            )
+
+        # 2. Cross-Fact Synthesis on new Wiki articles + Upgraded 250k Relational/Multi-Step Math SFT!
+        print(f"[v11 Expand] 2/3 Building Cross-Fact Synthesis + {relational_sft_count:,} Upgraded Relational/Math SFT...", flush=True)
+        cross_docs = build_cross_fact_pairs(wiki_articles, max_pairs=28_000, seed=seed)
+        for i in range(0, len(cross_docs), 256):
+            _append_batch(cross_docs[i : i + 256], f_tr, f_val, "cross_fact_tokens")
+
+        new_wiki_qa = build_wiki_qa_sft(wiki_articles, max_qa=50_000, seed=seed)
+        rel_train = build_relational_dataset_v11(relational_sft_count, seed=seed, split="train")
+        rel_test = build_relational_dataset_v11(3500, seed=seed + 999, split="test")
+
+        # Merge previous Wiki Q&A + new Wiki Q&A + upgraded 250k Relational/Multi-step Math SFT
+        prev_sft_path = out_dir / "sft_train.jsonl"
+        prev_wiki_qa: list[dict[str, Any]] = []
+        if prev_sft_path.exists():
+            with open(prev_sft_path, encoding="utf-8") as pf:
+                for line in pf:
+                    if line.strip():
+                        r = json.loads(line)
+                        if r.get("family") == "wiki_knowledge_qa":
+                            prev_wiki_qa.append(r)
+        all_sft_train = rel_train + prev_wiki_qa + new_wiki_qa
+        rng.shuffle(all_sft_train)
+        with open(out_dir / "sft_train.jsonl", "w", encoding="utf-8") as sf:
+            for row in all_sft_train:
+                sf.write(json.dumps(row, ensure_ascii=False) + "\n")
+        with open(out_dir / "sft_test.jsonl", "w", encoding="utf-8") as sf:
+            for row in rel_test:
+                sf.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+        # Inject upgraded relational/multi-step math curriculum into pretrain stream too!
+        rel_docs = [f"<USER> {r['prompt']} <ASSISTANT> {r['response']}" for r in rel_train]
+        rng.shuffle(rel_docs)
+        for i in range(0, len(rel_docs), 512):
+            _append_batch(rel_docs[i : i + 512], f_tr, f_val, "relational_tokens")
+        print(
+            f"  [Upgraded SFT+CrossFact] sft_train={len(all_sft_train):,} cross_new={len(cross_docs):,} "
+            f"total_train={stats['train_tokens']/1e6:.1f}M",
+            flush=True,
+        )
+
+        # 3. Stream untouched FineWeb-2 (`ita_Latn`) shards 1, 2, 3... until >= 1.05B train tokens!
+        print(f"[v11 Expand] 3/3 Streaming FineWeb-2 (ita_Latn) shards {fw_start_shard}..N -> {target_total_tokens/1e6:.0f}M...", flush=True)
+        fw_urls = list_hf_parquet_urls("HuggingFaceFW/fineweb-2", "data/ita_Latn/train")
+        fw_kept = 0
+        fw_scanned = 0
+        fw_buf: list[str] = []
+        for idx in range(fw_start_shard, len(fw_urls)):
+            if stats["train_tokens"] >= target_total_tokens:
+                break
+            pq_file = download_parquet_file(fw_urls[idx], cache_dir / "parquet" / f"fw_{idx:03d}.parquet")
+            for row in iter_parquet_rows(pq_file, ["text"]):
+                fw_scanned += 1
+                t = str(row.get("text") or "")
+                if not passes_educational_quality_filter(t, min_chars=450, max_chars=16000):
+                    continue
+                h64 = _text_hash64(t)
+                if h64 in seen_hashes:
+                    continue
+                seen_hashes.add(h64)
+                fw_buf.append(t.strip())
+                fw_kept += 1
+                if len(fw_buf) >= 256:
+                    _append_batch(fw_buf, f_tr, f_val, "fineweb_tokens")
+                    fw_buf.clear()
+                    if stats["train_tokens"] >= target_total_tokens:
+                        break
+            if fw_buf:
+                _append_batch(fw_buf, f_tr, f_val, "fineweb_tokens")
+                fw_buf.clear()
+            if cleanup_parquet_cache and pq_file.exists():
+                pq_file.unlink(missing_ok=True)
+            print(
+                f"  [FineWeb-2 shard {idx+1}/{len(fw_urls)}] kept={fw_kept:,}/{fw_scanned:,} ({100*fw_kept/max(1,fw_scanned):.1f}%) "
+                f"fw_total={stats['fineweb_tokens']/1e6:.1f}M total_train={stats['train_tokens']/1e6:.1f}M",
+                flush=True,
+            )
+
+    if cleanup_parquet_cache and cache_dir.exists():
+        shutil.rmtree(cache_dir, ignore_errors=True)
+
+    elapsed = round(time.perf_counter() - t0, 1)
+    manifest = dict(
+        version="v11-1B",
+        vocab_size=tok.vocab_size,
+        tokenizer_backend=tok.backend,
+        sft_train_count=len(all_sft_train),
+        sft_test_count=len(rel_test),
+        wiki_articles_kept=int(prev_manifest.get("wiki_articles_kept", 0)) + len(wiki_articles),
+        cross_fact_pairs=int(prev_manifest.get("cross_fact_pairs", 0)) + len(cross_docs),
+        stats=stats,
+        train_bin_mb=round(train_bin.stat().st_size / 1e6, 2),
+        val_bin_mb=round(val_bin.stat().st_size / 1e6, 2),
+        expand_seconds=elapsed,
+    )
+    (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(f"[v11 Expand COMPLETE] {stats['train_tokens']/1e6:.2f}M train tokens + {stats['val_tokens']/1e6:.2f}M val tokens ({manifest['train_bin_mb']:.1f} MB) in {elapsed:.0f}s!", flush=True)
+    return manifest
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Build NeuroSleep v11 400M+ High-Quality Italian Corpus")
+    ap = argparse.ArgumentParser(description="Build or Expand NeuroSleep v11 High-Quality Italian Corpus (up to 1B+ tokens!)")
     ap.add_argument("--out", type=Path, default=Path("data_v11"))
     ap.add_argument("--cache", type=Path, default=Path("data_v11_cache"))
     ap.add_argument("--raw-local", type=Path, default=Path("data_raw_it"))
+    ap.add_argument("--expand", action="store_true", help="Expand existing data_v11/ to 1B+ reusing tokenizer & untouched shards!")
     ap.add_argument("--target-tokens", type=int, default=410_000_000)
     ap.add_argument("--wiki-tokens", type=int, default=95_000_000)
     ap.add_argument("--fineweb-tokens", type=int, default=275_000_000)
@@ -502,18 +701,29 @@ def main() -> None:
     ap.add_argument("--keep-cache", action="store_true")
     ap.add_argument("--seed", type=int, default=11)
     args = ap.parse_args()
-    build_v11_corpus(
-        out_dir=args.out,
-        cache_dir=args.cache,
-        target_total_tokens=args.target_tokens,
-        wiki_token_budget=args.wiki_tokens,
-        fineweb_token_budget=args.fineweb_tokens,
-        relational_sft_count=args.relational_sft,
-        vocab_size=args.vocab_size,
-        raw_local_dir=args.raw_local,
-        cleanup_parquet_cache=not args.keep_cache,
-        seed=args.seed,
-    )
+    if args.expand:
+        expand_v11_corpus(
+            out_dir=args.out,
+            cache_dir=args.cache,
+            target_total_tokens=args.target_tokens,
+            wiki_extra_tokens=args.wiki_tokens,
+            relational_sft_count=args.relational_sft,
+            cleanup_parquet_cache=not args.keep_cache,
+            seed=args.seed,
+        )
+    else:
+        build_v11_corpus(
+            out_dir=args.out,
+            cache_dir=args.cache,
+            target_total_tokens=args.target_tokens,
+            wiki_token_budget=args.wiki_tokens,
+            fineweb_token_budget=args.fineweb_tokens,
+            relational_sft_count=args.relational_sft,
+            vocab_size=args.vocab_size,
+            raw_local_dir=args.raw_local,
+            cleanup_parquet_cache=not args.keep_cache,
+            seed=args.seed,
+        )
 
 
 if __name__ == "__main__":

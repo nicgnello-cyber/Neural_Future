@@ -23,12 +23,12 @@ from neurosleep.vocab import END, EQ, PAD, PIPE, SEMI, SEP
 from neurosleep.v10.vocab_v10 import ID_TO_TOKEN_V10
 from neurosleep.v11.brain_v11 import RMSNormV11, SwiGLUFFN
 
-V11_EXTRA_TOKENS: tuple[str, ...] = ("identita",)
+V11_EXTRA_TOKENS: tuple[str, ...] = ("identita", "<=", ">=")
 ID_TO_TOKEN_V11: tuple[str, ...] = ID_TO_TOKEN_V10 + V11_EXTRA_TOKENS
 TOKEN_TO_ID_V11: dict[str, int] = {tok: idx for idx, tok in enumerate(ID_TO_TOKEN_V11)}
 VOCAB_SIZE_V11: int = len(ID_TO_TOKEN_V11)
 
-_SYM_V11_RE = re.compile(r"[0-9]+|[a-zA-Z_][a-zA-Z0-9_]*|[^\s]")
+_SYM_V11_RE = re.compile(r"<=|>=|[0-9]+|[a-zA-Z_][a-zA-Z0-9_]*|[^\s]")
 _DEC_COMMA_RE = re.compile(r"(?<=\d),(?=\d)")
 
 

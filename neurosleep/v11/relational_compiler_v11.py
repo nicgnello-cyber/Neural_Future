@@ -221,6 +221,12 @@ def sample_compositional_math_tool(rng: random.Random, split: str = "train") -> 
         "first_person_ops",
         "multi_step_chain",
         "noop_distractor",
+        "shopping_budget_multi",
+        "distractor_subset_sum",
+        "formal_algebra_prose",
+        "physics_geometry_prose",
+        "percentage_discount",
+        "reversed_diff_prose",
     ])
 
     if mode == "word_numbers":
@@ -359,6 +365,127 @@ def sample_compositional_math_tool(rng: random.Random, split: str = "train") -> 
             f"Alla fine {n1} ha {s2} {item}."
         )
         return RelationalSampleV11("math_multi_step", prompt, resp, answerable=True)
+
+    if mode == "shopping_budget_multi":
+        n1 = rng.choice(names)
+        q1, p1 = rng.randint(2, 9), rng.randint(3, 25)
+        q2, p2 = rng.randint(2, 8), rng.randint(2, 20)
+        c1, c2 = q1 * p1, q2 * p2
+        tot = c1 + c2
+        budget = tot + rng.randint(5, 100)
+        rem = budget - tot
+        prompt = (
+            f"{n1} ha {budget} euro. Compra {q1} quaderni a {p1} euro ciascuno e "
+            f"{q2} penne a {p2} euro ciascuna. Quanto gli rimane?"
+        )
+        resp = (
+            f"<TOOL> moltiplica {q1} {p1} </TOOL><OBS> {c1} </OBS>"
+            f"<TOOL> moltiplica {q2} {p2} </TOOL><OBS> {c2} </OBS>"
+            f"<TOOL> somma {c1} {c2} </TOOL><OBS> {tot} </OBS>"
+            f"<TOOL> sottrai {budget} {tot} </TOOL><OBS> {rem} </OBS> "
+            f"La spesa totale è {tot} euro, quindi a {n1} rimangono {rem} euro."
+        )
+        return RelationalSampleV11("math_shopping_multi", prompt, resp, answerable=True)
+
+    if mode == "distractor_subset_sum":
+        n1, n2, n3 = rng.sample(names, 3)
+        item = rng.choice(items)
+        v1, v2, v3 = rng.randint(2, 60), rng.randint(2, 60), rng.randint(2, 60)
+        age = rng.randint(18, 55)
+        tot = v1 + v2
+        prompt = (
+            f"{n1} (che ha {age} anni) ha {v1} {item}, {n2} ha {v2} {item} e {n3} ha {v3} {item}. "
+            f"Quanti {item} hanno {n1} e {n2} insieme?"
+        )
+        resp = (
+            f"<TOOL> somma {v1} {v2} </TOOL><OBS> {tot} </OBS> "
+            f"{n1} e {n2} hanno insieme {tot} {item} (ignorando i dati su {n3} e l'età)."
+        )
+        return RelationalSampleV11("math_distractor_subset", prompt, resp, answerable=True)
+
+    if mode == "formal_algebra_prose":
+        sub = rng.choice(["ineq", "linear_frac", "deriv_hi", "verify_eq", "quad_eq"])
+        if sub == "ineq":
+            a = rng.randint(2, 8)
+            sol = rng.randint(1, 15)
+            b = rng.randint(1, 20)
+            rhs = a * sol + b
+            op = rng.choice([">", "<", ">=", "<="])
+            prompt = f"Risolvi la disequazione {a}x + {b} {op} {rhs}."
+            resp = f"<TOOL> disequazione {a} * x + {b} {op} {rhs} = </TOOL><OBS> x {op} {sol} </OBS> La soluzione è x {op} {sol}."
+        elif sub == "linear_frac":
+            a = rng.randint(2, 9)
+            c = rng.randint(1, 15)
+            fr = Fraction(c, a)
+            ans = str(fr.numerator) if fr.denominator == 1 else f"{fr.numerator} / {fr.denominator}"
+            prompt = rng.choice([f"{a}*x={c}", f"risolvi {a}x = {c}"])
+            resp = f"<TOOL> risolvi {a} * x = {c} </TOOL><OBS> {ans} </OBS> La soluzione è x = {ans}."
+        elif sub == "deriv_hi":
+            c1, e1 = rng.randint(2, 9), rng.randint(3, 6)
+            c2, e2 = rng.randint(1, 7), rng.randint(2, 5)
+            if e1 == e2:
+                e2 = max(2, e1 - 1)
+            p_str = f"{c1}*x^{e1} - {c2}*x^{e2}" if c2 > 1 else f"{c1}*x^{e1} - x^{e2}"
+            d1 = f"{c1 * e1} * x ^ {e1 - 1}" if e1 - 1 > 1 else f"{c1 * e1} * x"
+            d2 = f"{c2 * e2} * x ^ {e2 - 1}" if e2 - 1 > 1 else f"{c2 * e2} * x"
+            ans = f"{d1} - {d2}"
+            prompt = f"deriva {p_str}"
+            resp = f"<TOOL> deriva {c1} * x ^ {e1} - {c2} * x ^ {e2} </TOOL><OBS> {ans} </OBS> La derivata è {ans}."
+        elif sub == "verify_eq":
+            a, b = rng.randint(2, 40), rng.randint(2, 40)
+            true_v = a + b
+            if rng.random() < 0.6:
+                claimed = true_v + rng.choice([-3, -2, -1, 1, 2, 3, 5])
+                prompt = f"{a} + {b} = {claimed}"
+                resp = f"<TOOL> verifica {a} + {b} = {claimed} </TOOL><OBS> falso , {true_v} </OBS> Falso: {a} + {b} fa {true_v}, non {claimed}."
+            else:
+                prompt = f"{a} + {b} = {true_v}"
+                resp = f"<TOOL> verifica {a} + {b} = {true_v} </TOOL><OBS> vero </OBS> Vero: {a} + {b} fa effettivamente {true_v}."
+        else:
+            r = rng.randint(2, 12)
+            prompt = f"x**2={r * r}"
+            resp = f"<TOOL> risolvi2 x ^ 2 = {r * r} </TOOL><OBS> -{r} , {r} </OBS> Le soluzioni sono x = -{r} e x = {r}."
+        return RelationalSampleV11("math_formal_algebra", prompt, resp, answerable=True)
+
+    if mode == "physics_geometry_prose":
+        if rng.random() < 0.5:
+            v = rng.randint(20, 140)
+            t = rng.randint(2, 12)
+            s = v * t
+            prompt = f"Un treno viaggia a {v} km/h per {t} ore. Quanti chilometri percorre?"
+            resp = f"<TOOL> spazio {v} {t} </TOOL><OBS> {s} </OBS> Percorre {s} chilometri (spazio = velocità × tempo)."
+        else:
+            k = rng.randint(1, 8)
+            a, b, c = 3 * k, 4 * k, 5 * k
+            prompt = f"Un triangolo rettangolo ha cateti di {a} cm e {b} cm. Quanto misura l'ipotenusa?"
+            resp = f"<TOOL> ipotenusa {a} {b} </TOOL><OBS> {c} </OBS> Per il teorema di Pitagora l'ipotenusa misura {c} cm."
+        return RelationalSampleV11("math_physics_geom", prompt, resp, answerable=True)
+
+    if mode == "percentage_discount":
+        pct = rng.choice([10, 20, 25, 50])
+        base = rng.randint(2, 40) * 20
+        disc = (base * pct) // 100
+        final = base - disc
+        prompt = f"Un articolo costa {base} euro e ha uno sconto del {pct}%. Qual è il prezzo finale?"
+        resp = (
+            f"<TOOL> moltiplica {base} {pct} </TOOL><OBS> {base * pct} </OBS>"
+            f"<TOOL> dividi {base * pct} 100 </TOOL><OBS> {disc} </OBS>"
+            f"<TOOL> sottrai {base} {disc} </TOOL><OBS> {final} </OBS> "
+            f"Lo sconto è di {disc} euro, quindi il prezzo finale è {final} euro."
+        )
+        return RelationalSampleV11("math_percentage", prompt, resp, answerable=True)
+
+    if mode == "reversed_diff_prose":
+        lo = rng.randint(10, 400)
+        hi = lo + rng.randint(15, 900)
+        diff = hi - lo
+        prompt = rng.choice([
+            f"Quanto manca da {lo} per arrivare a {hi}?",
+            f"Di quanto supera {hi} il numero {lo}?",
+            f"Qual è la differenza tra {hi} e {lo}?",
+        ])
+        resp = f"<TOOL> sottrai {hi} {lo} </TOOL><OBS> {diff} </OBS> La differenza è {diff}."
+        return RelationalSampleV11("math_reversed_diff", prompt, resp, answerable=True)
 
     # No-op common sense distractor (e.g. "avevo 8783 euro nel portafoglio, poi sono cascato")
     n = rng.randint(20, 99999)
