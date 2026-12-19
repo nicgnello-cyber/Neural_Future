@@ -210,4 +210,27 @@ python -m neurosleep.v10.build_corpus_v10 --out data_v10 --vocab-size 8192
 - Dati reali umani: `gsm8k_it`, `chat_it`, `camoscio_it`, `alpaca_it`, `reading_qa_it` (SQuAD-it), `science_explain_it`, `wiki_it` (pulita dai comuni), `nli_it` (LingNLI), 19 libri locali (`NARRATIVA` al `5%`) + eventuali PDF in `data_raw_it/conoscenza/`.
 - 4 domini strutturali insostituibili: `world_state`, `causal_prose`, `syllogism_prose`, `logic_prose`.
 
+---
+
+## 6. Potenziamento Obbligatorio del Generatore di Dati Artificiali per la Matematica (`v10.1 / Stage 10.4`)
+
+> **Priorità alta:** il generatore attuale (`math_dataset_v10.py` + `math_prose_v10.py`) è ancora troppo ristretto e ripetitivo rispetto al potenziale del modello. Va trasformato in un **generatore robusto, vario e realistico** su due livelli, sempre verificato al 100% dall'oracolo deterministico (solo in generazione/audit, mai a inferenza!):
+
+### A. Generatore Simbolico (`math_dataset_v10.py` — per `MathNet v10-Full` 52+ famiglie)
+- **Scala numerica estesa & edge cases reali:**
+  - `somma` / `sottrai` fino a **8–10 cifre**, con numeri negativi, zeri interni (`10005 - 9998`), riporti/prestiti a cascata (`999999 + 1`, `100000 - 1`) e lunghezze molto diverse (`98917827` e `70`).
+  - `dividi` con divisori 1–3 cifre, quozienti con zeri interni (`40203 / 3 = 13401`), divisioni esatte e con resto, usando CoT di divisione lunga esplicito (`rem / b = qd ; qd * b = prod ; rem - prod = new_rem`).
+  - `moltiplica` con `0`, `1`, negativi, multi-cifra e numeri con zeri interni.
+  - `risolvi`, `risolvi2`, `disequazione`, `sistema`: incognite su **entrambi i lati** (`5*x - 3 = 2*x + 12`), parentesi (`2*(x - 3) = 10`), coefficienti negativi (incluso cambio verso nelle disequazioni!), soluzioni frazionarie/negative, discriminante `< 0` (`nessuna`), `= 0` (radice doppia) e `> 0`.
+  - `calcola` (PEMDAS): espressioni realmente varie a 2–4 livelli di parentesi annidate, segni negativi, potenze e divisioni esatte.
+- **Hard Negatives realistici per il Verificatore interno:**
+  - Oltre a perturbazioni ±1, generare errori **tipici delle reti neurali**: riporto dimenticato, segno sbagliato, errore di precedenza PEMDAS (es. fare `+` prima di `*`), verso non invertito in disequazione negativa, cifra interna del quoziente saltata.
+
+### B. Generatore Prosa Matematica Italiana (`math_prose_v10.py` — per `ConceptBrain` & `BOS_FORMAL`)
+- **Massima varietà linguistica (stop frasi-fotocopia):** decine di formulazioni italiane naturali, colloquiali, scolastiche e compatte (`2+2`, `quanto fa...`, `calcola...`, `se spendo...`, `mi restano...`, `sconto / ricavo / velocità / costo unitario / divisione in parti uguali`).
+- **Ordine invertito degli operandi nella frase:** coprire sistematicamente frasi in cui il secondo operando compare PRIMA del primo (es. *"ho perso 57 euro dal mio patrimonio di 294389"* → `sottrai 294389 57`, mai `somma` né `57 - 294389`!).
+- **Copertura `BOS_FORMAL` su TUTTE e 52 le famiglie** (includendo anche `disequazione`, `sistema`, `decimale`, `frazione`, `espandi`, `semplifica`, insiemi, `tautologia`, `soddisfa`, `sequenza`).
+- **Problemi multi-step `TOOL:/OBS:` realmente composizionali (2–4 step concatenati)** in cui ogni chiamata usa l'output `OBS:` precedente + **numeri distrattori irrilevanti** (es. date, età, numero di stanza) così il modello impara a selezionare solo gli operandi pertinenti.
+
+
 
