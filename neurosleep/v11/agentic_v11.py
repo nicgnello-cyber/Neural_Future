@@ -134,8 +134,9 @@ class AgenticSolverV11:
     def solve(
         self,
         user_text: str,
+        history: list[tuple[str, str]] | None = None,
         max_tool_calls: int = 4,
-        max_new_per_turn: int = 140,
+        max_new_per_turn: int = 180,
         temperature: float = 0.0,
         repetition_penalty: float = 1.15,
         epistemic_abstain_threshold: float = 0.25,
@@ -145,7 +146,17 @@ class AgenticSolverV11:
         if not clean_user:
             return SolveResultV11("", "", 0.0, 0, True)
 
-        running_prompt = f"<USER> {clean_user} <ASSISTANT>"
+        # Build true multi-turn conversation history cleanly within `max_seq_len`!
+        hist_parts: list[str] = []
+        if history:
+            for prev_u, prev_a in history[-8:]:
+                pu = normalize_input_v11(prev_u).strip()
+                pa = normalize_input_v11(prev_a).strip()
+                if pu and pa:
+                    hist_parts.append(f"<USER> {pu} <ASSISTANT> {pa}")
+        prefix_hist = (" ".join(hist_parts) + " ") if hist_parts else ""
+        running_prompt = f"{prefix_hist}<USER> {clean_user} <ASSISTANT>"
+        max_prompt_toks = max(256, int(self.brain.cfg.max_seq_len) - max_new_per_turn - 32)
         tool_traces: list[ToolTraceV11] = []
         raw_parts: list[str] = []
         last_ep = 1.0
@@ -154,6 +165,8 @@ class AgenticSolverV11:
 
         for turn in range(max_tool_calls + 1):
             p_ids = self.tok.encode(running_prompt, add_bos=True, add_end=False)
+            if len(p_ids) > max_prompt_toks:
+                p_ids = [p_ids[0]] + p_ids[-(max_prompt_toks - 1):]
             gen = self.brain.generate_response(
                 p_ids,
                 start_tok=ASSISTANT_ID if turn == 0 else OBS_ID,

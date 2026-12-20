@@ -590,25 +590,57 @@ def sample_natural_dialogue(rng: random.Random) -> RelationalSampleV11:
     return RelationalSampleV11("natural_dialogue", p, r, answerable=True)
 
 
+def sample_multiturn_stateful_conversation(rng: random.Random, split: str = "train") -> RelationalSampleV11:
+    """Multi-turn conversation exercising Gated Delta-Rule (`DeltaNet`/`Titans`) memory overwrite across turns!
+    Prompt contains prior `<USER> ... <ASSISTANT> ...` turns followed by the final user query!
+    """
+    names, items, places = _pools(split)
+    n1, n2 = rng.sample(names, 2)
+    p1, p2, p3 = rng.sample(places, 3)
+    item = rng.choice(items)
+    v1, v2, dv = rng.randint(5, 60), rng.randint(5, 60), rng.randint(2, 25)
+
+    if rng.random() < 0.5:
+        # Location overwrite + orthogonal entity preservation!
+        prompt = (
+            f"{n1} è in {p1} e {n2} è in {p2}. <ASSISTANT> Capito: {n1} in {p1}, {n2} in {p2}. "
+            f"<USER> Adesso {n1} si sposta in {p3}. <ASSISTANT> Aggiornato: ora {n1} è in {p3}. "
+            f"<USER> Dove si trovano ora {n1} e {n2}?"
+        )
+        resp = f"Ora {n1} si trova in {p3} (si è spostato da {p1}), mentre {n2} è rimasto in {p2}."
+    else:
+        # Multi-turn numeric update + tool use!
+        tot = v1 + dv
+        prompt = (
+            f"{n1} ha {v1} {item}, mentre {n2} ne ha {v2}. <ASSISTANT> Annotato: {n1} ha {v1} {item} e {n2} ne ha {v2}. "
+            f"<USER> {n1} trova altri {dv} {item}. Quanti {item} ha ora {n1}?"
+        )
+        resp = f"<TOOL> somma {v1} {dv} </TOOL><OBS> {tot} </OBS> Ora {n1} ha {tot} {item} (mentre {n2} ne ha ancora {v2})."
+    return RelationalSampleV11("multiturn_delta_state", prompt, resp, answerable=True)
+
+
 def build_relational_dataset_v11(n_samples: int, seed: int = 11, split: str = "train") -> list[dict[str, Any]]:
     """Generate a rich, balanced compositional relational dataset (train/test entity-disjoint!)."""
     rng = random.Random(seed + (100000 if split == "test" else 0))
     rows: list[dict[str, Any]] = []
     while len(rows) < n_samples:
         u = rng.random()
-        if u < 0.22:
+        if u < 0.19:
             s = sample_entity_binding(rng, split=split)
             rows.append(dict(family=s.family, prompt=s.prompt, response=s.response, answerable=s.answerable))
-        elif u < 0.36:
+        elif u < 0.30:
+            s = sample_multiturn_stateful_conversation(rng, split=split)
+            rows.append(dict(family=s.family, prompt=s.prompt, response=s.response, answerable=s.answerable))
+        elif u < 0.42:
             s = sample_transitivity_and_order(rng, split=split)
             rows.append(dict(family=s.family, prompt=s.prompt, response=s.response, answerable=s.answerable))
-        elif u < 0.46:
+        elif u < 0.50:
             s = sample_causal_counterfactual(rng)
             rows.append(dict(family=s.family, prompt=s.prompt, response=s.response, answerable=s.answerable))
-        elif u < 0.74:
+        elif u < 0.76:
             s = sample_compositional_math_tool(rng, split=split)
             rows.append(dict(family=s.family, prompt=s.prompt, response=s.response, answerable=s.answerable))
-        elif u < 0.84:
+        elif u < 0.86:
             pos, neg = sample_negated_instruction_pair(rng)
             rows.append(dict(family=pos.family, prompt=pos.prompt, response=pos.response, answerable=pos.answerable))
             if len(rows) < n_samples:

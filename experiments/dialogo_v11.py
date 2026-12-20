@@ -15,20 +15,25 @@ from neurosleep.v11.tokenizer_v11 import ItalianTokenizerV11
 
 def load_solver_v11(data_dir: Path, brain_ckpt: Path, math_ckpt: Path | None, device: str | None = None) -> AgenticSolverV11:
     dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    use_bf16 = dev.startswith("cuda") and torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+    dtype = torch.bfloat16 if use_bf16 else torch.float32
     tok = ItalianTokenizerV11.load(data_dir / "tokenizer_v11.json")
     bc = torch.load(brain_ckpt, map_location="cpu", weights_only=False)
-    brain = RelationalBrainV11(BrainConfigV11(**bc["cfg"])).to(dev).eval()
+    brain = RelationalBrainV11(BrainConfigV11(**bc["cfg"]))
     brain.load_state_dict(bc["model"])
+    brain = brain.to(device=dev, dtype=dtype).eval()
     mn = None
     if math_ckpt and math_ckpt.exists():
         mc = torch.load(math_ckpt, map_location="cpu", weights_only=False)
-        mn = MathNetV11(MathNetV11Config(**mc["cfg"])).to(dev).eval()
+        mn = MathNetV11(MathNetV11Config(**mc["cfg"]))
         mn.load_state_dict(mc["model"])
+        mn = mn.to(device=dev, dtype=dtype).eval()
     return AgenticSolverV11(brain, tok, mathnet=mn, device=dev)
 
 
 def run_cli(solver: AgenticSolverV11) -> None:
-    print("NeuroSleep v11 (Relational Latent-Thought World Model) — scrivi 'esci' per uscire.\n")
+    print("NeuroSleep v11-Pro (Multi-Turn Relational World Model) — scrivi 'reset' per nuova chat, 'esci' per uscire.\n")
+    history: list[tuple[str, str]] = []
     while True:
         try:
             q = input("Tu: ").strip()
@@ -36,9 +41,14 @@ def run_cli(solver: AgenticSolverV11) -> None:
             break
         if not q or q.lower() in ("esci", "quit", "exit"):
             break
-        r = solver.solve(q)
+        if q.lower() == "reset":
+            history.clear()
+            print("[Conversazione azzerata]\n")
+            continue
+        r = solver.solve(q, history=history)
+        history.append((q, r.answer))
         print(f"Risposta: {r.answer}")
-        print(f"  [Brain v11] ep={r.epistemic_prob:.3f} loops={r.brain_loops} abstained={r.abstained}")
+        print(f"  [Brain v11] ep={r.epistemic_prob:.3f} loops={r.brain_loops} abstained={r.abstained} turns={len(history)}")
         for t in r.tool_calls:
             print(f"  [MathNet v11] {t.formal_cmd} -> {t.result} (conf={t.math_conf:.3f}, loops={t.math_loops})")
             if t.work:
@@ -51,8 +61,8 @@ def run_gui(solver: AgenticSolverV11) -> None:
     from tkinter import scrolledtext
 
     root = tk.Tk()
-    root.title("NeuroSleep v11 — Relational Latent-Thought World Model")
-    root.geometry("860x640")
+    root.title("NeuroSleep v11-Pro — Multi-Turn Relational World Model")
+    root.geometry("880x660")
 
     chat = scrolledtext.ScrolledText(root, wrap=tk.WORD, font=("Consolas", 10), state=tk.DISABLED)
     chat.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
@@ -64,6 +74,7 @@ def run_gui(solver: AgenticSolverV11) -> None:
     frm.pack(fill=tk.X, padx=10, pady=(0, 10))
     ent = tk.Entry(frm, font=("Consolas", 11))
     ent.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
+    history: list[tuple[str, str]] = []
 
     def _append(txt: str, tag: str) -> None:
         chat.config(state=tk.NORMAL)
@@ -71,21 +82,28 @@ def run_gui(solver: AgenticSolverV11) -> None:
         chat.see(tk.END)
         chat.config(state=tk.DISABLED)
 
+    def _reset() -> None:
+        history.clear()
+        _append("--- Nuova conversazione ---\n\n", "meta")
+
     def _send(_event=None) -> None:
         q = ent.get().strip()
         if not q:
             return
         ent.delete(0, tk.END)
         _append(f"Tu: {q}\n", "user")
-        r = solver.solve(q)
+        r = solver.solve(q, history=history)
+        history.append((q, r.answer))
         _append(f"Risposta: {r.answer}\n", "bot")
-        _append(f"  [Brain v11 token-free] ep={r.epistemic_prob:.3f} loops={r.brain_loops} abstained={r.abstained}\n", "meta")
+        _append(f"  [Brain v11 token-free] ep={r.epistemic_prob:.3f} loops={r.brain_loops} abstained={r.abstained} turns={len(history)}\n", "meta")
         for t in r.tool_calls:
             _append(f"  [MathNet v11 DENSE] {t.formal_cmd} -> {t.result} (conf={t.math_conf:.3f}, loops={t.math_loops})\n", "meta")
             if t.work:
                 _append(f"    CoT: {t.work}\n", "meta")
         _append("\n", "meta")
 
+    btn_rst = tk.Button(frm, text="Nuova Chat", command=_reset, width=11)
+    btn_rst.pack(side=tk.RIGHT, padx=(6, 0))
     btn = tk.Button(frm, text="Invia", command=_send, width=10)
     btn.pack(side=tk.RIGHT)
     ent.bind("<Return>", _send)

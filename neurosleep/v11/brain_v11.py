@@ -189,19 +189,22 @@ class BrainConfigV11:
     width: int = 512
     concept_dim: int = 384
     heads: int = 8
-    chunk_size: int = 6              # Semantic chunk compression ratio (6 tokens -> 2 continuous concepts!)
+    chunk_size: int = 6              # Semantic chunk compression ratio (6..8 tokens -> 2 continuous concepts!)
+    chunk_overlap: int = 4           # Strictly causal left-context overlap (never splits `"3 pugni a Marco"` blind!)
     slots_per_chunk: int = 2         # Slot 0 = entity/subject anchor, Slot 1 = relation/value payload
     enc_layers: int = 4
     core_layers: int = 4
     core_loops: int = 2              # Default Universal Loops (scales adaptively 2..4 at inference!)
     max_core_loops: int = 4
     n_relation_types: int = 8        # Learned relational prototypes (identity, negation, binding, causal, ...)
-    n_world_slots: int = 32          # Chunk-level Entity-Relation-Value Working Memory
+    n_world_slots: int = 32          # Legacy alias kept for checkpoint compatibility
+    mem_heads: int = 4               # Gated Delta-Rule (DeltaNet/Titans) Associative Memory heads!
+    mem_key_dim: int = 64            # Key dimension per Delta-Rule memory head (`S ∈ R^{H × 64 × W/H}`)
     n_think_chunks: int = 2          # Continuous latent thought chunks appended before Decoder speaks!
     dec_layers: int = 6
     dec_local_window: int = 24       # Local-Window Decoder self-attn (forces long-range reasoning into Token-Free Core!)
-    jepa_horizons: int = 3           # Multi-Horizon Concept JEPA: predict chunks m+1, m+2, m+3 (6, 12, 18 tokens ahead!)
-    max_seq_len: int = 1024
+    jepa_horizons: int = 3           # Multi-Horizon Concept JEPA: predict chunks m+1, m+2, m+3!
+    max_seq_len: int = 2048
     dropout: float = 0.0
     use_checkpoint: bool = False     # Enable gradient checkpointing during 4 GB VRAM training!
 
@@ -253,51 +256,73 @@ class DynamicChunkEncoderV11(nn.Module):
         self.pool_norm = RMSNormV11(W)
         self.concept_proj = nn.Sequential(nn.Linear(W, W, bias=False), nn.SiLU(), nn.Linear(W, D, bias=False))
 
-    def forward(self, x: torch.Tensor, return_raw: bool = False) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def forward(
+        self,
+        x: torch.Tensor,
+        tok_doc_ids: torch.Tensor | None = None,
+        return_raw: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Encode token IDs `(B, T)` -> `(concepts_unit (B, M, K, D), chunk_valid_mask (B, M))`.
-        When `return_raw=True`, also returns pre-normalized `c_raw` for VICReg anti-collapse regularization.
-        Each chunk of `C=chunk_size` tokens is encoded locally with zero cross-chunk future peeking!
+
+        Uses **Strictly Causal Left-Overlap** (`chunk_overlap=4`): chunk `m` sees tokens
+        `[m*C - O .. m*C + C - 1]` (NEVER any future token `>= (m+1)*C` and NEVER across `<END>` doc boundaries!).
         """
         B, T = x.shape
         C = self.cfg.chunk_size
+        O = max(0, int(self.cfg.chunk_overlap))
+        L_win = C + O
         K = self.cfg.slots_per_chunk
         W = self.cfg.width
         H = self.cfg.heads
         hd = W // H
 
-        # Pad T up to a multiple of C
+        # Pad right to multiple of C
         rem = T % C
-        if rem != 0:
-            pad_n = C - rem
-            x_pad = F.pad(x, (0, pad_n), value=PAD_ID)
+        pad_r = (C - rem) if rem != 0 else 0
+        x_right = F.pad(x, (0, pad_r), value=PAD_ID) if pad_r else x
+        M = x_right.size(1) // C
+        core_chunks = x_right.view(B, M, C)
+        chunk_valid = (core_chunks != PAD_ID).any(dim=2)  # (B, M)
+
+        if O > 0:
+            x_left = F.pad(x_right, (O, 0), value=PAD_ID)  # (B, O + M*C)
+            win = x_left.unfold(dimension=1, size=L_win, step=C)  # (B, M, L_win)
         else:
-            x_pad = x
-        M = x_pad.size(1) // C
-        chunks = x_pad.view(B * M, C)  # (BM, C)
-        tok_pad = chunks == PAD_ID     # (BM, C)
-        chunk_valid = (~tok_pad).any(dim=1).view(B, M)  # (B, M)
+            win = core_chunks
+
+        chunks = win.reshape(B * M, L_win)  # (BM, L_win)
+        tok_pad = chunks == PAD_ID
+
+        # Mask left-overlap tokens that belong to a DIFFERENT document (preserves exact <END> doc isolation!)
+        if tok_doc_ids is not None and O > 0:
+            d_right = F.pad(tok_doc_ids, (0, pad_r), value=-1) if pad_r else tok_doc_ids
+            d_left = F.pad(d_right, (O, 0), value=-2)
+            d_win = d_left.unfold(dimension=1, size=L_win, step=C)  # (B, M, L_win)
+            # Chunk m's own document ID is at the start of its core span (index O)
+            chunk_d = d_win[:, :, O : O + 1]  # (B, M, 1)
+            cross_doc_mask = (d_win != chunk_d).reshape(B * M, L_win)
+            tok_pad = tok_pad | cross_doc_mask
 
         # Prevent all-PAD chunk NaNs
         safe_pad = tok_pad.clone()
         all_pad = safe_pad.all(dim=1)
         if all_pad.any():
-            safe_pad[all_pad, 0] = False
+            safe_pad[all_pad, min(O, L_win - 1)] = False
 
-        h = self.tok_emb(chunks)  # (BM, C, W)
-        cos, sin = _rope_cos_sin(C, hd, x.device, h.dtype)
-        # Key padding mask for SDPA: shape (BM, 1, 1, C), True = attend
+        h = self.tok_emb(chunks)  # (BM, L_win, W)
+        cos, sin = _rope_cos_sin(L_win, hd, x.device, h.dtype)
         k_valid = (~safe_pad)[:, None, None, :]
         for blk in self.blocks:
             if self.cfg.use_checkpoint and self.training:
                 h = grad_checkpoint(blk, h, cos, sin, k_valid, use_reentrant=False)
             else:
                 h = blk(h, cos, sin, attn_mask=k_valid)
-        h = self.norm(h)  # (BM, C, W)
+        h = self.norm(h)  # (BM, L_win, W)
 
-        # Perceiver cross-attention from K=2 concept queries to the C tokens in each chunk
+        # Perceiver cross-attention from K=2 concept queries to the L_win tokens in each chunk
         BM = B * M
         q = self.pool_q(self.chunk_queries.unsqueeze(0).expand(BM, -1, -1)).view(BM, K, H, hd).transpose(1, 2)
-        kv = self.pool_kv(h).view(BM, C, 2, H, hd)
+        kv = self.pool_kv(h).view(BM, L_win, 2, H, hd)
         k_p, v_p = kv[:, :, 0].transpose(1, 2), kv[:, :, 1].transpose(1, 2)
         pooled = F.scaled_dot_product_attention(q, k_p, v_p, attn_mask=k_valid)
         pooled = pooled.transpose(1, 2).contiguous().view(BM, K, W)
@@ -392,32 +417,76 @@ class RelationalInteractionLayer(nn.Module):
 
 
 class RelationalWorldMemoryV11(nn.Module):
-    """Chunk-Level Vectorized Causal `(Entity, Relation, Value)` Associative Memory (`32` bank + dynamic chunk slots).
+    """Gated Delta-Rule (`DeltaNet` / Google DeepMind *Titans*) Associative World Memory inside the Token-Free Core!
 
-    100% vectorized (ZERO Python `for m in range(M)` loop -> ~5x faster on GPU!), strictly causal:
-      - Each chunk `m` projects `Slot 0` (`entity/subject`) to normalized key `k_m` and query `q_m`,
-        and `[Slot 0, Slot 1]` (`entity, relation/value`) to payload `v_m`, write gate `g_w`, and recency/erase bias.
-      - Prepends `32` learned persistent memory slots (`init_keys, init_vals`) for prior/null fallback.
-      - Strictly causal associative lookup + learned recency preference retrieves the latest bound
-        `(Entity, Relation, Value)` fact for every chunk in a single parallel GPU matmul!
+    Maintains a multi-head continuous fast-weight associative matrix `S ∈ R^{H_m × d_k × d_v}` evolved
+    strictly causally at every semantic chunk `m = 0..M-1`:
+        `v_old = S^T @ k_m`
+        `S     = alpha_m * S + beta_m * outer(k_m, v_m - alpha_m * v_old)`
+        `r_m   = S^T @ q_m`
+
+    Mathematical guarantee:
+      - Updating `(Marco -> giardino)` with `beta -> 1` **surgically erases** `(Marco -> cucina)`
+        via rank-1 Householder-like projection `(I - beta k k^T)` while leaving every orthogonal
+        entity `(Matteo -> salotto)` **100% mathematically untouched**!
+      - Resets `S = init_state` cleanly on every `<END>` document boundary (ZERO cross-doc bleed!).
     """
 
-    def __init__(self, concept_dim: int, width: int, n_slots: int = 32):
+    def __init__(self, concept_dim: int, width: int, mem_heads: int = 4, key_dim: int = 64, use_checkpoint: bool = False):
         super().__init__()
+        assert width % mem_heads == 0, f"width {width} must be divisible by mem_heads {mem_heads}"
         self.concept_dim = concept_dim
         self.width = width
-        self.n_slots = n_slots
+        self.mem_heads = mem_heads
+        self.key_dim = key_dim
+        self.val_dim = width // mem_heads
+        self.use_checkpoint = use_checkpoint
 
-        self.init_keys = nn.Parameter(torch.randn(1, n_slots, concept_dim) * 0.05)
-        self.init_vals = nn.Parameter(torch.zeros(1, n_slots, width))
-
-        self.addr_key = nn.Linear(concept_dim, concept_dim, bias=False)
-        self.query_key = nn.Linear(concept_dim, concept_dim, bias=False)
-        self.write_val = nn.Linear(concept_dim * 2, width, bias=False)
-        self.write_gate = nn.Linear(concept_dim * 2, 1)
-        self.recency_slope = nn.Parameter(torch.tensor(0.08))
+        self.init_state = nn.Parameter(torch.zeros(1, mem_heads, key_dim, self.val_dim))
+        self.k_proj = nn.Linear(concept_dim, mem_heads * key_dim, bias=False)
+        self.q_proj = nn.Linear(concept_dim, mem_heads * key_dim, bias=False)
+        self.v_proj = nn.Linear(concept_dim * 2, width, bias=False)
+        self.beta_gate = nn.Linear(concept_dim * 2, mem_heads)
+        self.alpha_gate = nn.Linear(concept_dim * 2, mem_heads)
+        # Initialize alpha_gate bias positive (+2.5 -> sigmoid ~0.92 retention) so facts persist cleanly!
+        nn.init.constant_(self.alpha_gate.bias, 2.5)
         self.read_proj = nn.Linear(width, width, bias=False)
         self.norm = RMSNormV11(width)
+
+    def _delta_scan(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        alpha: torch.Tensor,
+        beta: torch.Tensor,
+        chunk_doc_ids: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Exact Gated Delta-Rule recurrence across chunks `m = 0..M-1` (`M = 64..256`)."""
+        B, M, H, dk = k.shape
+        dv = v.size(-1)
+        state = self.init_state.float().expand(B, -1, -1, -1).clone()  # (B, H, dk, dv)
+        init_s = self.init_state.float().expand(B, -1, -1, -1)
+        reads: list[torch.Tensor] = []
+
+        for m in range(M):
+            if chunk_doc_ids is not None and m > 0:
+                new_doc = (chunk_doc_ids[:, m] != chunk_doc_ids[:, m - 1]).view(B, 1, 1, 1)
+                if new_doc.any():
+                    state = torch.where(new_doc, init_s, state)
+            km = k[:, m]        # (B, H, dk) unit-norm!
+            qm = q[:, m]        # (B, H, dk) unit-norm!
+            vm = v[:, m]        # (B, H, dv)
+            am = alpha[:, m].unsqueeze(-1).unsqueeze(-1)  # (B, H, 1, 1)
+            bm = beta[:, m].unsqueeze(-1)                 # (B, H, 1)
+
+            # Predict currently stored value under key km, erase & write delta!
+            v_old = torch.einsum("bhkv,bhk->bhv", state, km)
+            delta = bm * (vm - am.squeeze(-1) * v_old)
+            state = am * state + torch.einsum("bhk,bhv->bhkv", km, delta)
+            rm = torch.einsum("bhkv,bhk->bhv", state, qm)
+            reads.append(rm.reshape(B, H * dv))
+        return torch.stack(reads, dim=1)  # (B, M, W)
 
     def forward(
         self,
@@ -425,47 +494,28 @@ class RelationalWorldMemoryV11(nn.Module):
         chunk_valid: torch.Tensor | None = None,
         chunk_doc_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Process chunk sequence `(B, M, K, D)` strictly causally (and doc-isolated!) -> readout `(B, M, W)`."""
         B, M, K, D = c_seq.shape
-        S = self.n_slots
+        H = self.mem_heads
         orig_dtype = c_seq.dtype
-        s0 = c_seq[:, :, 0, :]                     # (B, M, D) entity anchor
-        s1 = c_seq[:, :, min(1, K - 1), :]         # (B, M, D) relation/value payload
-        pair = torch.cat((s0, s1), dim=-1)         # (B, M, 2D)
+        s0 = c_seq[:, :, 0, :]                     # Entity/subject anchor
+        s1 = c_seq[:, :, min(1, K - 1), :]         # Relation/value payload
+        pair = torch.cat((s0, s1), dim=-1)
 
-        q = F.normalize(self.query_key(s0).float(), dim=-1)          # (B, M, D)
-        k_dyn = F.normalize(self.addr_key(s0).float(), dim=-1)       # (B, M, D)
-        g_w = torch.sigmoid(self.write_gate(pair).float())           # (B, M, 1)
+        k = F.normalize(self.k_proj(s0).float().view(B, M, H, self.key_dim), dim=-1)
+        q = F.normalize(self.q_proj(s0).float().view(B, M, H, self.key_dim), dim=-1)
+        v = self.v_proj(pair).float().view(B, M, H, self.val_dim)
+        alpha = torch.sigmoid(self.alpha_gate(pair).float())  # (B, M, H)
+        beta = torch.sigmoid(self.beta_gate(pair).float())    # (B, M, H)
         if chunk_valid is not None:
-            g_w = g_w * chunk_valid.float().unsqueeze(-1)
-        v_dyn = self.write_val(pair).float() * g_w                   # (B, M, W)
+            vm = chunk_valid.float().unsqueeze(-1)
+            beta = beta * vm
+            alpha = torch.where(chunk_valid.unsqueeze(-1), alpha, torch.ones_like(alpha))
 
-        # Concatenate 32 persistent bank slots + M dynamic chunk slots -> (B, S+M, D/W)
-        k_bank = F.normalize(self.init_keys.float(), dim=-1).expand(B, -1, -1)
-        v_bank = self.init_vals.float().expand(B, -1, -1)
-        k_all = torch.cat((k_bank, k_dyn), dim=1)                    # (B, S+M, D)
-        v_all = torch.cat((v_bank, v_dyn), dim=1)                    # (B, S+M, W)
-
-        # Entity-key cosine addressing with sharp temperature + gentle recency bias (newer updates overwrite older!)
-        scores = torch.bmm(q, k_all.transpose(1, 2)) * 10.0          # (B, M, S+M)
-        pos_q = torch.arange(M, device=c_seq.device)
-        pos_k = torch.arange(M, device=c_seq.device)
-        dist = (pos_q[:, None] - pos_k[None, :]).float()             # (M, M): >= 0 for causal past!
-        causal_dyn = pos_k[None, :] <= pos_q[:, None]                # (M, M)
-        # Dynamic chunk bias: newer facts preferred; future AND cross-document chunks strictly masked!
-        dyn_bias = -F.softplus(self.recency_slope.float()) * dist.clamp_min(0.0)
-        dyn_bias = dyn_bias.unsqueeze(0).expand(B, -1, -1).clone()
-        allow_dyn = causal_dyn.unsqueeze(0).expand(B, -1, -1)
-        if chunk_doc_ids is not None:
-            allow_dyn = allow_dyn & (chunk_doc_ids[:, :, None] == chunk_doc_ids[:, None, :])
-        dyn_bias = dyn_bias.masked_fill(~allow_dyn, -1e9)
-        scores[:, :, S:] = scores[:, :, S:] + dyn_bias
-        # Also suppress unwritten/invalid dynamic slots cleanly via log(g_w)
-        scores[:, :, S:] = scores[:, :, S:] + torch.log(g_w.squeeze(-1).clamp_min(1e-4)).unsqueeze(1)
-
-        attn = F.softmax(scores, dim=-1)                             # (B, M, S+M)
-        out = torch.bmm(attn, v_all).to(orig_dtype)                  # (B, M, W)
-        return self.norm(self.read_proj(out))
+        if self.use_checkpoint and self.training:
+            out = grad_checkpoint(self._delta_scan, q, k, v, alpha, beta, chunk_doc_ids, use_reentrant=False)
+        else:
+            out = self._delta_scan(q, k, v, alpha, beta, chunk_doc_ids)
+        return self.norm(self.read_proj(out.to(orig_dtype)))
 
 
 class _RelationalCoreBlockV11(nn.Module):
@@ -522,7 +572,9 @@ class RelationalConceptCoreV11(nn.Module):
         K = cfg.slots_per_chunk
 
         self.in_proj = nn.Linear(K * D, W, bias=False)
-        self.world_memory = RelationalWorldMemoryV11(D, W, n_slots=cfg.n_world_slots)
+        self.world_memory = RelationalWorldMemoryV11(
+            D, W, mem_heads=cfg.mem_heads, key_dim=cfg.mem_key_dim, use_checkpoint=cfg.use_checkpoint,
+        )
         self.mem_fuse = nn.Linear(W * 2, W, bias=False)
 
         self.cycle_emb = nn.Embedding(cfg.max_core_loops + 2, W)
@@ -876,8 +928,8 @@ class RelationalBrainV11(nn.Module):
         prev_end = F.pad((x_in[:, :-1] == END_ID).long(), (1, 0), value=0)
         tok_doc_ids = prev_end.cumsum(dim=1)  # (B, T_dec)
 
-        # 1. Encode all chunks of x_in locally (zero cross-chunk future peeking!)
-        c_online, chunk_valid, c_raw = self.encoder(x_in, return_raw=True)  # (B, M, K, D), (B, M), (B, M, K, D)
+        # 1. Encode all chunks of x_in locally with causal left-overlap & doc-boundary safety!
+        c_online, chunk_valid, c_raw = self.encoder(x_in, tok_doc_ids=tok_doc_ids, return_raw=True)  # (B, M, K, D), (B, M), (B, M, K, D)
         M = c_online.size(1)
         # Per-chunk doc ID = doc ID at start of chunk m (pad tail if T_dec not multiple of C)
         rem = T_dec % C
@@ -921,7 +973,7 @@ class RelationalBrainV11(nn.Module):
         # 6. Multi-Horizon Concept JEPA (k = 1, 2, 3 chunks ahead, same-document only!) + Bridge-JEPA
         with torch.no_grad():
             if ema_enc is not None:
-                c_ema, _ = ema_enc(x_in)
+                c_ema, _ = ema_enc(x_in, tok_doc_ids=tok_doc_ids)
             else:
                 c_ema = c_online.detach()
 

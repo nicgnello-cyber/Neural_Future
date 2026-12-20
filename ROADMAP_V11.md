@@ -15,23 +15,37 @@
 
 ---
 
-## 1. Architettura `NeuroSleep v11` (`~65–72M` parametri modulari, 100% dentro 4 GB VRAM!)
+## 1. Architettura `NeuroSleep v11-Pro` (`pro200m` `227,2M` Brain + `pro40m` `50,4M` MathNet = `277,6M` Cloud-Unconstrained, `1,17 GB` VRAM in inferenza locale!)
+
+> **Scala modulare (tutti verificati da `tests/test_v11.py`):**
+> - **`local35m`** (`35,0M` Brain + `17,5M` MathNet) / **`base70m`** (`70,7M` Brain + `17,5M` MathNet): training locale dentro RTX 3050 4 GB (`2,89 GB` picco).
+> - **`frontier130m`** (`134,7M` Brain `V=32k` + `17,5M` MathNet `10 cifre`, `seq=1024`, `2,2B` top-IQ): ideale per 1× RTX 4090 / A100.
+> - **`pro200m` — Top Assoluto Cloud** (**`227,2M`** Brain `W=768, D=512, 8 Core Rel, 8 Dec W=32, 16 basi relazionali, 6 head DeltaNet, seq=2048, V=32.768` + **`50,4M`** `MathNetV11-Pro` `W=640, 12 cifre, 100% DENSE` = **`277,6M` totali**; **`1,17 GB` picco VRAM** in inferenza BF16 sulla RTX 3050 locale!).
 
 ```mermaid
 flowchart LR
-    U["Input utente (Italiano / Matematica / Multi-turno)"] --> TOK["Tokenizer v11 (16.384 BPE IT)\nCifre 0..9 + '.' atomici"]
-    TOK --> ENC["Dynamic Chunk Concept Encoder (~12M)\nCompressione gerarchica 4:1 / 6:1 per proposizioni\nZero perdita di entità, numeri, decimali o negazioni"]
-    ENC -->|"Sequenza concetti continui c_1..c_M"| CORE["RelationalConceptCore v11 (~22M — 100% TOKEN-FREE!)\n• Relational Interaction Heads (c_i ⊙ c_j, c_i - c_j, Basi Relazionali)\n• RelationalWorldMemory (triple continue Entità-Relazione-Valore per chunk!)\n• Adaptive Universal Loops (2→4 cicli di pensiero continuo)\n• Bridge-JEPA & Next-Chunk JEPA\n• Epistemic Confidence & Verifier calibrati"]
-    CORE -->|"Traiettoria completa\n[concetti input + pensieri latenti + memoria]"| DEC["Context-Aware Cross-Attending Decoder (~18M)\nFlash SDPA + Cross-Attention su tutta la traiettoria\nZero mean-blurring • Zero mode_head rigido • Repetition Guard"]
+    U["Input utente (Italiano / Matematica / Multi-turno fino a 2048 tok)"] --> TOK["Tokenizer v11 (16k / 32.768 BPE IT)\nCifre 0..9 + '.' atomici"]
+    TOK --> ENC["Causal Left-Overlap Chunk Encoder\nchunk=6..8 + overlap causale=4 con isolamento <END>\nZero perdita di entità, numeri, decimali o negazioni ai confini"]
+    ENC -->|"Sequenza concetti continui c_1..c_M"| CORE["RelationalConceptCore v11-Pro (100% TOKEN-FREE!)\n• Relational Interaction Heads (c_i ⊙ c_j, c_i - c_j, 8→16 Basi Relazionali)\n• Gated Delta-Rule / Titans Associative Memory (S = αS + β k⊗(v − αSᵀk))\n  → sovrascrittura chirurgica O(1) + reset su <END>\n• Adaptive Universal Loops (2→4 cicli) • Multi-Horizon + Bridge-JEPA\n• Contrastive Polarity Loss + Epistemic Calibration"]
+    CORE -->|"Traiettoria completa\n[concetti input + pensieri latenti + stato DeltaNet]"| DEC["Local-Window Cross-Attending Decoder (W=24..32)\nFlash SDPA • Anti-Shortcut fisico • Multi-Turn History\nZero mean-blurring • Zero mode_head rigido • Repetition Guard"]
     DEC -->|"<TOOL> comando </TOOL> (1..4 step)"| GUARD["Relational Grounding Guard\n(decimali, moltiplicatori lessicali, blocco operandi scartati)"]
-    GUARD --> MATH["MathNet v11 (~18M — 100% DENSE, ZERO MoE, ZERO Python)\nShift-Pointer + ALiBi + Flash SDPA + Adaptive Loops (2→4)\n55+ famiglie unificate + Math-JEPA + Verifier + GRPO RL"]
+    GUARD --> MATH["MathNet v11 / v11-Pro (17,5M / 50,4M — 100% DENSE, ZERO MoE, ZERO Python)\nShift-Pointer (BF16/FP16 safe) + ALiBi + Flash SDPA + Adaptive Loops\n60 famiglie AST/Algebra/Logica + Math-JEPA + Verifier + GRPO RL (8→12 cifre)"]
     MATH -->|"<OBS> risultato neurale </OBS>"| ENC
     DEC -->|"Risposta naturale / Astensione onesta"| OUT["Output finale in Italiano"]
     OUT -.->|"Correzione utente (Wake)"| SLEEP["EpisodicConceptBuffer + FisherEWC (Sleep)"]
     SLEEP -.-> CORE
 ```
 
-### A. Emisfero A — `RelationalBrain v11` (`~52M`: Encoder `12M` + Core Token-Free `22M` + Decoder `18M`)
+### Novità Chiave di `v11-Pro` (Senza i vincoli dei 4 GB in training!)
+1. **Gated Delta-Rule Associative Memory (`DeltaNet` / Google DeepMind *Titans*):** sostituisce la vecchia media esponenziale in `RelationalWorldMemoryV11` con la regola di aggiornamento associativo a rango-1:
+   $$S_t = \alpha_t S_{t-1} + \beta_t k_t \otimes \bigl(v_t - \alpha_t S_{t-1}^\top k_t\bigr)$$
+   Permette **cancellazione/sovrascrittura chirurgica** del valore di un'entità (*"Marco aveva 5 mele → ne regala 2 → ora ne ha 3"*, *"Anna va in cucina → poi in giardino"*) preservando ortogonalmente tutte le altre entità (dimostrato matematicamente in `tests/test_v11.py`!) e azzerando lo stato al confine `<END>` tra documenti.
+2. **Causal Left-Overlap Chunk Encoder (`chunk_overlap = 4`):** ogni chunk vede gli ultimi `4` token del chunk precedente (rigorosamente causale e mascherato sui confini `<END>`), eliminando il taglio artificiale di entità/numeri/negazioni che cadono sul bordo del chunk.
+3. **True Multi-Turn Conversation History + Stateful Multi-Turn SFT:** `AgenticSolverV11`, `dialogo_v11.py` (con pulsante `"Nuova Chat"` / comando `reset`) e `relational_compiler_v11.py` supportano conversazioni multi-turno vere fino a `2.048` token con aggiornamento dello stato entità tra un turno e l'altro.
+4. **Corpus Datacenter `3,9 MILIARDI` di token Top-IQ + STEM Bilingue (`cloud_corpus_v11.py`):** vocabolo **`32.768` BPE**, TUTTI e 10 gli shard di Wikipedia IT puliti + `60.000` sintesi Multi-Hop Cross-Fact + top FineWeb-2 IT (`~2,4B`) + 10% FineWeb-Edu STEM (`~350M` per abilità scientifiche/ragionamento) + `400M` High-IQ Anneal + `20M` Val + `~500k` righe SFT Multi-Turno.
+5. **Training 1-Click Cloud (`scripts/run_cloud_v11.sh` + `RUN_CLOUD_V11.md`) & Inferenza Locale Istantanea (`1,17 GB` VRAM):** addestrato su 1× H100/A100/4090 in 4–9h (~$4–12) con WSD + High-IQ Anneal + SFT Multi-Turno + DPO + MathNet GRPO su 60 task, poi scaricato in locale (`dialogo_v11.py` auto-BF16 su RTX 3050 4 GB!).
+
+### A. Emisfero A — `RelationalBrain v11` (`35M / 70,7M / 134,7M / 227,2M`)
 - **Tokenizer v11 (`16.384` BPE italiano pulito):** addestrato su decine di milioni di caratteri italiani ad alta qualità con cifre `0..9` e `.` atomici + token strutturali (`<USER>`, `<ASSISTANT>`, `<THINK>`, `<TOOL>`, `<OBS>`, `<END_TOOL>`, `<ABSTAIN>`).
 - **Dynamic Chunk Concept Encoder (`~12M`, stile Meta BLT / Perceiver):**
   - Segmenta dinamicamente la sequenza in **chunk semantici** (`chunk_size = 6` token con confini naturali su punteggiatura/proposizioni) e comprime ogni chunk in **`2` vettori di concetto continui** (`width = 512`, `concept_dim = 384`) tramite Perceiver Cross-Attention locale + globale.

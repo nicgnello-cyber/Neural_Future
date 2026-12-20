@@ -12,13 +12,14 @@ from neurosleep.v11.agentic_v11 import (
     check_relational_grounding_v11,
     normalize_formal_cmd_v11,
 )
-from neurosleep.v11.brain_v11 import BrainConfigV11, RelationalBrainV11
+from neurosleep.v11.brain_v11 import BrainConfigV11, RelationalBrainV11, RelationalWorldMemoryV11
 from neurosleep.v11.data_pipeline_v11 import (
     passes_educational_quality_filter,
     passes_wiki_quality_filter,
 )
 from neurosleep.v11.math_dataset_v11 import ALL_V11_MATH_TASKS, sample_math_batch_item_v11
 from neurosleep.v11.mathnet_v11 import (
+    MATHNET_PRESETS_V11,
     VOCAB_SIZE_V11,
     MathNetV11,
     MathNetV11Config,
@@ -85,22 +86,40 @@ def test_brain_v11_token_free_purity_and_strict_causality() -> None:
         lgb = m_lw.decoder(xb, zero_mem)
     assert float((lga[0, 19] - lgb[0, 19]).abs().max().item()) < 1e-5, "Local-Window Decoder shortcut leaked!"
 
-    # 4. End-to-end gradient flow into Encoder, Core (Multi-Horizon JEPA, VICReg, Relational, WorldMemory), and Decoder!
+    # 4. End-to-end gradient flow into Encoder, Core (Multi-Horizon JEPA, VICReg, Relational, DeltaNet WorldMemory), and Decoder!
     model.train()
     ema = model.make_ema_encoder()
     loss, met = model.forward_pretrain(x1, ema_enc=ema, run_bridge_jepa=True)
     loss.backward()
-    assert model.core.world_memory.write_val.weight.grad is not None
+    assert model.core.world_memory.v_proj.weight.grad is not None
     assert model.core.blocks[0].rel_layer.rel_basis.grad is not None
     assert model.encoder.chunk_queries.grad is not None
     assert "vicreg" in met and "jepa_cos" in met and "jepa3_cos" in met
     assert met["lm"] > 0.0
 
+    # 4b. Mathematical Proof of Gated Delta-Rule (DeltaNet/Titans) Surgical Overwrite & Orthogonal Preservation!
+    wm = RelationalWorldMemoryV11(concept_dim=16, width=16, mem_heads=2, key_dim=8)
+    k_marco = torch.zeros(1, 1, 2, 8); k_marco[..., 0] = 1.0
+    k_matteo = torch.zeros(1, 1, 2, 8); k_matteo[..., 1] = 1.0
+    v_cucina = torch.full((1, 1, 2, 8), 1.0)
+    v_salotto = torch.full((1, 1, 2, 8), 2.0)
+    v_giardino = torch.full((1, 1, 2, 8), 5.0)
+    # Chunk 0: write (Marco -> cucina); Chunk 1: write (Matteo -> salotto);
+    # Chunk 2: overwrite (Marco -> giardino); Chunk 3: read Matteo (with beta=0)!
+    ks = torch.cat([k_marco, k_matteo, k_marco, k_matteo], dim=1)
+    qs = torch.cat([k_marco, k_matteo, k_marco, k_matteo], dim=1)
+    vs = torch.cat([v_cucina, v_salotto, v_giardino, torch.zeros_like(v_cucina)], dim=1)
+    alphas = torch.ones(1, 4, 2)
+    betas = torch.tensor([[[1.0, 1.0], [1.0, 1.0], [1.0, 1.0], [0.0, 0.0]]])
+    reads = wm._delta_scan(qs, ks, vs, alphas, betas, chunk_doc_ids=None)  # (1, 4, 16)
+    assert float((reads[0, 2] - 5.0).abs().max().item()) < 1e-5, "Delta-Rule failed surgical overwrite for Marco!"
+    assert float((reads[0, 3] - 2.0).abs().max().item()) < 1e-5, "Delta-Rule interfered with orthogonal entity Matteo!"
+
     # 5. Contrastive Polarity Loss in Token-Free Core space!
     pol_loss, pol_cos = model.contrastive_polarity_loss(x1[:, :12], x2[:, :12], margin=0.30)
     assert torch.isfinite(pol_loss) and -1.01 <= pol_cos <= 1.01
 
-    # 6. Document-Boundary <END> Isolation Proof (Llama-3 packing hygiene!):
+    # 6. Document-Boundary <END> Isolation Proof (with Causal Left-Overlap + Gated Delta-Rule reset!):
     # Doc A = tokens 0..11 (END_ID at 11), Doc B = tokens 12..23; perturbing Doc A MUST NOT alter Doc B logits!
     model.eval()
     xd1 = torch.randint(16, 250, (1, 25))
@@ -112,7 +131,7 @@ def test_brain_v11_token_free_purity_and_strict_causality() -> None:
             xi = xd[:, :-1]
             pe = torch.nn.functional.pad((xi[:, :-1] == END_ID).long(), (1, 0), value=0)
             td = pe.cumsum(dim=1)
-            c, v = model.encoder(xi)
+            c, v = model.encoder(xi, tok_doc_ids=td)
             cd = td.view(1, c.size(1), cfg.chunk_size)[:, :, 0]
             h = model.core.forward_states(c, chunk_valid=v, chunk_doc_ids=cd, causal=True)
             m = torch.cat((model.core.bos_state.expand(1, 1, -1), h[:, :-1, :]), dim=1)
@@ -169,12 +188,18 @@ def test_relational_compiler_and_grounding_and_quality_filters() -> None:
     assert len(tr) == 200 and len(te) == 50 and len(dpo) == 100
     assert all(p["chosen"] != p["rejected"] for p in dpo)
 
-    # Verify parameter counts of all 3 presets (`local35m`, `base70m`, `frontier130m`)
+    # Verify parameter counts of all 4 Brain presets & both MathNet presets!
     for pname, kw in BRAIN_PRESETS_V11.items():
-        m = RelationalBrainV11(BrainConfigV11(vocab_size=16384, **kw))
+        vs = 32768 if pname in ("frontier130m", "pro200m") else 16384
+        m = RelationalBrainV11(BrainConfigV11(vocab_size=vs, **kw))
         np_cnt = sum(p.numel() for p in m.parameters())
-        print(f"  [Preset {pname}] params={np_cnt:,}")
+        print(f"  [Brain Preset {pname} V={vs}] params={np_cnt:,}")
         assert np_cnt > 20_000_000
+    for mname, mkw in MATHNET_PRESETS_V11.items():
+        mm = MathNetV11(MathNetV11Config(**mkw))
+        mp_cnt = sum(p.numel() for p in mm.parameters())
+        print(f"  [MathNet Preset {mname}] params={mp_cnt:,} (100% DENSE)")
+        assert mp_cnt > 15_000_000
 
     # Quality filters reject Italian municipality stubs & cookie banners!
     ferrara_stub = "Poggio Renatico è un comune italiano di 9 700 abitanti della provincia di Ferrara in Emilia-Romagna. " * 25
@@ -192,7 +217,7 @@ def test_v11_kv_cache_and_agentic_smoke() -> None:
     brain = RelationalBrainV11(cfg)
     mn = MathNetV11(MathNetV11Config(width=64, heads=4, enc_layers=1, core_layers=1, dec_layers=1))
     solver = AgenticSolverV11(brain, tok, mathnet=mn, device="cpu")
-    res = solver.solve("ciao come stai?", max_new_per_turn=10)
+    res = solver.solve("quante mele ha marco?", history=[("Marco ha 5 mele", "Capito: Marco ha 5 mele.")], max_new_per_turn=10)
     assert isinstance(res.answer, str) and 0.0 <= res.epistemic_prob <= 1.0
 
     # Smoke test Stage 3 DPO sequence log-prob forward + backward
@@ -245,4 +270,17 @@ def test_full_scale_v11_fits_in_4gb_vram_if_cuda() -> None:
     assert peak_gb < 3.6, f"VRAM exceeded 4 GB budget: {peak_gb:.2f} GB!"
 
     del model, ema, opt, x, loss
+    torch.cuda.empty_cache()
+
+    # Verify the FULL CLOUD `pro200m` Brain + `pro40m` MathNet run BF16 INFERENCE easily on local RTX 3050 4 GB!
+    torch.cuda.reset_peak_memory_stats()
+    b_pro = RelationalBrainV11(BrainConfigV11(vocab_size=32768, **BRAIN_PRESETS_V11["pro200m"])).to(device="cuda", dtype=torch.bfloat16).eval()
+    m_pro = MathNetV11(MathNetV11Config(**MATHNET_PRESETS_V11["pro40m"])).to(device="cuda", dtype=torch.bfloat16).eval()
+    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+        _ = b_pro.generate_response([2, 4, 50, 51, 52, 5], start_tok=5, max_new=12, device="cuda")
+        _ = m_pro.generate_single(encode_prompt_v11("somma 12 34"), max_new=12, device="cuda")
+    infer_gb = torch.cuda.max_memory_allocated() / 1e9
+    print(f"[RTX 3050 LOCAL INFERENCE] pro200m + pro40m BF16 peak_vram={infer_gb:.2f} GB (< 1.2 GB!)")
+    assert infer_gb < 1.2, f"Local inference VRAM too high: {infer_gb:.2f} GB!"
+    del b_pro, m_pro
     torch.cuda.empty_cache()

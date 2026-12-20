@@ -115,6 +115,14 @@ class MathNetV11Config:
         return asdict(self)
 
 
+MATHNET_PRESETS_V11: dict[str, dict[str, int]] = {
+    # ~18M 100% Dense (RTX 3050 local / fast cloud)
+    "base18m": dict(width=448, heads=8, enc_layers=2, core_layers=2, dec_layers=2, jepa_dim=256),
+    # ~42M 100% Dense Frontier (Cloud RTX 4090/A100/H100 -> up to 12 digits across all 60 tasks, <90MB BF16 local infer!)
+    "pro40m": dict(width=640, heads=10, enc_layers=3, core_layers=3, dec_layers=3, jepa_dim=384),
+}
+
+
 def _alibi_prefix_bias(
     B: int,
     T: int,
@@ -179,8 +187,15 @@ class _ShiftPointerBookmarkV11(nn.Module):
         self.norm = RMSNormV11(width)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        self.gru.flatten_parameters()
-        h, _ = self.gru(x)
+        in_dtype = x.dtype
+        if x.is_cuda and self.gru.weight_ih_l0.dtype == torch.bfloat16:
+            # PyTorch 2.1 CUDA cuDNN GRU lacks BFloat16 kernels; safely run GRU weights in FP16 (same 2 bytes/param)
+            self.gru.to(dtype=torch.float16)
+        w_dtype = self.gru.weight_ih_l0.dtype
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            self.gru.flatten_parameters()
+            h, _ = self.gru(x.to(w_dtype))
+        h = h.to(in_dtype)
         g = torch.sigmoid(self.gate(torch.cat((x, h), dim=-1)))
         return self.norm(x + g * h)
 

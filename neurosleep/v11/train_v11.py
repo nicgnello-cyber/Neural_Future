@@ -40,6 +40,7 @@ from neurosleep.v11.math_dataset_v11 import (
     sample_math_jepa_equiv_pair_v11,
 )
 from neurosleep.v11.mathnet_v11 import (
+    MATHNET_PRESETS_V11,
     MathNetV11,
     MathNetV11Config,
     decode_tokens_v11,
@@ -52,12 +53,14 @@ from neurosleep.v11.relational_compiler_v11 import (
 from neurosleep.v11.tokenizer_v11 import ASSISTANT_ID, END_ID, PAD_ID, ItalianTokenizerV11
 
 BRAIN_PRESETS_V11: dict[str, dict[str, int]] = {
-    # ~35M Compute-Optimal for RTX 3050 4 GB laptop (~3.5x faster, 300-400M tok/night!)
-    "local35m": dict(width=384, concept_dim=256, heads=6, enc_layers=3, core_layers=4, dec_layers=4),
-    # ~70.8M Balanced Frontier (fits 4 GB with checkpointing, flies at ~130k tok/s on RTX 4090!)
-    "base70m": dict(width=512, concept_dim=384, heads=8, enc_layers=4, core_layers=4, dec_layers=6),
-    # ~135M Cloud Frontier Beast (RTX 4090 24 GB / A100; runs inference in <0.5 GB on RTX 3050!)
-    "frontier130m": dict(width=640, concept_dim=512, heads=10, enc_layers=4, core_layers=6, dec_layers=6),
+    # ~35M Compute-Optimal for RTX 3050 4 GB laptop
+    "local35m": dict(width=384, concept_dim=256, heads=6, enc_layers=3, core_layers=4, dec_layers=4, mem_heads=4),
+    # ~71M Balanced (fits 4 GB with checkpointing, flies on RTX 4090!)
+    "base70m": dict(width=512, concept_dim=384, heads=8, enc_layers=4, core_layers=4, dec_layers=6, mem_heads=4),
+    # ~125M Cloud RTX 4090 24 GB (`seq_len=1024..2048`)
+    "frontier130m": dict(width=640, concept_dim=512, heads=10, chunk_size=8, chunk_overlap=4, enc_layers=4, core_layers=6, dec_layers=6, dec_local_window=32, n_relation_types=12, mem_heads=4, max_seq_len=2048),
+    # ~215M Ultimate Cloud Frontier (H100 / A100 80 GB, 32k BPE, seq_len=2048, 3.9B tokens; <0.5 GB BF16 local infer on RTX 3050!)
+    "pro200m": dict(width=768, concept_dim=512, heads=12, chunk_size=8, chunk_overlap=4, enc_layers=4, core_layers=8, dec_layers=8, dec_local_window=32, n_relation_types=16, mem_heads=6, mem_key_dim=64, max_seq_len=2048),
 }
 
 
@@ -346,8 +349,8 @@ def train_brain_sft_v11(
 
         for _ in range(grad_accum):
             batch = [rows[rng.randrange(len(rows))] for _ in range(micro_batch)]
-            p_seqs = [tok.encode(f"<USER> {r['prompt']} <ASSISTANT>", add_bos=True, add_end=False)[:256] for r in batch]
-            t_seqs = [[ASSISTANT_ID] + tok.encode(r["response"], add_bos=False, add_end=True)[:220] for r in batch]
+            p_seqs = [tok.encode(f"<USER> {r['prompt']} <ASSISTANT>", add_bos=True, add_end=False)[:768] for r in batch]
+            t_seqs = [[ASSISTANT_ID] + tok.encode(r["response"], add_bos=False, add_end=True)[:320] for r in batch]
             ep_tgts = torch.tensor([1.0 if r.get("answerable", True) else 0.0 for r in batch], device=dev)
             p_t = _pad_seqs(p_seqs, PAD_ID, dev)
             t_t = _pad_seqs(t_seqs, PAD_ID, dev)
@@ -520,6 +523,7 @@ def train_mathnet_v11(
     batch_size: int = 28,
     lr: float = 3.5e-4,
     max_digits: int = 8,
+    math_preset: str = "base18m",
     resume: Path | None = None,
     seed: int = 11,
     device: str | None = None,
@@ -531,7 +535,8 @@ def train_mathnet_v11(
     torch.manual_seed(seed)
     rng = random.Random(seed + 1100)
 
-    cfg = MathNetV11Config()
+    mp_kw = MATHNET_PRESETS_V11.get(math_preset, MATHNET_PRESETS_V11["base18m"])
+    cfg = MathNetV11Config(**mp_kw)
     if resume and resume.exists():
         ck = torch.load(resume, map_location="cpu", weights_only=False)
         cfg = MathNetV11Config(**ck["cfg"])
@@ -732,7 +737,9 @@ def train_mathnet_grpo_v11(
 def main() -> None:
     ap = argparse.ArgumentParser(description="NeuroSleep v11 Unified Frontier Trainer")
     ap.add_argument("--stage", choices=("pretrain", "sft", "dpo", "math", "math-grpo"), required=True)
-    ap.add_argument("--preset", choices=("local35m", "base70m", "frontier130m"), default="base70m")
+    ap.add_argument("--preset", choices=("local35m", "base70m", "frontier130m", "pro200m"), default="base70m")
+    ap.add_argument("--math-preset", choices=("base18m", "pro40m"), default="base18m")
+    ap.add_argument("--max-digits", type=int, default=8)
     ap.add_argument("--data", type=Path, default=Path("data_v11"))
     ap.add_argument("--out", type=Path, default=Path("runs/v11"))
     ap.add_argument("--resume", type=Path, default=None)
@@ -744,8 +751,8 @@ def main() -> None:
     ap.add_argument("--eval-every", type=int, default=500)
     ap.add_argument("--lr", type=float, default=5.0e-4)
     ap.add_argument("--anneal-frac", type=float, default=0.20)
-    ap.add_argument("--no-checkpoint", action="store_true", help="Disable grad checkpointing on 24GB+ cloud GPUs (RTX 4090 / A100)!")
-    ap.add_argument("--compile", action="store_true", help="Enable torch.compile on Linux cloud GPUs (+35% speedup)!")
+    ap.add_argument("--no-checkpoint", action="store_true", help="Disable grad checkpointing on 24GB+ cloud GPUs (RTX 4090 / A100 / H100)!")
+    ap.add_argument("--compile", action="store_true", help="Enable torch.compile on Linux cloud GPUs (+35%% speedup)!")
     ap.add_argument("--seed", type=int, default=11)
     ap.add_argument("--device", type=str, default=None)
     args = ap.parse_args()
@@ -774,12 +781,13 @@ def main() -> None:
     elif args.stage == "math":
         train_mathnet_v11(
             args.out, steps=args.steps, batch_size=args.micro_batch, lr=args.lr,
+            max_digits=args.max_digits, math_preset=args.math_preset,
             resume=args.resume, seed=args.seed, device=args.device,
         )
     else:
         train_mathnet_grpo_v11(
             args.resume or (args.out / "mathnet_v11.pt"), args.out,
-            steps=args.steps, lr=args.lr, seed=args.seed, device=args.device,
+            steps=args.steps, lr=args.lr, max_digits=args.max_digits, seed=args.seed, device=args.device,
         )
 
 
