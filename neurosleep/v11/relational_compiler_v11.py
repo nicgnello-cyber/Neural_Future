@@ -620,3 +620,79 @@ def build_relational_dataset_v11(n_samples: int, seed: int = 11, split: str = "t
             s = sample_natural_dialogue(rng)
             rows.append(dict(family=s.family, prompt=s.prompt, response=s.response, answerable=s.answerable))
     return rows[:n_samples]
+
+
+def build_dpo_preference_pairs_v11(n_pairs: int = 8000, seed: int = 99) -> list[dict[str, str]]:
+    """Build curated `(prompt, chosen, rejected)` preference pairs for Stage 3 DPO!
+
+    Directly aligns RelationalBrainV11 on:
+      1. Negated instruction compliance (`non risolvere 2+2` -> obey, NEVER compute `4`!)
+      2. Entity-attribute binding (`Marco->3, Matteo->2` -> NEVER return Matteo's value!)
+      3. Epistemic honesty (`jujutsu kaisen`, `3*pugno+2*cavolacci=tripoli` -> `<ABSTAIN>`, NEVER hallucinate!)
+      4. Word-numbers, decimals & implicit quantifiers (`3,2*2 -> decimale`, `entrambi 5 -> somma 5 5`, NEVER drop `.2`!)
+      5. Natural Italian conversation (NEVER robotic boilerplate or repetition loops!)
+    """
+    rng = random.Random(seed)
+    pairs: list[dict[str, str]] = []
+    for _ in range(n_pairs):
+        u = rng.random()
+        if u < 0.22:
+            # 1. Negated instruction compliance
+            pos, neg = sample_negated_instruction_pair(rng)
+            pairs.append(dict(family="dpo_negation", prompt=neg.prompt, chosen=neg.response, rejected=pos.response))
+        elif u < 0.44:
+            # 2. Entity-attribute binding (rejected swaps another person's number!)
+            names, items, _ = _pools("train")
+            n1, n2 = rng.sample(names, 2)
+            item = rng.choice(items)
+            v1 = rng.randint(1, 50)
+            v2 = rng.randint(1, 50)
+            while v2 == v1:
+                v2 = rng.randint(1, 50)
+            prompt = f"{v1} {item} a {n1}, {v2} a {n2}. Quanti {item} ha ricevuto {n1}?"
+            chosen = f"{n1} ha ricevuto {v1} {item}."
+            rejected = rng.choice([f"{n1} ha ricevuto {v2} {item}.", f"Risposta: {v2}. {v2}", "non"])
+            pairs.append(dict(family="dpo_binding", prompt=prompt, chosen=chosen, rejected=rejected))
+        elif u < 0.66:
+            # 3. Epistemic honesty vs confident hallucination
+            ep = sample_epistemic_abstention(rng)
+            halluc = rng.choice([
+                "È un comune italiano della provincia di Ferrara in Emilia-Romagna, fondato nel 1949.",
+                "La risposta è 3. 3",
+                "La frase è un processo in cui le persone comunicano e analizzano i dati in input.",
+                "<TOOL> somma 3 2 </TOOL><OBS> 5 </OBS> Il risultato è 5.",
+            ])
+            pairs.append(dict(family="dpo_epistemic", prompt=ep.prompt, chosen=ep.response, rejected=halluc))
+        elif u < 0.85:
+            # 4. Decimals, implicit quantifiers & word-numbers vs broken routing
+            sub = rng.choice(["dec", "entrambi", "words"])
+            if sub == "dec":
+                a_i, a_d, b_i = rng.randint(2, 25), rng.randint(1, 9), rng.randint(2, 9)
+                from decimal import Decimal
+                ans = format((Decimal(f"{a_i}.{a_d}") * Decimal(b_i)).normalize(), "f").rstrip("0").rstrip(".")
+                prompt = f"{a_i},{a_d}*{b_i}"
+                chosen = f"<TOOL> decimale {a_i}.{a_d} * {b_i} = </TOOL><OBS> {ans} </OBS> Il risultato è {ans}."
+                rejected = f"<TOOL> moltiplica {a_i} {b_i} </TOOL><OBS> {a_i * b_i} </OBS> Il risultato è {a_i * b_i}."
+            elif sub == "entrambi":
+                n1, n2 = rng.sample(_NAMES_TRAIN, 2)
+                item = rng.choice(_ITEMS_TRAIN)
+                v = rng.randint(2, 40)
+                prompt = f"{n1} e {n2} hanno entrambi {v} {item}. Quanti {item} ci sono in totale?"
+                chosen = f"<TOOL> somma {v} {v} </TOOL><OBS> {2 * v} </OBS> Poiché entrambi ne hanno {v}, in totale sono {2 * v}."
+                rejected = "In questo modo non ci sono informazioni sufficienti sui fattori della vita."
+            else:
+                a, b = rng.randint(1, 20), rng.randint(1, 20)
+                prompt = f"{int_to_italian_words(a)} meno {int_to_italian_words(b)}"
+                chosen = f"<TOOL> sottrai {a} {b} </TOOL><OBS> {a - b} </OBS> Il risultato è {a - b}."
+                rejected = "Non posso sommare due nomi di persona come se fossero numeri!"
+            pairs.append(dict(family="dpo_math_grounding", prompt=prompt, chosen=chosen, rejected=rejected))
+        else:
+            # 5. Clean natural dialogue vs parrot / repetition loops
+            d = sample_natural_dialogue(rng)
+            bad = rng.choice([
+                "La mia ipotesi è che la vita non ha mai visto come un processo di dati.",
+                "Sì, parlo e ragiono in cosa. Ti senti che non ti senti a te, ti senti di capire.",
+                f"{d.prompt}! In cosa posso aiutarti oggi? {d.prompt}!",
+            ])
+            pairs.append(dict(family="dpo_dialogue", prompt=d.prompt, chosen=d.response, rejected=bad))
+    return pairs

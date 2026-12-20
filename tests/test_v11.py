@@ -26,9 +26,13 @@ from neurosleep.v11.mathnet_v11 import (
     encode_example_v11,
     encode_prompt_v11,
 )
-from neurosleep.v11.relational_compiler_v11 import build_relational_dataset_v11, int_to_italian_words
+from neurosleep.v11.relational_compiler_v11 import (
+    build_dpo_preference_pairs_v11,
+    build_relational_dataset_v11,
+    int_to_italian_words,
+)
 from neurosleep.v11.tokenizer_v11 import ASSISTANT_ID, END_ID, ItalianTokenizerV11
-from neurosleep.v11.train_v11 import _build_adamw, _enable_cuda_fast_math, _wsd_lr
+from neurosleep.v11.train_v11 import BRAIN_PRESETS_V11, _build_adamw, _enable_cuda_fast_math, _seq_logprob_sft, _wsd_lr
 
 
 def test_brain_v11_token_free_purity_and_strict_causality() -> None:
@@ -158,10 +162,19 @@ def test_relational_compiler_and_grounding_and_quality_filters() -> None:
     ok3, _ = check_relational_grounding_v11("ho 5 mele", "somma 5 999")
     assert ok1 and ok2 and (not ok3)
 
-    # Disjoint train/test entities in relational compiler
+    # Disjoint train/test entities in relational compiler + Stage 3 DPO preference pairs
     tr = build_relational_dataset_v11(200, seed=1, split="train")
     te = build_relational_dataset_v11(50, seed=2, split="test")
-    assert len(tr) == 200 and len(te) == 50
+    dpo = build_dpo_preference_pairs_v11(100, seed=3)
+    assert len(tr) == 200 and len(te) == 50 and len(dpo) == 100
+    assert all(p["chosen"] != p["rejected"] for p in dpo)
+
+    # Verify parameter counts of all 3 presets (`local35m`, `base70m`, `frontier130m`)
+    for pname, kw in BRAIN_PRESETS_V11.items():
+        m = RelationalBrainV11(BrainConfigV11(vocab_size=16384, **kw))
+        np_cnt = sum(p.numel() for p in m.parameters())
+        print(f"  [Preset {pname}] params={np_cnt:,}")
+        assert np_cnt > 20_000_000
 
     # Quality filters reject Italian municipality stubs & cookie banners!
     ferrara_stub = "Poggio Renatico è un comune italiano di 9 700 abitanti della provincia di Ferrara in Emilia-Romagna. " * 25
@@ -181,6 +194,13 @@ def test_v11_kv_cache_and_agentic_smoke() -> None:
     solver = AgenticSolverV11(brain, tok, mathnet=mn, device="cpu")
     res = solver.solve("ciao come stai?", max_new_per_turn=10)
     assert isinstance(res.answer, str) and 0.0 <= res.epistemic_prob <= 1.0
+
+    # Smoke test Stage 3 DPO sequence log-prob forward + backward
+    p_t = torch.tensor([[2, 4, 20, 21, 5]], dtype=torch.long)
+    c_t = torch.tensor([[5, 22, 23, 1]], dtype=torch.long)
+    lp, nll = _seq_logprob_sft(brain, p_t, c_t, n_think=1)
+    nll.backward()
+    assert torch.isfinite(lp).all() and torch.isfinite(nll)
 
 
 def test_full_scale_v11_fits_in_4gb_vram_if_cuda() -> None:
