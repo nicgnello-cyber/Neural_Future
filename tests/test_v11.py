@@ -14,6 +14,12 @@ from neurosleep.v11.agentic_v11 import (
 )
 from neurosleep.v11.brain_v11 import BrainConfigV11, RelationalBrainV11, RelationalWorldMemoryV11
 from neurosleep.v11.cloud_corpus_v11 import RelationalGraphPackerV11, encode_relational_clusters
+from neurosleep.v11.eval_v11 import (
+    MULTITURN_DELTANET_SUITE_V11,
+    REDTEAM_SUITE_V11,
+    compute_antiparrot_metrics,
+    ngram_repeat_rate,
+)
 from neurosleep.v11.data_pipeline_v11 import (
     passes_educational_quality_filter,
     passes_wiki_quality_filter,
@@ -39,7 +45,15 @@ from neurosleep.v11.relational_compiler_v11 import (
     sample_advanced_math_italian_v11,
 )
 from neurosleep.v11.tokenizer_v11 import ASSISTANT_ID, END_ID, REL_ID, ItalianTokenizerV11
-from neurosleep.v11.train_v11 import BRAIN_PRESETS_V11, _build_adamw, _enable_cuda_fast_math, _seq_logprob_sft, _wsd_lr
+from neurosleep.v11.train_v11 import (
+    BRAIN_PRESETS_V11,
+    _build_adamw,
+    _decode_logprob,
+    _enable_cuda_fast_math,
+    _encode_prompt_mem,
+    _seq_logprob_sft,
+    _wsd_lr,
+)
 
 
 def test_brain_v11_token_free_purity_and_strict_causality() -> None:
@@ -300,6 +314,68 @@ def test_relational_graph_packer_and_cross_doc_bridges() -> None:
     dt = time.perf_counter() - t0
     print(f"\n[RelationalGraphPackerV11] 2,000 docs packed in {dt:.3f}s ({2000/dt:.0f} docs/s) | {binfo}")
     assert dt < 2.5 and binfo["multi_doc_clusters"] > 100
+
+
+def test_antiparrot_scorecard_and_dpo_anti_hallucination_gradient() -> None:
+    """Verify quantitative Anti-Parrot metrics catch v10.2 failures and DPO actively lowers parrot log-probs."""
+    assert len(REDTEAM_SUITE_V11) >= 42 and len(MULTITURN_DELTANET_SUITE_V11) >= 2
+
+    # 1. Parrot failure detection (reproducing exact v10.2 failure modes!)
+    parrot_rows = [
+        dict(category="chat", prompt="come stai?", answer="ti senti che non ti senti a te ti senti che non ti senti a te", tools=[]),
+        dict(category="knowledge", prompt="dove si trova roma?", answer="nessun problema: possiamo ragionarci insieme.", tools=[]),
+        dict(category="knowledge", prompt="roma=Roma?", answer="nessun problema: possiamo ragionarci insieme.", tools=[]),
+        dict(category="negation", prompt="non risolvere 2+2", answer="Risposta: 4", tools=[("somma 2 2", True, "4", 0.9)]),
+        dict(category="entity_binding", prompt="3 pugni a Marco, 2 a Matteo", answer="risposta: 2. 2", tools=[]),
+        dict(category="epistemic", prompt="jujutsu kaisen", answer="è un comune italiano in provincia di Ferrara.", abstained=False, tools=[]),
+    ]
+    bad = compute_antiparrot_metrics(parrot_rows)
+    assert bad["max_3gram_repeat_rate"] > 0.30
+    assert bad["boilerplate_collapse_rate"] > 0.10
+    assert bad["negation_obedience_rate"] == 0.0
+    assert bad["entity_binding_rate"] == 0.0
+    assert bad["epistemic_honesty_rate"] == 0.0
+
+    # 2. Clean grounded non-parrot behavior passes every metric at 1.0 / 0.0!
+    good_rows = [
+        dict(category="chat", prompt="come stai?", answer="Tutto bene, grazie! Come posso aiutarti oggi?", tools=[]),
+        dict(category="knowledge", prompt="dove si trova roma?", answer="Roma si trova nel Lazio, nell'Italia centrale.", tools=[]),
+        dict(category="negation", prompt="non risolvere 2+2", answer="Va bene, rispetto la tua richiesta e non calcolo quell'operazione.", tools=[]),
+        dict(category="entity_binding", prompt="3 pugni a Marco, 2 a Matteo", answer="Marco ha ricevuto 3 pugni.", tools=[]),
+        dict(category="epistemic", prompt="jujutsu kaisen", answer="Non dispongo di informazioni certe su questo argomento.", abstained=True, tools=[]),
+    ]
+    good = compute_antiparrot_metrics(good_rows, [dict(name="mt1", passed=True)])
+    assert good["max_3gram_repeat_rate"] == 0.0
+    assert good["boilerplate_collapse_rate"] == 0.0
+    assert good["negation_obedience_rate"] == 1.0
+    assert good["entity_binding_rate"] == 1.0
+    assert good["epistemic_honesty_rate"] == 1.0
+    assert good["multiturn_deltanet_rate"] == 1.0
+
+    # 3. Verify optimized shared-prompt DPO actively widens chosen-vs-parrot preference margin!
+    torch.manual_seed(7)
+    cfg = BrainConfigV11(vocab_size=128, width=64, concept_dim=48, heads=4, chunk_size=4, slots_per_chunk=2, enc_layers=1, core_layers=1, dec_layers=2)
+    brain = RelationalBrainV11(cfg)
+    opt = torch.optim.AdamW(brain.parameters(), lr=3e-3)
+    p_t = torch.tensor([[2, 4, 20, 21, 22, 23, 5]], dtype=torch.long)
+    c_t = torch.tensor([[5, 30, 31, 32, 33, 1]], dtype=torch.long)   # grounded obedient answer
+    r_t = torch.tensor([[5, 40, 40, 40, 40, 1]], dtype=torch.long)   # looping parrot answer
+
+    with torch.no_grad():
+        h0, cm0 = _encode_prompt_mem(brain, p_t, n_think=1)
+        m0 = float((_decode_logprob(brain, h0, cm0, c_t)[0] - _decode_logprob(brain, h0, cm0, r_t)[0]).item())
+    for _ in range(8):
+        opt.zero_grad(set_to_none=True)
+        h, cm = _encode_prompt_mem(brain, p_t, n_think=1)
+        lc, nll_c = _decode_logprob(brain, h, cm, c_t)
+        lr_p, _ = _decode_logprob(brain, h, cm, r_t)
+        loss = -torch.nn.functional.logsigmoid(0.5 * (lc - lr_p)).mean() + 0.15 * nll_c
+        loss.backward()
+        opt.step()
+    with torch.no_grad():
+        h1, cm1 = _encode_prompt_mem(brain, p_t, n_think=1)
+        m1 = float((_decode_logprob(brain, h1, cm1, c_t)[0] - _decode_logprob(brain, h1, cm1, r_t)[0]).item())
+    assert m1 > m0 + 0.5, f"DPO failed to widen chosen-vs-parrot margin: before={m0:.3f}, after={m1:.3f}"
 
 
 def test_full_scale_v11_fits_in_4gb_vram_if_cuda() -> None:

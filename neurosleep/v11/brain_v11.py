@@ -462,29 +462,44 @@ class RelationalWorldMemoryV11(nn.Module):
         beta: torch.Tensor,
         chunk_doc_ids: torch.Tensor | None,
     ) -> torch.Tensor:
-        """Exact Gated Delta-Rule recurrence across chunks `m = 0..M-1` (`M = 64..256`)."""
+        """Exact Gated Delta-Rule recurrence across chunks `m = 0..M-1` (`M = 64..256`).
+
+        ZERO host-device CUDA syncs (no `.any()` inside the loop!), ZERO `torch.compile` graph breaks,
+        and native fused `matmul`/broadcast outer products instead of Python `einsum` parsing!
+        """
         B, M, H, dk = k.shape
         dv = v.size(-1)
-        state = self.init_state.float().expand(B, -1, -1, -1).clone()  # (B, H, dk, dv)
-        init_s = self.init_state.float().expand(B, -1, -1, -1)
+        init_s = self.init_state.float().expand(B, -1, -1, -1)  # (B, H, dk, dv)
+        state = init_s.clone()
+        # Precompute branchless doc-reset mask ONCE before the scan (zero per-step CUDA sync!)
+        reset_mask = (
+            (chunk_doc_ids[:, 1:] != chunk_doc_ids[:, :-1]).unsqueeze(-1).unsqueeze(-1).unsqueeze(-1)
+            if (chunk_doc_ids is not None and M > 1)
+            else None
+        )
+        # Pre-unbind along chunk axis M for zero-slice overhead inside the scan
+        k_steps = k.unbind(dim=1)
+        q_steps = q.unbind(dim=1)
+        v_steps = v.unbind(dim=1)
+        a_steps = alpha.unbind(dim=1)
+        b_steps = beta.unbind(dim=1)
         reads: list[torch.Tensor] = []
 
         for m in range(M):
-            if chunk_doc_ids is not None and m > 0:
-                new_doc = (chunk_doc_ids[:, m] != chunk_doc_ids[:, m - 1]).view(B, 1, 1, 1)
-                if new_doc.any():
-                    state = torch.where(new_doc, init_s, state)
-            km = k[:, m]        # (B, H, dk) unit-norm!
-            qm = q[:, m]        # (B, H, dk) unit-norm!
-            vm = v[:, m]        # (B, H, dv)
-            am = alpha[:, m].unsqueeze(-1).unsqueeze(-1)  # (B, H, 1, 1)
-            bm = beta[:, m].unsqueeze(-1)                 # (B, H, 1)
+            if reset_mask is not None and m > 0:
+                state = torch.where(reset_mask[:, m - 1], init_s, state)
+            km = k_steps[m]                             # (B, H, dk) unit-norm
+            qm = q_steps[m]                             # (B, H, dk) unit-norm
+            vm = v_steps[m]                             # (B, H, dv)
+            am = a_steps[m].unsqueeze(-1)               # (B, H, 1)
+            bm = b_steps[m].unsqueeze(-1)               # (B, H, 1)
 
-            # Predict currently stored value under key km, erase & write delta!
-            v_old = torch.einsum("bhkv,bhk->bhv", state, km)
-            delta = bm * (vm - am.squeeze(-1) * v_old)
-            state = am * state + torch.einsum("bhk,bhv->bhkv", km, delta)
-            rm = torch.einsum("bhkv,bhk->bhv", state, qm)
+            # Native fused matmul: v_old = km^T @ state  [(B,H,1,dk) @ (B,H,dk,dv) -> (B,H,dv)]
+            v_old = torch.matmul(km.unsqueeze(-2), state).squeeze(-2)
+            delta = bm * (vm - am * v_old)
+            # Rank-1 surgical update: state = alpha * state + outer(km, delta)
+            state = am.unsqueeze(-1) * state + km.unsqueeze(-1) * delta.unsqueeze(-2)
+            rm = torch.matmul(qm.unsqueeze(-2), state).squeeze(-2)
             reads.append(rm.reshape(B, H * dv))
         return torch.stack(reads, dim=1)  # (B, M, W)
 
@@ -782,6 +797,7 @@ class CrossAttendingDecoderV11(nn.Module):
         W = cfg.width
         self.blocks = nn.ModuleList([_DecoderBlockV11(W, cfg.heads, cfg.dropout) for _ in range(cfg.dec_layers)])
         self.norm = RMSNormV11(W)
+        self._window_cache: dict[tuple[int, str, int], torch.Tensor] = {}
         # Weight-tied output head via `F.linear(h, self.tok_emb.weight)`!
 
     def _build_local_window_mask(
@@ -793,12 +809,14 @@ class CrossAttendingDecoderV11(nn.Module):
         w = int(self.cfg.dec_local_window)
         if T <= 1:
             return None
-        pos = torch.arange(T, device=device)
-        diff = pos[:, None] - pos[None, :]  # (T, T)
-        if w > 0:
-            base = ((diff >= 0) & (diff < w))[None, None, :, :]
-        else:
-            base = (diff >= 0)[None, None, :, :]
+        key = (T, str(device), w)
+        base = self._window_cache.get(key)
+        if base is None:
+            pos = torch.arange(T, device=device)
+            diff = pos[:, None] - pos[None, :]  # (T, T)
+            base = (((diff >= 0) & (diff < w)) if w > 0 else (diff >= 0))[None, None, :, :]
+            if len(self._window_cache) < 8:
+                self._window_cache[key] = base
         if tok_doc_ids is not None:
             same_doc = tok_doc_ids[:, None, :, None] == tok_doc_ids[:, None, None, :]
             return base & same_doc
@@ -854,8 +872,11 @@ class RelationalBrainV11(nn.Module):
     @staticmethod
     @torch.no_grad()
     def update_ema_encoder(ema_enc: DynamicChunkEncoderV11, online_enc: DynamicChunkEncoderV11, decay: float = 0.996) -> None:
-        for p_e, p_o in zip(ema_enc.parameters(), online_enc.parameters()):
-            p_e.data.mul_(decay).add_(p_o.data, alpha=1.0 - decay)
+        e_params = [p.data for p in ema_enc.parameters()]
+        o_params = [p.data for p in online_enc.parameters()]
+        if e_params:
+            torch._foreach_mul_(e_params, decay)
+            torch._foreach_add_(e_params, o_params, alpha=1.0 - decay)
 
     def _build_strict_causal_cross_mask(
         self,

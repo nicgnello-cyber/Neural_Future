@@ -62,7 +62,7 @@ python -m neurosleep.v11.train_v11 --stage pretrain --preset "${PRESET}" --data 
 
 echo "[4/5] Stage 11.2-B: Multi-Turn Coconut Latent Thinking + 82-Task Tool-Use + Human Dialogue/STEM SFT (${SFT_STEPS} steps)..."
 python -m neurosleep.v11.train_v11 --stage sft --data "${DATA_DIR}" --resume "${OUT_DIR}/brain_v11_pretrain.pt" \
-    --out "${OUT_DIR}" --steps "${SFT_STEPS}" --micro-batch 12 --grad-accum 4 --lr 1.2e-4 --device cuda
+    --out "${OUT_DIR}" --steps "${SFT_STEPS}" --micro-batch 12 --grad-accum 4 --lr 1.2e-4 ${CKPT_FLAG} --device cuda
 
 echo "[5/5] Stage 11.3-B: DPO Alignment (Negation, Entity-Binding, Epistemic Honesty, Anti-Parrot, ${DPO_STEPS} steps)..."
 python -m neurosleep.v11.train_v11 --stage dpo --data "${DATA_DIR}" --resume "${OUT_DIR}/brain_v11.pt" \
