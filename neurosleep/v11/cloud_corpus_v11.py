@@ -295,10 +295,11 @@ def encode_relational_clusters(
 def build_cloud_pro_corpus_v11(
     out_dir: Path,
     cache_dir: Path,
-    target_train_tokens: int = 3_500_000_000,
-    anneal_target_tokens: int = 400_000_000,
-    bilingual_stem_budget: int = 350_000_000,
-    relational_sft_count: int = 400_000,
+    target_train_tokens: int = 6_000_000_000,
+    anneal_target_tokens: int = 800_000_000,
+    bilingual_stem_budget: int = 700_000_000,
+    math_web_budget: int = 450_000_000,
+    relational_sft_count: int = 650_000,
     vocab_size: int = 32768,
     min_edu_base: int = 4,
     min_edu_anneal: int = 7,
@@ -313,11 +314,12 @@ def build_cloud_pro_corpus_v11(
     packer = RelationalGraphPackerV11(target_cluster_tokens=1900, max_docs_per_cluster=5, min_sim=0.12, max_sim=0.85)
 
     # 1. Fetch ALL 10 Wikipedia IT shards (zero stubs!) & collect tokenizer seed sample
-    print("[v11-Pro Cloud] 1/7 Streaming ALL 10 Wikipedia IT shards (zero stubs!)...", flush=True)
+    print("[v11-Pro MAX Cloud] 1/8 Streaming ALL 10 Wikipedia IT shards (zero stubs!)...", flush=True)
     wiki_urls = list_hf_parquet_urls("wikimedia/wikipedia", "20231101.it")
     wiki_jsonl = cache_dir / "wiki_all.jsonl"
     anneal_wiki_jsonl = cache_dir / "anneal_wiki.jsonl"
     anneal_stem_jsonl = cache_dir / "anneal_stem.jsonl"
+    anneal_math_jsonl = cache_dir / "anneal_math.jsonl"
     anneal_fw_jsonl = cache_dir / "anneal_fw.jsonl"
     wiki_articles: list[tuple[str, str]] = []
     tok_sample: list[str] = []
@@ -345,14 +347,14 @@ def build_cloud_pro_corpus_v11(
             pq.unlink(missing_ok=True)
             print(f"  [Wiki {idx+1}/{len(wiki_urls)}] kept_articles={len(wiki_articles):,}", flush=True)
 
-    # 2. Fetch Real Human Italian Dialogues & Human STEM + Multi-Hop Cross-Fact + 400k Multi-Turn Relational SFT
-    print("[v11-Pro Cloud] 2/7 Fetching Human Dialogues (OASST+Aya), STEM (MMLU) & compiling Multi-Turn Relational SFT...", flush=True)
+    # 2. Fetch Real Human Italian Dialogues & Human STEM + 100k Multi-Hop Cross-Fact + 650k Multi-Turn & 82-Math Relational SFT
+    print("[v11-Pro MAX Cloud] 2/8 Fetching Human Dialogues (OASST+Aya), STEM (MMLU) & compiling 650k Relational/Math SFT...", flush=True)
     dial_rows = fetch_oasst_italian_dialogues(cache_dir) + fetch_aya_italian_dialogues(cache_dir)
     stem_rows = fetch_human_stem_italian(cache_dir)
-    mh_docs, mh_qa = build_rich_multihop_cross_fact(wiki_articles, max_docs=60_000, seed=seed)
-    wiki_qa = build_wiki_qa_sft(wiki_articles, max_qa=80_000, seed=seed)
+    mh_docs, mh_qa = build_rich_multihop_cross_fact(wiki_articles, max_docs=100_000, seed=seed)
+    wiki_qa = build_wiki_qa_sft(wiki_articles, max_qa=120_000, seed=seed)
     rel_train = build_relational_dataset_v11(relational_sft_count, seed=seed, split="train")
-    rel_test = build_relational_dataset_v11(4000, seed=seed + 999, split="test")
+    rel_test = build_relational_dataset_v11(5000, seed=seed + 999, split="test")
 
     all_sft = rel_train + (dial_rows * 4) + stem_rows + mh_qa + wiki_qa
     rng.shuffle(all_sft)
@@ -362,11 +364,11 @@ def build_cloud_pro_corpus_v11(
     with open(out_dir / "sft_test.jsonl", "w", encoding="utf-8") as sf:
         for r in rel_test:
             sf.write(json.dumps(r, ensure_ascii=False) + "\n")
-    for r in all_sft[:10_000]:
+    for r in all_sft[:15_000]:
         tok_sample.append(f"<USER> {r['prompt']} <ASSISTANT> {r['response']}")
 
-    # 3. Train `32,768` Rust BPE Tokenizer (seeded with Wiki + FineWeb-2 Edu + Relational!)
-    print(f"[v11-Pro Cloud] 3/7 Training {vocab_size:,} Rust BPE Tokenizer...", flush=True)
+    # 3. Train `32,768` Rust BPE Tokenizer (seeded with Wiki + FineWeb-2 Edu + Relational/82-Math!)
+    print(f"[v11-Pro MAX Cloud] 3/8 Training {vocab_size:,} Rust BPE Tokenizer...", flush=True)
     fw_urls = list_hf_parquet_urls("HuggingFaceFW/fineweb-2", "data/ita_Latn/train")
     fw0 = download_parquet_file(fw_urls[0], cache_dir / "pq" / "fw_seed.parquet")
     added_fw = 0
@@ -384,14 +386,14 @@ def build_cloud_pro_corpus_v11(
     tok.save(tok_path)
     print(f"  [Tokenizer v11-Pro] vocab={tok.vocab_size} ({tok.backend}) -> {tok_path}", flush=True)
 
-    # 4. Graph-Pack & Tokenize into `pretrain_train.bin` (`~3.5B`), `pretrain_val.bin` (`20M`), & Cross-Source `pretrain_hq_anneal.bin` (`~400M`)!
-    print("[v11-Pro Cloud] 4/7 Graph-Packing Wikipedia + Multi-Hop + SFT into train/val memmaps...", flush=True)
+    # 4. Graph-Pack & Tokenize into `pretrain_train.bin` (`~6.0B`), `pretrain_val.bin` (`25M`), & Cross-Source `pretrain_hq_anneal.bin` (`~800M`)!
+    print("[v11-Pro MAX Cloud] 4/8 Graph-Packing Wikipedia + Multi-Hop + SFT into train/val memmaps...", flush=True)
     train_bin = out_dir / "pretrain_train.bin"
     anneal_bin = out_dir / "pretrain_hq_anneal.bin"
     val_bin = out_dir / "pretrain_val.bin"
-    val_target = 20_000_000
+    val_target = 25_000_000
     stats: dict[str, Any] = dict(
-        wiki=0, multihop=0, sft_rel=0, fineweb_edu=0, bilingual_stem=0,
+        wiki=0, multihop=0, sft_rel=0, fineweb_edu=0, bilingual_stem=0, finemath_web=0,
         train_tokens=0, anneal_tokens=0, val_tokens=0,
         packed_clusters=0, packed_multi_doc_clusters=0, packed_linked_docs=0,
         anneal_cross_source_clusters=0, anneal_cross_source_multi=0,
@@ -452,15 +454,15 @@ def build_cloud_pro_corpus_v11(
             _emit_packed_window(sft_docs[i : i + 512], f_tr, f_va, "sft_rel", use_packer=False)
         print(f"  [Multi-Hop + SFT] mh={stats['multihop']/1e6:.1f}M sft={stats['sft_rel']/1e6:.1f}M", flush=True)
 
-        # C. 10% Bilingual High-IQ STEM/Reasoning Transfer (`HuggingFaceFW/fineweb-edu` `sample/10BT`, Graph-Packed!)
-        print("[v11-Pro Cloud] 5/7 Streaming & Graph-Packing Bilingual High-IQ STEM (~350M tokens)...", flush=True)
-        stem_anneal_budget = int(anneal_target_tokens * 0.20)
+        # C. Bilingual High-IQ STEM/Reasoning Transfer (`HuggingFaceFW/fineweb-edu` `sample/10BT`, Graph-Packed!)
+        print(f"[v11-Pro MAX Cloud] 5/8 Streaming & Graph-Packing Bilingual High-IQ STEM (~{bilingual_stem_budget/1e6:.0f}M tokens)...", flush=True)
+        stem_anneal_budget = int(anneal_target_tokens * 0.18)
         stem_anneal_chars = 0
         try:
             en_urls = list_hf_parquet_urls("HuggingFaceFW/fineweb-edu", "sample/10BT")
             en_win: list[str] = []
             with open(anneal_stem_jsonl, "w", encoding="utf-8") as asf:
-                for idx, url in enumerate(en_urls[:4]):
+                for idx, url in enumerate(en_urls[:10]):
                     if stats["bilingual_stem"] >= bilingual_stem_budget:
                         break
                     pq = download_parquet_file(url, cache_dir / "pq" / f"fw_en_{idx:03d}.parquet")
@@ -483,10 +485,48 @@ def build_cloud_pro_corpus_v11(
             print(f"  [Bilingual FineWeb-Edu STEM Graph-Packed] {stats['bilingual_stem']/1e6:.1f}M tok", flush=True)
         except Exception as e:
             anneal_stem_jsonl.write_text("", encoding="utf-8")
-            print(f"  [WARN] Bilingual FineWeb-Edu skipped ({e}) — continuing with pure Italian!", flush=True)
+            print(f"  [WARN] Bilingual FineWeb-Edu skipped ({e}) — continuing!", flush=True)
+
+        # C2. Dedicated Mathematical Proofs, Textbooks & Worked Problems (`HuggingFaceTB/finemath` `finemath-4plus`, fallback `open-web-math`)!
+        print(f"[v11-Pro MAX Cloud] 6/8 Streaming & Graph-Packing FineMath-4plus (~{math_web_budget/1e6:.0f}M tokens)...", flush=True)
+        math_anneal_budget = int(anneal_target_tokens * 0.14)
+        math_anneal_chars = 0
+        try:
+            try:
+                m_urls = list_hf_parquet_urls("HuggingFaceTB/finemath", "finemath-4plus")
+                m_cols = ["text", "score"]
+            except Exception:
+                m_urls = list_hf_parquet_urls("open-web-math/open-web-math", "data")
+                m_cols = ["text"]
+            m_win: list[str] = []
+            with open(anneal_math_jsonl, "w", encoding="utf-8") as amf:
+                for idx, url in enumerate(m_urls[:8]):
+                    if stats["finemath_web"] >= math_web_budget:
+                        break
+                    pq = download_parquet_file(url, cache_dir / "pq" / f"finemath_{idx:03d}.parquet")
+                    for row in iter_parquet_rows(pq, m_cols):
+                        t = str(row.get("text") or "").strip()
+                        sc = float(row.get("score") or 4.5)
+                        if 400 <= len(t) <= 14000:
+                            m_win.append(t)
+                            if sc >= 4.0 and math_anneal_chars < math_anneal_budget * 4:
+                                amf.write(json.dumps({"text": t}, ensure_ascii=False) + "\n")
+                                math_anneal_chars += len(t)
+                            if len(m_win) >= pack_window:
+                                _emit_packed_window(m_win, f_tr, f_va, "finemath_web", use_packer=True)
+                                m_win.clear()
+                                if stats["finemath_web"] >= math_web_budget:
+                                    break
+                    _emit_packed_window(m_win, f_tr, f_va, "finemath_web", use_packer=True)
+                    m_win.clear()
+                    pq.unlink(missing_ok=True)
+            print(f"  [FineMath-4plus Graph-Packed] {stats['finemath_web']/1e6:.1f}M tok", flush=True)
+        except Exception as e:
+            anneal_math_jsonl.write_text("", encoding="utf-8")
+            print(f"  [WARN] FineMath-4plus skipped ({e}) — continuing with pure IT + STEM!", flush=True)
 
         # D. Strictly Edu-Scored FineWeb-2 (`ita_Latn`) — Graph-Packed in `pack_window` windows until `target_train_tokens`!
-        print(f"[v11-Pro Cloud] 6/7 Streaming & Graph-Packing Top-Edu FineWeb-2 IT -> {target_train_tokens/1e9:.2f}B tokens...", flush=True)
+        print(f"[v11-Pro MAX Cloud] 7/8 Streaming & Graph-Packing Top-Edu FineWeb-2 IT -> {target_train_tokens/1e9:.2f}B tokens...", flush=True)
         fw_kept, fw_scanned = 0, 0
         fw_win: list[str] = []
         fw_anneal_chars = 0
@@ -527,16 +567,17 @@ def build_cloud_pro_corpus_v11(
                     flush=True,
                 )
 
-    # E. Cross-Source & Cross-Lingual Relational Graph-Packed High-IQ Anneal (`pretrain_hq_anneal.bin`, `~400M` tokens)!
-    # Round-robin mixes Deep Wiki IT + Top FineWeb-2 IT (`edu >= 7`) + Top Bilingual STEM (`score >= 4.2`) + Multi-Hop
-    # inside the SAME `24,000`-doc RelationalGraphPacker windows so theory, examples & STEM on the SAME concepts unite!
-    print("[v11-Pro Cloud] 7/7 Building Cross-Source Graph-Packed High-IQ Anneal Shard (~400M tokens)...", flush=True)
+    # E. Cross-Source & Cross-Lingual Relational Graph-Packed High-IQ Anneal (`pretrain_hq_anneal.bin`, `~800M` tokens)!
+    # Round-robin mixes Deep Wiki IT + Top FineWeb-2 IT (`edu >= 7`) + FineWeb-Edu STEM + FineMath-4plus + Multi-Hop
+    # inside the SAME `24,000`-doc RelationalGraphPacker windows so theory, proofs & STEM on the SAME concepts unite!
+    print(f"[v11-Pro MAX Cloud] 8/8 Building Cross-Source Graph-Packed High-IQ Anneal Shard (~{anneal_target_tokens/1e6:.0f}M tokens)...", flush=True)
     anneal_packer = RelationalGraphPackerV11(target_cluster_tokens=1950, max_docs_per_cluster=5, min_sim=0.10, max_sim=0.85)
     with (
         open(anneal_bin, "wb") as f_an,
         open(anneal_wiki_jsonl, encoding="utf-8") as fw_f,
         open(anneal_fw_jsonl, encoding="utf-8") as ffw_f,
         open(anneal_stem_jsonl, encoding="utf-8") as fst_f,
+        open(anneal_math_jsonl, encoding="utf-8") as fm_f,
     ):
         mh_cursor = 0
         sft_cursor = 0
@@ -553,11 +594,12 @@ def build_cloud_pro_corpus_v11(
 
         while stats["anneal_tokens"] < anneal_target_tokens:
             mix_win: list[str] = []
-            mix_win.extend(_pull_lines(fw_f, int(anneal_win_size * 0.30)))
-            mix_win.extend(_pull_lines(ffw_f, int(anneal_win_size * 0.45)))
+            mix_win.extend(_pull_lines(fw_f, int(anneal_win_size * 0.25)))
+            mix_win.extend(_pull_lines(ffw_f, int(anneal_win_size * 0.40)))
             mix_win.extend(_pull_lines(fst_f, int(anneal_win_size * 0.15)))
+            mix_win.extend(_pull_lines(fm_f, int(anneal_win_size * 0.12)))
             # Sprinkle Multi-Hop Cross-Fact directly into the mixed window so entities link to full articles!
-            mh_take = min(int(anneal_win_size * 0.10), len(mh_docs) - mh_cursor)
+            mh_take = min(int(anneal_win_size * 0.08), len(mh_docs) - mh_cursor)
             if mh_take > 0:
                 mix_win.extend(mh_docs[mh_cursor : mh_cursor + mh_take])
                 mh_cursor += mh_take
@@ -596,7 +638,7 @@ def build_cloud_pro_corpus_v11(
 
     elapsed = round(time.perf_counter() - t0, 1)
     manifest = dict(
-        version="v11-Pro-3.9B-GraphPacked",
+        version="v11-Pro-MAX-6.8B-GraphPacked",
         vocab_size=tok.vocab_size,
         sft_train_count=len(all_sft),
         sft_test_count=len(rel_test),
@@ -610,7 +652,7 @@ def build_cloud_pro_corpus_v11(
     )
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
     print(
-        f"[v11-Pro Cloud Graph-Packed COMPLETE] train={stats['train_tokens']/1e9:.3f}B + "
+        f"[v11-Pro MAX Cloud Graph-Packed COMPLETE] train={stats['train_tokens']/1e9:.3f}B + "
         f"anneal={stats['anneal_tokens']/1e6:.1f}M + val={stats['val_tokens']/1e6:.1f}M in {elapsed:.0f}s!",
         flush=True,
     )
@@ -618,13 +660,14 @@ def build_cloud_pro_corpus_v11(
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Build NeuroSleep v11-Pro 3.9B Relational-Graph-Packed Cloud Corpus (32,768 BPE!)")
+    ap = argparse.ArgumentParser(description="Build NeuroSleep v11-Pro MAX 6.8B Relational-Graph-Packed Cloud Corpus (32,768 BPE!)")
     ap.add_argument("--out", type=Path, default=Path("data_v11_pro"))
     ap.add_argument("--cache", type=Path, default=Path("data_v11_pro_cache"))
-    ap.add_argument("--target-tokens", type=int, default=3_500_000_000)
-    ap.add_argument("--anneal-tokens", type=int, default=400_000_000)
-    ap.add_argument("--bilingual-tokens", type=int, default=350_000_000)
-    ap.add_argument("--relational-sft", type=int, default=400_000)
+    ap.add_argument("--target-tokens", type=int, default=6_000_000_000)
+    ap.add_argument("--anneal-tokens", type=int, default=800_000_000)
+    ap.add_argument("--bilingual-tokens", type=int, default=700_000_000)
+    ap.add_argument("--math-web-tokens", type=int, default=450_000_000)
+    ap.add_argument("--relational-sft", type=int, default=650_000)
     ap.add_argument("--vocab-size", type=int, default=32768)
     ap.add_argument("--pack-window", type=int, default=16_000)
     ap.add_argument("--seed", type=int, default=1100)
@@ -635,6 +678,7 @@ def main() -> None:
         target_train_tokens=args.target_tokens,
         anneal_target_tokens=args.anneal_tokens,
         bilingual_stem_budget=args.bilingual_tokens,
+        math_web_budget=args.math_web_tokens,
         relational_sft_count=args.relational_sft,
         vocab_size=args.vocab_size,
         pack_window=args.pack_window,

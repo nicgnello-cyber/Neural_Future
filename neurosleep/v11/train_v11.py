@@ -615,7 +615,7 @@ def train_mathnet_v11(
             torch.save(dict(cfg=cfg.to_dict(), model=model.state_dict(), step=step), out_dir / "mathnet_v11.pt")
 
     ev = _eval_mathnet_v11(model, dev, max_digits=max_digits, seed=seed + 99999)
-    print(f"  -> [MathNet v11 SFT EVAL 60 tasks] overall_acc={ev['overall_acc']:.4f} AUROC={ev['cal']['auroc']:.3f} ECE={ev['cal']['ece']:.3f}", flush=True)
+    print(f"  -> [MathNet v11 SFT EVAL {len(ALL_V11_MATH_TASKS)} tasks] overall_acc={ev['overall_acc']:.4f} AUROC={ev['cal']['auroc']:.3f} ECE={ev['cal']['ece']:.3f}", flush=True)
     rep = dict(stage="mathnet_v11_sft", params=n_params, **ev, curve=curve)
     (out_dir / "mathnet_v11_report.json").write_text(json.dumps(rep, indent=2), encoding="utf-8")
     return rep

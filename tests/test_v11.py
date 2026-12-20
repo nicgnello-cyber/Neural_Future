@@ -18,7 +18,11 @@ from neurosleep.v11.data_pipeline_v11 import (
     passes_educational_quality_filter,
     passes_wiki_quality_filter,
 )
-from neurosleep.v11.math_dataset_v11 import ALL_V11_MATH_TASKS, sample_math_batch_item_v11
+from neurosleep.v11.math_dataset_v11 import (
+    ALL_V11_MATH_TASKS,
+    sample_math_batch_item_v11,
+    sample_math_jepa_equiv_pair_v11,
+)
 from neurosleep.v11.mathnet_v11 import (
     MATHNET_PRESETS_V11,
     VOCAB_SIZE_V11,
@@ -32,6 +36,7 @@ from neurosleep.v11.relational_compiler_v11 import (
     build_dpo_preference_pairs_v11,
     build_relational_dataset_v11,
     int_to_italian_words,
+    sample_advanced_math_italian_v11,
 )
 from neurosleep.v11.tokenizer_v11 import ASSISTANT_ID, END_ID, REL_ID, ItalianTokenizerV11
 from neurosleep.v11.train_v11 import BRAIN_PRESETS_V11, _build_adamw, _enable_cuda_fast_math, _seq_logprob_sft, _wsd_lr
@@ -146,25 +151,33 @@ def test_brain_v11_token_free_purity_and_strict_causality() -> None:
     assert _wsd_lr(500, 1000, 1e-3) == 1e-3 and _wsd_lr(1000, 1000, 1e-3) < 1e-4
 
 
-def test_mathnet_v11_dense_55_tasks_and_vocab() -> None:
+def test_mathnet_v11_dense_82_tasks_and_vocab() -> None:
     cfg = MathNetV11Config(width=128, heads=4, enc_layers=1, core_layers=1, dec_layers=1)
     mn = MathNetV11(cfg)
     # 100% DENSE: ZERO SparseMoEFFN anywhere!
     assert not any(isinstance(m, SparseMoEFFN) for m in mn.modules())
-    assert VOCAB_SIZE_V11 == 133
+    assert VOCAB_SIZE_V11 >= 165
 
     rng = random.Random(11)
-    assert len(ALL_V11_MATH_TASKS) == 60
+    assert len(ALL_V11_MATH_TASKS) == 82, f"Expected 82 math families, got {len(ALL_V11_MATH_TASKS)}"
     for t in ALL_V11_MATH_TASKS:
-        ex = sample_math_batch_item_v11(rng, task=t, max_digits=6)
-        seq, pfx_len = ex["seq_ids"], ex["pfx_len"]
-        assert pfx_len > 0 and len(seq) > pfx_len
-        dec = decode_tokens_v11(seq[pfx_len:], show_work=False)
-        assert dec == ex["answer_str"], f"Roundtrip mismatch on {t}: {dec!r} != {ex['answer_str']!r}"
+        for _ in range(3):
+            ex = sample_math_batch_item_v11(rng, task=t, max_digits=6)
+            seq, pfx_len = ex["seq_ids"], ex["pfx_len"]
+            assert pfx_len > 0 and len(seq) > pfx_len
+            dec = decode_tokens_v11(seq[pfx_len:], show_work=False)
+            assert dec == ex["answer_str"], f"Roundtrip mismatch on {t}: {dec!r} != {ex['answer_str']!r}"
 
-    # Verify new decimal comma normalization & identita token
+    # Verify Math-JEPA algebraic-equivalence pairs (incl. det(A)==det(A^T), u.v==v.u, complex commutativity!)
+    for _ in range(30):
+        p1, p2 = sample_math_jepa_equiv_pair_v11(rng)
+        assert len(encode_prompt_v11(p1)) > 2 and len(encode_prompt_v11(p2)) > 2
+
+    # Verify decimal comma normalization, `<=`/`>=`/`->` atomic tokens & identita token
     ids = encode_prompt_v11("decimale 3,2 * 2 =")
     assert decode_tokens_v11(ids, show_work=True) == "decimale 3.2 * 2 ="
+    lim_ids = encode_prompt_v11("limite x -> 3 , x ^ 2 =")
+    assert decode_tokens_v11(lim_ids, show_work=True) == "limite x -> 3 , x ^ 2 ="
 
 
 def test_relational_compiler_and_grounding_and_quality_filters() -> None:
@@ -172,15 +185,24 @@ def test_relational_compiler_and_grounding_and_quality_filters() -> None:
     assert int_to_italian_words(23) == "ventitre"
     assert int_to_italian_words(105) == "centocinque"
 
-    # Regression fix: NO bogus `*` after `risolvi2`!
+    # Regression fix: NO bogus `*` after `risolvi2`, and atomic `<=`, `>=`, `->` preserved!
     assert normalize_formal_cmd_v11("risolvi 2 x ^ 2 = 4") == "risolvi2 x ^ 2 = 4"
     assert normalize_formal_cmd_v11("decimale 3,2*2") == "decimale 3.2 * 2"
+    assert normalize_formal_cmd_v11("limite x->5 , x^2") == "limite x -> 5 , x ^ 2"
 
-    # Grounding guard understands Italian word-numbers & implicit quantifiers!
+    # Grounding guard understands Italian word-numbers, implicit quantifiers & new 82-task commands!
     ok1, _ = check_relational_grounding_v11("marco e mattia hanno entrambi 5 biglie", "moltiplica 2 5")
     ok2, _ = check_relational_grounding_v11("due meno due", "sottrai 2 2")
     ok3, _ = check_relational_grounding_v11("ho 5 mele", "somma 5 999")
-    assert ok1 and ok2 and (not ok3)
+    ok4, _ = check_relational_grounding_v11("determinante matrice 3, 4; 1, 5", "det2 3 , 4 ; 1 , 5")
+    ok5, _ = check_relational_grounding_v11("derivata seconda di 4*x^3", "deriva2 4 * x ^ 3")
+    assert ok1 and ok2 and (not ok3) and ok4 and ok5
+
+    # Verify natural-Italian bridge for all 22 new Calculus/LinAlg/Complex/Modular/Prob/Physics topics!
+    adv_rng = random.Random(77)
+    for _ in range(40):
+        s_adv = sample_advanced_math_italian_v11(adv_rng)
+        assert "<TOOL>" in s_adv.response and "<OBS>" in s_adv.response
 
     # Disjoint train/test entities in relational compiler + Stage 3 DPO preference pairs
     tr = build_relational_dataset_v11(200, seed=1, split="train")

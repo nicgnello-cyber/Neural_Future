@@ -619,28 +619,205 @@ def sample_multiturn_stateful_conversation(rng: random.Random, split: str = "tra
     return RelationalSampleV11("multiturn_delta_state", prompt, resp, answerable=True)
 
 
+def sample_advanced_math_italian_v11(rng: random.Random) -> RelationalSampleV11:
+    """Translate natural Italian Calculus, Linear Algebra, Complex, Modular, Probability, Geometry & Physics
+    questions into exact `<TOOL> ... </TOOL><OBS> ... </OBS>` calls to `MathNetV11-Pro` (82-family bridge!)."""
+    from neurosleep.v11.math_dataset_v11 import sample_math_batch_item_v11
+
+    topic = rng.choice([
+        "deriva_alto", "deriva2", "integra", "integrale_def", "limite", "logaritmo",
+        "det2", "det3", "mat_traccia", "prodotto_scalare", "prodotto_vettoriale",
+        "sistema2x2_avanzato", "complesso", "potenza_mod", "inverso_mod",
+        "base_conv", "permuta", "probabilita", "varianza", "geometria", "retta", "fisica_avanzata",
+    ])
+    item = sample_math_batch_item_v11(rng, task=topic)
+    cmd = item["prompt_str"].rstrip("=").strip()
+    ans = item["answer_str"]
+
+    # Build natural Italian question phrasing per mathematical domain
+    if topic == "deriva_alto":
+        expr = cmd.removeprefix("deriva ").strip()
+        prompt = rng.choice([
+            f"Calcola la derivata di {expr}.",
+            f"deriva {expr.replace(' * ', '*')}",
+            f"Qual è la derivata prima rispetto a x di {expr}?",
+        ])
+        expl = f"La derivata è {ans}."
+    elif topic == "deriva2":
+        expr = cmd.removeprefix("deriva2 ").strip()
+        prompt = rng.choice([
+            f"Calcola la derivata seconda di {expr}.",
+            f"Qual è f''(x) per la funzione f(x) = {expr}?",
+        ])
+        expl = f"La derivata seconda è {ans}."
+    elif topic == "integra":
+        expr = cmd.removeprefix("integra ").strip()
+        prompt = rng.choice([
+            f"Calcola l'integrale indefinito di {expr} dx.",
+            f"Qual è una primitiva del polinomio {expr}?",
+        ])
+        expl = f"L'integrale indefinito è {ans} + C."
+    elif topic == "integrale_def":
+        body = cmd.removeprefix("integrale ").strip()
+        p = [x.strip() for x in body.split(",")]
+        prompt = f"Calcola l'integrale definito da {p[0]} a {p[1]} di {p[2]} dx."
+        expl = f"L'integrale definito vale {ans}."
+    elif topic == "limite":
+        body = cmd.removeprefix("limite ").strip()
+        prompt = f"Calcola il limite: {body}."
+        expl = f"Il valore del limite è {ans}."
+    elif topic == "logaritmo":
+        body = cmd.removeprefix("log ").strip()
+        b, n = [x.strip() for x in body.split(",")]
+        prompt = rng.choice([
+            f"Quanto vale il logaritmo in base {b} di {n}?",
+            f"Calcola log_{b}({n}).",
+        ])
+        expl = f"Il logaritmo in base {b} di {n} è {ans}."
+    elif topic == "det2":
+        body = cmd.removeprefix("det2 ").strip()
+        prompt = f"Calcola il determinante della matrice 2x2 con righe ({body})."
+        expl = f"Il determinante 2x2 è {ans}."
+    elif topic == "det3":
+        body = cmd.removeprefix("det3 ").strip()
+        prompt = f"Calcola il determinante della matrice 3x3: {body}."
+        expl = f"Il determinante 3x3 è {ans}."
+    elif topic == "mat_traccia":
+        body = cmd.removeprefix("mat2 ").strip()
+        prompt = f"Calcola il prodotto matrice-vettore 2x2: {body}."
+        expl = f"Il vettore risultante è ({ans})."
+    elif topic == "prodotto_scalare":
+        body = cmd.removeprefix("scalare ").strip()
+        u, v = [x.strip() for x in body.split(";")]
+        prompt = f"Calcola il prodotto scalare tra i vettori ({u}) e ({v})."
+        expl = f"Il prodotto scalare è {ans}."
+    elif topic == "prodotto_vettoriale":
+        body = cmd.removeprefix("vettoriale ").strip()
+        u, v = [x.strip() for x in body.split(";")]
+        prompt = f"Calcola il prodotto vettoriale 3D tra ({u}) e ({v})."
+        expl = f"Il prodotto vettoriale è ({ans})."
+    elif topic == "sistema2x2_avanzato":
+        body = cmd.removeprefix("sistema ").strip()
+        prompt = f"Risolvi il sistema lineare: {body}."
+        if ans == "identita":
+            expl = "Il sistema è indeterminato (infinite soluzioni: le due equazioni sono equivalenti)."
+        elif ans == "nessuna":
+            expl = "Il sistema è impossibile: non ammette alcuna soluzione."
+        else:
+            expl = f"La soluzione del sistema è {ans}."
+    elif topic == "complesso":
+        body = cmd.removeprefix("complesso ").strip()
+        if body.startswith("mod2 "):
+            prompt = f"Calcola il modulo al quadrato del numero complesso {body[5:]}."
+            expl = f"Il modulo al quadrato vale {ans}."
+        else:
+            prompt = f"Calcola l'operazione tra numeri complessi: {body}."
+            expl = f"Il risultato complesso è {ans}."
+    elif topic == "potenza_mod":
+        a, e, m = [x.strip() for x in cmd.removeprefix("potmod ").split(",")]
+        prompt = f"Quanto fa {a}^{e} modulo {m}?"
+        expl = f"{a}^{e} mod {m} = {ans}."
+    elif topic == "inverso_mod":
+        a, m = [x.strip() for x in cmd.removeprefix("invmod ").split(",")]
+        prompt = f"Qual è l'inverso moltiplicativo di {a} modulo {m}?"
+        expl = (
+            f"Non esiste inverso modulo {m} perché MCD({a}, {m}) != 1."
+            if ans == "nessuna"
+            else f"L'inverso di {a} modulo {m} è {ans}."
+        )
+    elif topic == "base_conv":
+        b1, b2, val = [x.strip() for x in cmd.removeprefix("base ").split(",")]
+        names_b = {"dec": "decimale", "bin": "binaria", "hex": "esadecimale"}
+        prompt = f"Converti il numero {val} dalla base {names_b[b1]} alla base {names_b[b2]}."
+        expl = f"In base {names_b[b2]} il numero è {ans}."
+    elif topic == "permuta":
+        n, k = [x.strip() for x in cmd.removeprefix("permuta ").split(",")]
+        prompt = f"Quante disposizioni semplici (permutazioni) di {n} oggetti presi a gruppi di {k} esistono?"
+        expl = f"Il numero di disposizioni P({n}, {k}) è {ans}."
+    elif topic == "probabilita":
+        body = cmd.removeprefix("probabilita ").strip()
+        if body.startswith("non "):
+            k, n = [x.strip() for x in body[4:].split(",")]
+            prompt = f"Un evento ha {k} casi favorevoli su {n} equiprobabili. Qual è la probabilità dell'evento contrario?"
+        elif body.startswith("somma "):
+            s = body.split()[1]
+            prompt = f"Lanciando due dadi a 6 facce, qual è la probabilità che la somma sia {s}?"
+        else:
+            k, n = [x.strip() for x in body.split(",")]
+            prompt = f"Ci sono {k} casi favorevoli su {n} possibili. Qual è la probabilità in frazione ridotta?"
+        expl = f"La probabilità esatta è {ans}."
+    elif topic == "varianza":
+        body = cmd.removeprefix("varianza ").strip()
+        prompt = f"Calcola la varianza dei valori: {body}."
+        expl = f"La varianza esatta è {ans}."
+    elif topic == "geometria":
+        body = cmd.removeprefix("geometria ").strip()
+        if body.startswith("triangolo "):
+            b, h = [x.strip() for x in body[10:].split(",")]
+            prompt = f"Qual è l'area di un triangolo con base {b} e altezza {h}?"
+        elif body.startswith("cerchio "):
+            r = body[8:].strip()
+            prompt = f"Qual è l'area esatta di un cerchio di raggio {r}?"
+        elif body.startswith("trapezio "):
+            b1, b2, h = [x.strip() for x in body[9:].split(",")]
+            prompt = f"Qual è l'area di un trapezio con basi {b1} e {b2} e altezza {h}?"
+        elif body.startswith("volume "):
+            a, b, c = [x.strip() for x in body[7:].split(",")]
+            prompt = f"Qual è il volume di un parallelepipedo di lati {a}, {b} e {c}?"
+        else:
+            pts = body.removeprefix("punto_medio ").strip()
+            prompt = f"Qual è il punto medio tra i due punti {pts}?"
+        expl = f"Il risultato geometrico è {ans}."
+    elif topic == "retta":
+        pts = cmd.removeprefix("retta ").strip()
+        p1, p2 = [x.strip() for x in pts.split(";")]
+        prompt = f"Trova l'equazione della retta passante per i punti ({p1}) e ({p2})."
+        expl = f"L'equazione della retta è {ans}."
+    else:
+        body = cmd.removeprefix("fisica ").strip()
+        toks = body.split()
+        law = toks[0]
+        v1, v2 = [x.strip() for x in body[len(law):].split(",")]
+        ph_q = {
+            "forza": f"Un corpo di massa {v1} kg accelera a {v2} m/s^2. Qual è la forza in Newton?",
+            "energia": f"Un corpo di massa {v1} kg si muove a velocità {v2} m/s. Qual è la sua energia cinetica in Joule?",
+            "lavoro": f"Una forza di {v1} N sposta un oggetto per {v2} m. Quanto lavoro compie in Joule?",
+            "potenza_fis": f"Un circuito lavora a {v1} V con corrente {v2} A. Qual è la potenza elettrica in Watt?",
+            "pressione": f"Una forza di {v1} N agisce su una superficie di {v2} m^2. Qual è la pressione in Pascal?",
+            "densita": f"Un materiale ha massa {v1} kg e volume {v2} m^3. Qual è la sua densità?",
+        }
+        prompt = ph_q[law]
+        expl = f"Il risultato fisico è {ans}."
+
+    resp = f"<TOOL> {cmd} </TOOL><OBS> {ans} </OBS> {expl}"
+    return RelationalSampleV11(f"adv_math_{topic}", prompt, resp, answerable=True)
+
+
 def build_relational_dataset_v11(n_samples: int, seed: int = 11, split: str = "train") -> list[dict[str, Any]]:
     """Generate a rich, balanced compositional relational dataset (train/test entity-disjoint!)."""
     rng = random.Random(seed + (100000 if split == "test" else 0))
     rows: list[dict[str, Any]] = []
     while len(rows) < n_samples:
         u = rng.random()
-        if u < 0.19:
+        if u < 0.16:
             s = sample_entity_binding(rng, split=split)
             rows.append(dict(family=s.family, prompt=s.prompt, response=s.response, answerable=s.answerable))
-        elif u < 0.30:
+        elif u < 0.27:
             s = sample_multiturn_stateful_conversation(rng, split=split)
             rows.append(dict(family=s.family, prompt=s.prompt, response=s.response, answerable=s.answerable))
-        elif u < 0.42:
+        elif u < 0.37:
             s = sample_transitivity_and_order(rng, split=split)
             rows.append(dict(family=s.family, prompt=s.prompt, response=s.response, answerable=s.answerable))
-        elif u < 0.50:
+        elif u < 0.44:
             s = sample_causal_counterfactual(rng)
             rows.append(dict(family=s.family, prompt=s.prompt, response=s.response, answerable=s.answerable))
-        elif u < 0.76:
+        elif u < 0.64:
             s = sample_compositional_math_tool(rng, split=split)
             rows.append(dict(family=s.family, prompt=s.prompt, response=s.response, answerable=s.answerable))
-        elif u < 0.86:
+        elif u < 0.80:
+            s = sample_advanced_math_italian_v11(rng)
+            rows.append(dict(family=s.family, prompt=s.prompt, response=s.response, answerable=s.answerable))
+        elif u < 0.88:
             pos, neg = sample_negated_instruction_pair(rng)
             rows.append(dict(family=pos.family, prompt=pos.prompt, response=pos.response, answerable=pos.answerable))
             if len(rows) < n_samples:

@@ -23,12 +23,23 @@ from neurosleep.vocab import END, EQ, PAD, PIPE, SEMI, SEP
 from neurosleep.v10.vocab_v10 import ID_TO_TOKEN_V10
 from neurosleep.v11.brain_v11 import RMSNormV11, SwiGLUFFN
 
-V11_EXTRA_TOKENS: tuple[str, ...] = ("identita", "<=", ">=")
+V11_EXTRA_TOKENS: tuple[str, ...] = (
+    "identita", "<=", ">=",
+    # v11-Pro MAX: Calculus, Linear Algebra, Complex, Modular, Probability, Analytic Geometry & Physics (82 families!)
+    "deriva2", "integra", "integrale", "limite", "log", "->", "inf",
+    "det2", "det3", "mat2", "scalare", "vettoriale",
+    "complesso", "i", "mod2",
+    "potmod", "invmod", "base", "bin", "hex", "dec",
+    "permuta", "probabilita", "varianza",
+    "geometria", "retta", "pi", "triangolo", "cerchio", "trapezio", "volume", "punto_medio",
+    "fisica", "forza", "energia", "lavoro", "potenza_fis", "pressione", "densita",
+)
 ID_TO_TOKEN_V11: tuple[str, ...] = ID_TO_TOKEN_V10 + V11_EXTRA_TOKENS
 TOKEN_TO_ID_V11: dict[str, int] = {tok: idx for idx, tok in enumerate(ID_TO_TOKEN_V11)}
 VOCAB_SIZE_V11: int = len(ID_TO_TOKEN_V11)
+assert len(TOKEN_TO_ID_V11) == VOCAB_SIZE_V11, "Duplicate token in ID_TO_TOKEN_V11!"
 
-_SYM_V11_RE = re.compile(r"<=|>=|[0-9]+|[a-zA-Z_][a-zA-Z0-9_]*|[^\s]")
+_SYM_V11_RE = re.compile(r"<=|>=|->|[0-9]+|[a-zA-Z_][a-zA-Z0-9_]*|[^\s]")
 _DEC_COMMA_RE = re.compile(r"(?<=\d),(?=\d)")
 
 
@@ -89,7 +100,7 @@ def decode_tokens_v11(ids: list[int], show_work: bool = False) -> str:
     for t in toks:
         if out and len(t) == 1 and t.isdigit() and out[-1][-1].isdigit():
             out[-1] += t
-        elif out and t.isdigit() and out[-1] == "-" and (len(out) == 1 or out[-2] in ("=", ",", ";", "|", "(", "~", "<", ">", "+", "*", "/", "^")):
+        elif out and t.isdigit() and out[-1] == "-" and (len(out) == 1 or out[-2] in ("=", ",", ";", "|", "(", "~", "<", ">", "<=", ">=", "->", "+", "*", "/", "^")):
             out[-1] += t
         else:
             out.append(t)

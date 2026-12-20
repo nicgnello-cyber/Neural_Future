@@ -65,7 +65,7 @@ def normalize_formal_cmd_v11(raw_cmd: str) -> str:
     if "^" in c and ("^ 2" in c or "^2" in c):
         c = re.sub(r"^risolvi\s+2\b", "risolvi2", c)
     # Protect decimal numbers and command identifiers (`risolvi2`) while spacing operators!
-    c = re.sub(r"([+\-*/^=(),;<>~{}?])", r" \1 ", c)
+    c = re.sub(r"(<=|>=|->|[+\-*/^=(),;<>~{}?])", r" \1 ", c)
     c = re.sub(r"(?<![a-z0-9_])(\d+)\s*x\b", r"\1 * x", c)
     c = re.sub(r"(?<![a-z0-9_])(\d+)\s*y\b", r"\1 * y", c)
     c = re.sub(r"\s+", " ", c).strip()
@@ -75,18 +75,29 @@ def normalize_formal_cmd_v11(raw_cmd: str) -> str:
     return c
 
 
+_STANDALONE_NUM_RE = re.compile(r"(?<![a-z_])\d+(?:\.\d+)?(?![a-z_])")
+
+
 def check_relational_grounding_v11(context_text: str, formal_cmd: str) -> tuple[bool, str]:
     """Verify every numeric operand in `formal_cmd` is grounded in `context_text` (digits, decimals, or Italian words)."""
     ctx_norm = normalize_input_v11(context_text).lower()
     allowed: set[str] = set(_NUM_RE.findall(ctx_norm))
-    # Also allow integer parts of decimals and small algebraic constants 0, 1, 2 for derivatives/equations
+    # Also allow Italian lexical numbers (`due`, `tre`, `mezzo`, ...) and algebraic/domain constants
     for tok in re.findall(r"[a-zàèéìòù]+", ctx_norm):
         if tok in _LEXICAL_NUMS:
             allowed.update(_LEXICAL_NUMS[tok])
-    if formal_cmd.startswith(("risolvi", "deriva", "disequazione", "sistema", "espandi", "semplifica")):
+    if formal_cmd.startswith((
+        "risolvi", "deriva", "integra", "integrale", "limite", "disequazione",
+        "sistema", "espandi", "semplifica", "complesso", "retta",
+    )):
         allowed.update({"0", "1", "2"})
+    if formal_cmd.startswith("probabilita"):
+        allowed.update({"1", "6", "36", "52", "100"})
+    if formal_cmd.startswith("base"):
+        allowed.update({"2", "8", "10", "16"})
 
-    cmd_nums = _NUM_RE.findall(formal_cmd)
+    # Ignore digits embedded inside command identifiers (`risolvi2`, `deriva2`, `det2`, `det3`, `mat2`, `mod2`)
+    cmd_nums = _STANDALONE_NUM_RE.findall(formal_cmd)
     missing = [n for n in cmd_nums if n not in allowed]
     if missing:
         return False, f"ungrounded_operands:{missing}"
