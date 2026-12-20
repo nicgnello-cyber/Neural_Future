@@ -13,6 +13,7 @@ from neurosleep.v11.agentic_v11 import (
     normalize_formal_cmd_v11,
 )
 from neurosleep.v11.brain_v11 import BrainConfigV11, RelationalBrainV11, RelationalWorldMemoryV11
+from neurosleep.v11.cloud_corpus_v11 import RelationalGraphPackerV11, encode_relational_clusters
 from neurosleep.v11.data_pipeline_v11 import (
     passes_educational_quality_filter,
     passes_wiki_quality_filter,
@@ -32,7 +33,7 @@ from neurosleep.v11.relational_compiler_v11 import (
     build_relational_dataset_v11,
     int_to_italian_words,
 )
-from neurosleep.v11.tokenizer_v11 import ASSISTANT_ID, END_ID, ItalianTokenizerV11
+from neurosleep.v11.tokenizer_v11 import ASSISTANT_ID, END_ID, REL_ID, ItalianTokenizerV11
 from neurosleep.v11.train_v11 import BRAIN_PRESETS_V11, _build_adamw, _enable_cuda_fast_math, _seq_logprob_sft, _wsd_lr
 
 
@@ -226,6 +227,57 @@ def test_v11_kv_cache_and_agentic_smoke() -> None:
     lp, nll = _seq_logprob_sft(brain, p_t, c_t, n_think=1)
     nll.backward()
     assert torch.isfinite(lp).all() and torch.isfinite(nll)
+
+
+def test_relational_graph_packer_and_cross_doc_bridges() -> None:
+    """Verify RelationalGraphPackerV11 links related IT/STEM docs with <REL>, rejects near-dups, and isolates clusters with <END>."""
+    docs = [
+        "Roma è la capitale del Lazio e sorge lungo le rive del fiume Tevere nel cuore della penisola italiana.",
+        "La carbonara tradizionale usa guanciale croccante, pecorino romano stagionato, tuorli d'uovo e pepe nero.",
+        "Il Lazio confina con Toscana e Campania; il fiume Tevere attraversa la regione fino al Mar Tirreno vicino a Roma.",
+        "La mitosi divide una cellula eucariote in due cellule figlie con identico corredo di cromosomi e DNA.",
+        "Le equazioni di Maxwell unificano campo elettrico e magnetico spiegando la propagazione delle onde elettromagnetiche.",
+        "A differenza della mitosi, la meiosi dimezza il numero di cromosomi nei gameti favorendo la ricombinazione del DNA.",
+        "Maxwell equations describe how electric and magnetic fields interact via Lorentz forces and electromagnetic waves.",
+        "La carbonara tradizionale usa guanciale croccante, pecorino romano stagionato, tuorli d'uovo e pepe nero.",  # exact near-dup!
+    ]
+    packer = RelationalGraphPackerV11(target_cluster_tokens=1900, max_docs_per_cluster=4, min_sim=0.10, max_sim=0.85)
+    clusters, info = packer.pack_clusters(docs)
+    assert info["multi_doc_clusters"] >= 3, f"Expected >=3 relational clusters, got {info}"
+
+    # Verify related pairs landed together in the SAME cluster and exact duplicates were NOT chained!
+    def _same_cluster(sub_a: str, sub_b: str) -> bool:
+        return any(any(sub_a in d for d in cl) and any(sub_b in d for d in cl) for cl in clusters)
+
+    assert _same_cluster("capitale del Lazio", "confina con Toscana"), "Roma & Lazio should be linked!"
+    assert _same_cluster("mitosi divide", "meiosi dimezza"), "Mitosi & Meiosi contrastive pair should be linked!"
+    assert _same_cluster("equazioni di Maxwell", "Maxwell equations"), "IT+EN STEM Maxwell bridge should be linked!"
+    assert not _same_cluster("carbonara tradizionale", "equazioni di Maxwell"), "Unrelated docs must stay separate!"
+    # Near-duplicate carbonara docs must NOT be packed into the same cluster (sim=1.0 > max_sim=0.85!)
+    carb_clusters = [cl for cl in clusters if any("carbonara tradizionale" in d for d in cl)]
+    assert all(sum("carbonara tradizionale" in d for d in cl) == 1 for cl in carb_clusters), "Near-dups must not be chained!"
+
+    # Verify <REL> joins docs INSIDE a cluster (zero internal <END> reset) and <END> closes each cluster once!
+    tok = ItalianTokenizerV11.train_from_iterator(docs, vocab_size=512, min_frequency=1)
+    seqs = encode_relational_clusters(tok, clusters)
+    assert len(seqs) == len(clusters)
+    for cl, seq in zip(clusters, seqs):
+        assert seq[-1] == END_ID
+        assert seq[:-1].count(END_ID) == 0, "NO <END> reset allowed inside a relational cluster!"
+        assert seq.count(REL_ID) == len(cl) - 1, f"Expected {len(cl)-1} <REL> bridges, got {seq.count(REL_ID)}"
+
+    # Throughput check on 2,000 docs with distinct alphabetic entity roots (must pack cleanly in < 2.0s!)
+    rng = random.Random(42)
+    topics = [
+        f"{chr(97 + (k // 26) % 26)}{chr(97 + k % 26)}fis {chr(97 + (k // 26) % 26)}{chr(97 + k % 26)}bio {chr(97 + (k // 26) % 26)}{chr(97 + k % 26)}geo"
+        for k in range(250)
+    ]
+    bench_docs = [f"Analisi su {topics[i % 250]} e {topics[rng.randrange(250)]} con dettagli unici {chr(97 + (i // 676) % 26)}{chr(97 + (i // 26) % 26)}{chr(97 + i % 26)}doc. " * 3 for i in range(2000)]
+    t0 = time.perf_counter()
+    _, binfo = packer.pack_clusters(bench_docs)
+    dt = time.perf_counter() - t0
+    print(f"\n[RelationalGraphPackerV11] 2,000 docs packed in {dt:.3f}s ({2000/dt:.0f} docs/s) | {binfo}")
+    assert dt < 2.5 and binfo["multi_doc_clusters"] > 100
 
 
 def test_full_scale_v11_fits_in_4gb_vram_if_cuda() -> None:

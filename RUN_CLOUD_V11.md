@@ -1,6 +1,6 @@
 # NeuroSleep v11-Pro — Guida Training su GPU Cloud (H100 / A100 / RTX 4090)
 
-Senza il tetto dei 4 GB di VRAM in training, **`NeuroSleep v11-Pro`** libera tutte le sue capacità di frontiera (**Gated Delta-Rule / *Titans* Associative Memory**, **`seq_len = 2.048`**, **Multi-Turno vero**, **`vocab = 32.768` BPE**, **Causal Left-Overlap Chunk Encoder**, **`Local-Window Decoder W=32`**, **`3,9 MILIARDI` di token solo top-IQ + STEM bilingue**, **`MathNetV11-Pro` 50,4M 100% denso 12 cifre + GRPO 60 task**, **SFT + DPO**) — e i due modelli insieme (`277,6M` parametri totali!) sono stati **misurati dal vivo sulla tua RTX 3050 4 GB a `1,17 GB` VRAM di picco in `BF16`**, girando istantaneamente in locale!
+Senza il tetto dei 4 GB di VRAM in training, **`NeuroSleep v11-Pro`** libera tutte le sue capacità di frontiera (**Gated Delta-Rule / *Titans* Associative Memory**, **`seq_len = 2.048`**, **Multi-Turno vero**, **`vocab = 32.768` BPE**, **Causal Left-Overlap Chunk Encoder**, **`Local-Window Decoder W=32`**, **`3,9 MILIARDI` di token solo top-IQ + STEM bilingue impacchettati via *Relational Graph Packing* con ponti `<REL>`**, **`MathNetV11-Pro` 50,4M 100% denso 12 cifre + GRPO 60 task**, **SFT + DPO**) — e i due modelli insieme (`277,6M` parametri totali!) sono stati **misurati dal vivo sulla tua RTX 3050 4 GB a `1,17 GB` VRAM di picco in `BF16`**, girando istantaneamente in locale!
 
 ## Confronto Preset (`scripts/run_cloud_v11.sh <preset>`)
 
