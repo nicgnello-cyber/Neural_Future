@@ -383,6 +383,7 @@ def build_cloud_pro_corpus_v11(
 
     tok_path = out_dir / "tokenizer_v11.json"
     tok = ItalianTokenizerV11.train_from_iterator(tok_sample, vocab_size=vocab_size, min_frequency=4)
+    assert tok.backend == "hf", f"Expected Rust HF BPE backend, got {tok.backend!r}! Install tokenizers==0.21.4."
     tok.save(tok_path)
     print(f"  [Tokenizer v11-Pro] vocab={tok.vocab_size} ({tok.backend}) -> {tok_path}", flush=True)
 

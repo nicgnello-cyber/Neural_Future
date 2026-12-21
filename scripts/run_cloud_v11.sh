@@ -14,7 +14,8 @@ echo " NeuroSleep v11-Pro MAX Cloud Frontier Pipeline | preset=${PRESET}"
 echo "========================================================================="
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
 
-pip install -q pyarrow tokenizers requests
+export PIP_BREAK_SYSTEM_PACKAGES=1
+pip install -q pyarrow tokenizers==0.21.4 requests
 
 if [ "${PRESET}" = "pro200m" ]; then
     DATA_DIR="${DATA_DIR:-data_v11_pro_max}"
