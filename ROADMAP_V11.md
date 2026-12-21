@@ -121,17 +121,27 @@ Ogni checkpoint `v11` viene valutato automaticamente su **tutti** i casi di red-
 
 ---
 
-## 5. Orizzonte `v12` — Matematica Concettuale Avanzata, Dimostrazioni Formali & Fisica
+## 5. Orizzonte `v12` — Proof-State World Model Universale, Dimostrazioni Formali, Fisica & Anti-Pappagallo Ad Hoc
 
-Obiettivi già fissati per la prossima generazione (dopo il completamento del training cloud `v11-Pro MAX`):
-1. **Core Matematico Concettuale su AST & Invarianti (`MathNet v12`):**
-   - Evolvere `MathNet` verso un Core che manipola **rappresentazioni concettuali di alberi AST, teoremi e trasformazioni simboliche** nello spazio latente (Math-JEPA + Universal Loops + Verifier calibrato), tenendo le cifre atomiche solo per l'input/output numerico esatto.
-2. **Dimostrazioni Formali & Ragionamento Deduttivo Passo-Passo:**
-   - **Dimostrazioni verificabili a passi:** induzione matematica (caso base → ipotesi induttiva → passo induttivo), dimostrazioni per assurdo (irrazionalità, divisibilità, parità), disuguaglianze algebriche (`AM-GM`, `Cauchy-Schwarz`), teoria dei numeri (congruenze, divisibilità, Euclide), deduzione naturale e logica del primo ordine con catena di lemmi espliciti (`ipotesi → lemma → regola → QED`) e **Verifier + GRPO RL** su correttezza di ogni singolo passo (o verifica stile mini-Lean/micro-prover!).
-   - **Analisi & Algebra Avanzata:** regola del prodotto/catena/quoziente (`sin`, `cos`, `exp`, `ln`), equazioni differenziali elementari (`ODE` 1°/2° ordine), serie/sommatorie, autovalori $2\times 2$ e spazi vettoriali.
-3. **Fisica Concettuale & Analisi Dimensionale:**
-   - **Motore di Analisi Dimensionale e Unità (`[M, L, T, I, Θ]`):** il modello verifica fisicamente che le unità tornino prima di calcolare!
-   - **Nuove aree di fisica:** cinematica 1D/2D (moto parabolico, accelerato, circolare), dinamica e piano inclinato / attrito, conservazione di energia e quantità di moto (urti elastici/anelastici), gravitazione universale, elettromagnetismo base (Coulomb, Ohm/Kirchhoff serie-parallelo, campo elettrico/magnetico, forza di Lorentz), termodinamica (gas ideali $PV=nRT$, primo principio, rendimento Carnot) e onde/ottica (Snell, lenti).
-4. **Upgrade Dialogo & Kernel:**
-   - **Kernel Triton chunkwise parallelo per `Gated DeltaNet`** (`~2×` più veloce su `4k–8k` token).
-   - **Arricchimento SFT dialogo umano italiano naturale** per unire rigore matematico/fisico a una conversazione ancora più fluida e umana.
+Obiettivi fissati per la prossima generazione (dopo il completamento del training cloud `v11-Pro MAX`):
+
+### A. Architettura Universale per Dimostrazioni & Fisica (`MathNet v12`)
+1. **Proof-State World Model `(Contesto Γ, Obiettivo G)`:** invece di famiglie rigide di esercizi, ogni problema di qualsiasi ramo (aritmetica, algebra, insiemi, analisi, geometria, fisica) è rappresentato come stato formale `[Assiomi + Definizioni + Ipotesi + Lemmi dimostrati ⊢ Goal]`.
+2. **Operatori Universali di Ragionamento (Forward + Backward Chaining in `DeltaNet`):**
+   - `UNFOLD(def)` (espansione definizioni), `REWRITE(eq)` (riscrittura algebrica/strutturale), `INTRO` / `INSTANTIATE` / `WITNESS` (quantificatori `∀`/`∃`), `APPLY(lemma)` (ragionamento a ritroso per sotto-obiettivi!), `SPLIT_CASES`, `INDUCT`, `CONTRAPOSITIVE`, `CONTRADICT`, `COUNTEREXAMPLE(t)` e `DIM_CHECK` (analisi dimensionale fisica `[M, L, T, I, Θ]`).
+   - **Core Concettuale su AST & Isomorfismi Strutturali (Math-JEPA + Universal Loops + Search guidata dal Verifier):** riconosce la stessa struttura logica anche cambiando simboli o dominio (es. linearità in algebra = derivate = integrali = circuiti lineari; transitività su `<` = `⊆` = divisibilità `|`).
+3. **Domini Coperti:**
+   - **Logica & Fondamenti:** quantificatori `∀`/`∃`, insiemi, funzioni (iniettive/suriettive/biiettive, inverse, composizione), relazioni d'equivalenza/ordine, invarianti/monovarianti, principio dei cassetti.
+   - **Algebra & Analisi Avanzata:** congruenze $\mathbb{Z}/m\mathbb{Z}$, spazi vettoriali (basi, dipendenza lineare, nucleo/immagine, autovalori $2\times 2$), disuguaglianze (`AM-GM`, `Cauchy-Schwarz`), derivate composte (`sin/cos/exp/ln`, catena/prodotto/quoziente), ODE 1°/2° ordine, serie.
+   - **Fisica Concettuale & Analisi Dimensionale:** verifica dimensionale prima del calcolo, cinematica 1D/2D, dinamica/attrito, conservazione energia e quantità di moto (urti), gravitazione, elettromagnetismo (Coulomb, Kirchhoff, Lorentz), termodinamica ($PV=nRT$, Carnot) e ottica/onde.
+
+### B. I 5 Controlli Anti-Pappagallo Ad Hoc per le Dimostrazioni (impossibile memorizzare!)
+1. **α-Renaming & Permutazione Simboli:** rinomina sistematica di variabili, funzioni e ordine delle ipotesi (`x,y,f → α,β,φ`) — il pappagallo crolla, il ragionatore concettuale mantiene la stessa accuratezza.
+2. **Premise-Ablation & Distractor Trap:** rimozione chirurgica di una singola ipotesi necessaria (es. togliere $x > 0$ o la primalità di $p$) o aggiunta di ipotesi irrilevanti — il modello NON deve mai sparare *"QED!"* a memoria, ma rispondere **`IMPROVABLE / MANCA IPOTESI`**!
+3. **False-Conjecture Adversarial Suite:** congetture "quasi vere" ma false (es. $n^2+n+41$ sempre primo, o $a \mid bc \Rightarrow a \mid b \lor a \mid c$ senza $a$ primo) — il modello deve **rifiutare la prova e produrre un controesempio esatto** (`n=40`, `a=6, b=2, c=3`).
+4. **Alien-Axiom World Test (Anti-Memorizzazione Assoluto):** assiomi e operatori inventati al volo nel prompt (`★`, regole mai viste in nessun libro!) da cui derivare una proprietà usando *solo* quelle regole → misura al 100% deduzione pura zero-memorizzazione!
+5. **Micro-Kernel Verificatore Passo-Passo (stile mini-Lean in training/GRPO, zero Python a inferenza):** ogni singolo passo viene controllato formalmente (`regola + premesse valide`); qualsiasi salto logico (*"è ovvio che..."*) azzera la ricompensa (`reward = 0`)!
+
+### C. Upgrade Infrastruttura & Dialogo `v12`
+- **Kernel Triton chunkwise parallelo per `Gated DeltaNet`** (`~2×` più veloce su `4k–8k` token).
+- **Arricchimento SFT dialogo umano italiano naturale** per unire rigore dimostrativo/fisico a una conversazione ancora più fluida e umana.
