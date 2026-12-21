@@ -142,6 +142,9 @@ Obiettivi fissati per la prossima generazione (dopo il completamento del trainin
 4. **Alien-Axiom World Test (Anti-Memorizzazione Assoluto):** assiomi e operatori inventati al volo nel prompt (`★`, regole mai viste in nessun libro!) da cui derivare una proprietà usando *solo* quelle regole → misura al 100% deduzione pura zero-memorizzazione!
 5. **Micro-Kernel Verificatore Passo-Passo (stile mini-Lean in training/GRPO, zero Python a inferenza):** ogni singolo passo viene controllato formalmente (`regola + premesse valide`); qualsiasi salto logico (*"è ovvio che..."*) azzera la ricompensa (`reward = 0`)!
 
-### C. Upgrade Infrastruttura & Dialogo `v12`
-- **Kernel Triton chunkwise parallelo per `Gated DeltaNet`** (`~2×` più veloce su `4k–8k` token).
+### C. Upgrade Infrastruttura, Ottimizzazione Cloud & Dialogo `v12`
+- **Kernel Triton chunkwise parallelo per `Gated DeltaNet`** (stile *FlashLinearAttention*): elimina il ciclo Python sequenziale da `128–256` iterazioni che su `v11-Pro` limita la RTX PRO 6000 Blackwell a `~46–55k tok/s` (`69–86%` GPU) → obiettivo **`150k+ tok/s`** (`~3×` più veloce / `3×` meno spesa cloud, abilitando `4k–8k` token nativi!).
+- **Separazione CPU/GPU su Network Volume (Risparmio `~$5–8` a run):** costruire e impacchettare il corpus (`cloud_corpus_v11.py`, `~2,3h` su CPU pura) su un **Pod CPU economico (`~$0,15/h`)** collegato a un Network Volume, spegnerlo e accendere la GPU (`$2,69/h`) **solo** quando `pretrain_train.bin` + `pretrain_hq_anneal.bin` sono già pronti!
+- **Training `MathNet` & `Brain` senza sprechi:** se `MathNet` gira in parallelo al corpus, proteggere sempre con lockfile `.mathnet_running`/`.mathnet_done`; conservare sempre sia il checkpoint SFT (`mathnet_v11.pt`) sia GRPO (`mathnet_v11_grpo.pt`) e selezionare automaticamente il migliore per `overall_acc`!
+- **Pin esplicito `tokenizers==0.21.4` + `PIP_BREAK_SYSTEM_PACKAGES=1` + `assert tok.backend == "hf"`:** evita il silent fallback Python `(py)` causato da `tokenizers 1.0.0` (che raddoppiava il numero di token) e il blocco PEP 668 su Ubuntu 24.04.
 - **Arricchimento SFT dialogo umano italiano naturale** per unire rigore dimostrativo/fisico a una conversazione ancora più fluida e umana.

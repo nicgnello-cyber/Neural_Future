@@ -19,10 +19,19 @@ cd Neural_Future
 bash scripts/run_cloud_v11.sh pro200m
 ```
 
+## Best Practice Cloud verificate sul campo (RTX PRO 6000 96 GB Blackwell — `2026-12-21`)
+1. **Costruisci il corpus `6,8B` su un Pod CPU economico (`~$0,15/h`) + Network Volume (`80 GB`), poi monta il volume sulla GPU:** evita di pagare `$2,69/h` durante le `~2,3h` di streaming/Graph-Packing su CPU!
+2. **Throughput reale misurato su `1× RTX PRO 6000 96 GB` (`PyTorch 2.8+cu128`, `--no-checkpoint --compile`):**
+   - `pro200m` (`227,2M`, `seq=2048, mb=16×8`): `~45.800 tok/s`, `78,0 GB` VRAM *(serve GPU ≥ 96 GB senza checkpointing!)*.
+   - `pro200m` (`227,2M`, `seq=1024, mb=32×4`, **Strada 1 dentro \$40**): `~51.400+ tok/s`, `66,8–73,6 GB` VRAM → `11.000` step (`1,44B` token + `288M` High-IQ Anneal) + SFT `6k` + DPO `1,5k` + Eval tutto dentro **`~$34–36` totali**!
+   - `MathNetV11-Pro` (`50,4M` DENSE, 82 famiglie, 12 cifre, `bs=64`): `18.000` step SFT in soli **`29,9 min`** (`ce = 0.0190`, `overall_acc = 84,45%`, `55/82` famiglie al `100%`!).
+3. **Seleziona il miglior checkpoint MathNet:** salva sempre sia `mathnet_v11.pt` (SFT) sia `mathnet_v11_grpo.pt` (GRPO) e usa in eval/locale quello con `overall_acc` più alta.
+4. **Ambiente Ubuntu 24.04:** `scripts/run_cloud_v11.sh` imposta già `PIP_BREAK_SYSTEM_PACKAGES=1` e pinna `tokenizers==0.21.4` (`assert tok.backend == "hf"` in `cloud_corpus_v11.py`).
+
 ## Per usarlo in locale sul tuo portatile alla fine
 Scarica dal server cloud **solo questi 3 file** (`~560 MB` totali in BF16 / `~1,1 GB` FP32!):
 1. `data_v11_pro_max/tokenizer_v11.json` → `NeuroSleep/data_v11/tokenizer_v11.json`
 2. `runs/v11_pro200m/brain_v11_dpo.pt` → `NeuroSleep/runs/v11/brain_v11.pt`
-3. `runs/v11_pro200m/mathnet_v11_grpo.pt` → `NeuroSleep/runs/v11/mathnet_v11.pt`
+3. `runs/v11_pro200m/mathnet_v11.pt` *(o `mathnet_v11_grpo.pt`, quello con `overall_acc` più alta!)* → `NeuroSleep/runs/v11/mathnet_v11.pt`
 
-Poi doppio clic su **`Avvia_NeuroSleep_v11.cmd`** sul tuo portatile (`dialogo_v11.py` carica automaticamente i modelli in `BF16` su CUDA → `1,17 GB` VRAM)!
+Poi doppio clic su **`Avvia_NeuroSleep_v11.cmd`** sul tuo portatile (`dialogo_v11.py` carica automaticamente i modelli in `BF16` su CUDA → `1,18 GB` VRAM)!
