@@ -170,17 +170,20 @@ class AgenticSolverV11:
         max_prompt_toks = max(256, int(self.brain.cfg.max_seq_len) - max_new_per_turn - 32)
         tool_traces: list[ToolTraceV11] = []
         raw_parts: list[str] = []
+        dec_prefix_ids: list[int] = [ASSISTANT_ID]
         last_ep = 1.0
         last_loops = self.brain.cfg.core_loops
         abstained = False
 
+        p_ids = self.tok.encode(running_prompt, add_bos=True, add_end=False)
+        if len(p_ids) > max_prompt_toks:
+            p_ids = [p_ids[0]] + p_ids[-(max_prompt_toks - 1):]
+
         for turn in range(max_tool_calls + 1):
-            p_ids = self.tok.encode(running_prompt, add_bos=True, add_end=False)
-            if len(p_ids) > max_prompt_toks:
-                p_ids = [p_ids[0]] + p_ids[-(max_prompt_toks - 1):]
             gen = self.brain.generate_response(
                 p_ids,
-                start_tok=ASSISTANT_ID if turn == 0 else OBS_ID,
+                start_tok=ASSISTANT_ID,
+                prefix_ids=dec_prefix_ids,
                 max_new=max_new_per_turn,
                 temperature=temperature,
                 repetition_penalty=repetition_penalty,
@@ -223,13 +226,16 @@ class AgenticSolverV11:
                         obs_str = f"<OBS> {m_ans} </OBS>"
                         if m_conf < math_conf_warn_threshold:
                             obs_str = f"<OBS> {m_ans} (conf_bassa) </OBS>"
-                        running_prompt = f"{running_prompt} {decoded_full} {obs_str}"
+                        obs_toks = self.tok.encode(obs_str, add_bos=False, add_end=False)
+                        dec_prefix_ids = dec_prefix_ids + tok_ids + obs_toks
                         raw_parts.append(obs_str)
                         continue
                     except Exception as e:
                         tr.reason = f"mathnet_err:{e}"
                 tool_traces.append(tr)
-                running_prompt = f"{running_prompt} {decoded_full} <OBS> errore_comando </OBS>"
+                err_obs = "<OBS> errore_comando </OBS>"
+                dec_prefix_ids = dec_prefix_ids + tok_ids + self.tok.encode(err_obs, add_bos=False, add_end=False)
+                raw_parts.append(err_obs)
                 continue
 
             # Final answer ready!

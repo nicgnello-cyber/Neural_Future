@@ -1098,6 +1098,7 @@ class RelationalBrainV11(nn.Module):
         tool_end_id: int | None = None,
         adaptive_loops: bool = True,
         device: str | torch.device = "cpu",
+        prefix_ids: list[int] | None = None,
     ) -> dict[str, Any]:
         """Fast KV-cached generation conditioned on Token-Free Relational Thinking!
         Disables `repetition_penalty` inside `<TOOL>...</TOOL>` so math commands like `somma 5 5` stay exact!
@@ -1113,12 +1114,20 @@ class RelationalBrainV11(nn.Module):
             {"max_window": self.cfg.dec_local_window} if self.cfg.dec_local_window > 0 else {}
             for _ in range(self.cfg.dec_layers)
         ]
-        cur_id = torch.tensor([[start_tok]], dtype=torch.long, device=device)
+        if prefix_ids and len(prefix_ids) >= 2:
+            pre_t = torch.tensor([prefix_ids[:-1]], dtype=torch.long, device=device)
+            _ = self.decoder(pre_t, h_mem, kv_caches=kv_caches, pos_offset=0)
+            cur_id = torch.tensor([[prefix_ids[-1]]], dtype=torch.long, device=device)
+            base_offset = len(prefix_ids) - 1
+        else:
+            first_tok = prefix_ids[0] if prefix_ids else start_tok
+            cur_id = torch.tensor([[first_tok]], dtype=torch.long, device=device)
+            base_offset = 0
         generated: list[int] = []
         in_tool = False
 
         for step in range(max_new):
-            logits = self.decoder(cur_id, h_mem, kv_caches=kv_caches, pos_offset=step)[:, -1, :].float()
+            logits = self.decoder(cur_id, h_mem, kv_caches=kv_caches, pos_offset=base_offset + step)[:, -1, :].float()
             logits[:, PAD_ID] = -1e9
 
             # Light repetition penalty on free Italian text ONLY (NEVER inside <TOOL>...</TOOL>!)
