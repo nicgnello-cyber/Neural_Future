@@ -13,7 +13,7 @@ cd Neural_Future
 PIP_BREAK_SYSTEM_PACKAGES=1 pip install -q tokenizers==0.21.4 datasets numpy spacy
 python3 -m spacy download it_core_news_lg
 
-# Costruisce corpus 8B train + 1B High-IQ Anneal + 12% Paired Text <-> <PARSE> (grammaticale/logica/periodo)
+# Costruisce corpus 8B train (20% <PARSE>) + 1B High-IQ Anneal (45% <PARSE>, 2 frasi variegate/doc!)
 # su Biologia, Matematica, Chimica, Fisica, Filosofia, Grammatica, Macro-Storia, Geografia + Botta e Risposta OASST/Aya IT!
 python3 -u -m neurosleep.v12.cloud_corpus_v12 \
   --out /workspace/data_v12 \
@@ -21,7 +21,8 @@ python3 -u -m neurosleep.v12.cloud_corpus_v12 \
   --anneal-tokens 1000000000 \
   --sft-rows 350000 \
   --dpo-pairs 12000 \
-  --parse-ratio 0.12
+  --parse-ratio 0.20 \
+  --anneal-parse-ratio 0.45
 ```
 > Terminata la Fase 1, **termina il Pod CPU** (il Network Volume resta intatto con tutti i file su `/workspace/data_v12`!).
 

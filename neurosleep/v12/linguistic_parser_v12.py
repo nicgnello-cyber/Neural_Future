@@ -265,18 +265,38 @@ class ItalianLinguisticAnalyzerV12:
             "periodo": " + ".join(per_parts),
         }
 
-    def build_paired_parse_document(self, text: str, domain_tag: str = "") -> str:
-        """Create a paired `[Text + domain tag] <REL> <PARSE> Analisi grammaticale | logica | del periodo </PARSE>` doc!"""
-        # Pick the first rich sentence for paired structural grounding
-        sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text.strip()) if len(s.strip()) >= 25]
-        target = sents[0] if sents else text.strip()
-        an = self.analyze_sentence(target)
+    def build_paired_parse_document(self, text: str, domain_tag: str = "", max_sentences: int = 2) -> str:
+        """Create a paired `[Text + domain tag] <REL> <PARSE> ... </PARSE>` doc on up to `max_sentences` diverse sentences!
+
+        Smartly selects up to 2 contrasting sentences: prefers one sentence containing a subordinate clause
+        (rich Analisi del periodo) and one distinct entity-rich sentence (rich Analisi logica)!
+        """
+        sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text.strip()) if 25 <= len(s.strip()) <= 260]
+        if not sents:
+            chosen = [text.strip()]
+        else:
+            chosen = []
+            # 1) Prefer a sentence with a subordinate clause for rich Period Analysis
+            sub_words = {m for m, _ in _SUB_MARKERS}
+            for s in sents:
+                if any(w in sub_words for w in re.findall(r"[a-zàèéìòù]+", s.lower())):
+                    chosen.append(s)
+                    break
+            # 2) Add another distinct sentence (preferring first/entity-rich sentence)
+            for s in sents:
+                if len(chosen) >= max_sentences:
+                    break
+                if s not in chosen:
+                    chosen.append(s)
+
+        blocks: list[str] = []
+        for s in chosen[:max_sentences]:
+            an = self.analyze_sentence(s)
+            blocks.append(
+                f"Frase: {s} | "
+                f"Analisi grammaticale: {an['grammaticale']} | "
+                f"Analisi logica: {an['logica']} | "
+                f"Analisi del periodo: {an['periodo']}"
+            )
         prefix = f"[{domain_tag}] " if domain_tag else ""
-        return (
-            f"{prefix}{text.strip()} <REL> <PARSE> "
-            f"Frase: {target} | "
-            f"Analisi grammaticale: {an['grammaticale']} | "
-            f"Analisi logica: {an['logica']} | "
-            f"Analisi del periodo: {an['periodo']} "
-            f"</PARSE>"
-        )
+        return f"{prefix}{text.strip()} <REL> <PARSE> {' || '.join(blocks)} </PARSE>"

@@ -622,7 +622,10 @@ def verify_proof_trace_v12(prompt: str, cot: str, answer: str, expected_answer: 
 # ---------------------------------------------------------------------------
 
 def _gen_physics_chemistry_counting(rng: random.Random) -> dict[str, Any]:
-    kind = rng.choices(["phys_ek", "phys_ohm", "phys_f", "chem_mol", "chem_molarity", "chem_ph", "count_sym"], weights=[15, 10, 10, 18, 15, 12, 20])[0]
+    kind = rng.choices(
+        ["phys_ek", "phys_ohm", "phys_f", "chem_mol", "chem_molarity", "chem_dil", "chem_ph", "chem_bal", "count_sym"],
+        weights=[12, 9, 9, 14, 12, 10, 10, 10, 14],
+    )[0]
     if kind == "phys_ek":
         m = rng.choice([2, 4, 6, 8, 10, 12, 16, 20])
         v = rng.randint(1, 15)
@@ -639,7 +642,6 @@ def _gen_physics_chemistry_counting(rng: random.Random) -> dict[str, Any]:
         f = m * a
         return _pack("phys_forza", f"fisica forza {m} , {a}", f"DIM_CHECK kg * m_unit / s_unit ^ 2 = N_unit ; {m} * {a} = {f}", f"{f} N_unit")
     if kind == "chem_mol":
-        # n = m / M (exact molar mass of common compounds!)
         compounds = [("H2O", 18), ("CO2", 44), ("NaCl", 58), ("NaOH", 40), ("CH4", 16), ("O2", 32), ("H2", 2)]
         comp, mm = rng.choice(compounds)
         n_mol = rng.randint(1, 12)
@@ -650,9 +652,23 @@ def _gen_physics_chemistry_counting(rng: random.Random) -> dict[str, Any]:
         vol = rng.choice([1, 2, 4, 5])
         fr = Fraction(n_mol, vol)
         return _pack("chem_molarita", f"chimica molarita {n_mol} mol , {vol} L", f"DIM_CHECK mol / L = M_conc ; {n_mol} / {vol} = {_fmt_frac(fr)}", f"{_fmt_frac(fr)} M_conc")
+    if kind == "chem_dil":
+        c1 = rng.randint(2, 10)
+        v1 = rng.randint(1, 6)
+        v2 = rng.choice([2, 4, 5, 10]) * v1
+        c2 = Fraction(c1 * v1, v2)
+        return _pack("chem_diluizione", f"chimica diluizione {c1} M_conc , {v1} L -> {v2} L", f"REWRITE {c1} * {v1} / {v2} = {_fmt_frac(c2)}", f"{_fmt_frac(c2)} M_conc")
     if kind == "chem_ph":
         exp_val = rng.randint(1, 6)
         return _pack("chem_ph", f"chimica ph 10 ^ - {exp_val}", f"REWRITE - log ( 10 , 10 ^ - {exp_val} ) = {exp_val}", str(exp_val))
+    if kind == "chem_bal":
+        rxns = [
+            ("H2 + O2 -> H2O", "2 * H2 + 1 * O2 -> 2 * H2O", "2 , 1 , 2"),
+            ("CH4 + O2 -> CO2 + H2O", "1 * CH4 + 2 * O2 -> 1 * CO2 + 2 * H2O", "1 , 2 , 1 , 2"),
+            ("HCl + NaOH -> NaCl + H2O", "1 * HCl + 1 * NaOH -> 1 * NaCl + 1 * H2O", "1 , 1 , 1 , 1"),
+        ]
+        rx, cot_rx, coefs = rng.choice(rxns)
+        return _pack("chem_bilancia", f"chimica bilancia {rx}", f"CHECK_SUB {cot_rx}", coefs)
     # Exact symbol/character counting (`conta simboli + + + + +` -> 5!)
     sym_ch, sym_name = rng.choice([("+", "SYM_PLUS"), (".", "SYM_DOT"), ("*", "SYM_STAR"), ("-", "SYM_DASH"), ("?", "SYM_Q")])
     cnt = rng.randint(2, 24)

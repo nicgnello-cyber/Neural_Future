@@ -346,7 +346,8 @@ def build_cloud_corpus_v12(
     val_target_tokens: int = 25_000_000,
     sft_total_rows: int = 350_000,
     dpo_pairs_count: int = 12_000,
-    parse_ratio: float = 0.12,
+    parse_ratio: float = 0.20,
+    anneal_parse_ratio: float = 0.45,
     vocab_size: int = 32768,
     pack_window: int = 12_000,
     offline_smoke: bool = False,
@@ -354,11 +355,12 @@ def build_cloud_corpus_v12(
 ) -> dict[str, Any]:
     """Full CPU-Pod corpus builder writing `pretrain_train.bin`, `pretrain_hq_anneal.bin`, `pretrain_val.bin`,
     `sft_train_v12.jsonl`, `sft_test_v12.jsonl`, `dpo_pairs_v12.jsonl` & `tokenizer_v12.json`!
+    Uses the optimal two-tier `<PARSE>` density (`20%` massive train + `45%` High-IQ Anneal, 2 diverse sentences/doc).
     """
     t0 = time.perf_counter()
     out_dir.mkdir(parents=True, exist_ok=True)
     analyzer = ItalianLinguisticAnalyzerV12(prefer_spacy=(not offline_smoke))
-    print(f"[Corpus v12] Starting build -> {out_dir} | parser={analyzer.backend} | parse_ratio={parse_ratio:.0%}", flush=True)
+    print(f"[Corpus v12] Starting build -> {out_dir} | parser={analyzer.backend} | parse_ratio={parse_ratio:.0%}/{anneal_parse_ratio:.0%}", flush=True)
 
     # 1. Gather real human Italian dialogues (or offline seeds for smoke test)
     human_rows = [] if offline_smoke else _stream_real_italian_dialogues_hf(max_rows=100_000)
@@ -412,10 +414,10 @@ def build_cloud_corpus_v12(
     win_anneal: list[tuple[str, str]] = []
 
     with open(train_bin, "wb") as f_tr, open(anneal_bin, "wb") as f_an, open(val_bin, "wb") as f_va:
-        def _flush_window(win: list[tuple[str, str]], fh, key: str, is_val_split: bool = False) -> None:
+        def _flush_window(win: list[tuple[str, str]], fh, key: str, ratio: float, is_val_split: bool = False) -> None:
             if not win:
                 return
-            paired_docs, new_sft = annotate_paired_parse_batch(win, analyzer, parse_ratio=parse_ratio, seed=seed + stats["docs_seen"])
+            paired_docs, new_sft = annotate_paired_parse_batch(win, analyzer, parse_ratio=ratio, seed=seed + stats["docs_seen"])
             stats["parsed_docs"] += sum("<PARSE>" in d for d in paired_docs)
             mined_parse_sft.extend(new_sft)
             clusters, _ = packer.pack_clusters(paired_docs)
@@ -443,14 +445,14 @@ def build_cloud_corpus_v12(
             if is_hq and stats["anneal_tokens"] < anneal_target_tokens:
                 win_anneal.append((dom, txt))
             if len(win_train) >= pack_window:
-                _flush_window(win_train, f_tr, "train_tokens", is_val_split=True)
+                _flush_window(win_train, f_tr, "train_tokens", ratio=parse_ratio, is_val_split=True)
             if len(win_anneal) >= pack_window:
-                _flush_window(win_anneal, f_an, "anneal_tokens", is_val_split=False)
+                _flush_window(win_anneal, f_an, "anneal_tokens", ratio=anneal_parse_ratio, is_val_split=False)
             if stats["train_tokens"] >= train_target_tokens and stats["anneal_tokens"] >= anneal_target_tokens:
                 break
 
-        _flush_window(win_train, f_tr, "train_tokens", is_val_split=True)
-        _flush_window(win_anneal, f_an, "anneal_tokens", is_val_split=False)
+        _flush_window(win_train, f_tr, "train_tokens", ratio=parse_ratio, is_val_split=True)
+        _flush_window(win_anneal, f_an, "anneal_tokens", ratio=anneal_parse_ratio, is_val_split=False)
 
     # 4. Build Stratified SFT (68% Natural/Multi-Turn/Botta-e-Risposta/Parse-QA vs 32% Unified Formal Tools!) + DPO
     all_ext = human_rows + mined_parse_sft
@@ -488,7 +490,8 @@ def main() -> None:
     ap.add_argument("--val-tokens", type=int, default=25_000_000)
     ap.add_argument("--sft-rows", type=int, default=350_000)
     ap.add_argument("--dpo-pairs", type=int, default=12_000)
-    ap.add_argument("--parse-ratio", type=float, default=0.12)
+    ap.add_argument("--parse-ratio", type=float, default=0.20)
+    ap.add_argument("--anneal-parse-ratio", type=float, default=0.45)
     ap.add_argument("--offline-smoke", action="store_true")
     args = ap.parse_args()
     build_cloud_corpus_v12(
@@ -499,6 +502,7 @@ def main() -> None:
         sft_total_rows=args.sft_rows,
         dpo_pairs_count=args.dpo_pairs,
         parse_ratio=args.parse_ratio,
+        anneal_parse_ratio=args.anneal_parse_ratio,
         offline_smoke=args.offline_smoke,
     )
 
