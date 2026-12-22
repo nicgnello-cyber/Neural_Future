@@ -233,10 +233,12 @@ class AgenticSolverV11:
                     except Exception as e:
                         tr.reason = f"mathnet_err:{e}"
                 tool_traces.append(tr)
-                err_obs = "<OBS> errore_comando </OBS>"
-                dec_prefix_ids = dec_prefix_ids + tok_ids + self.tok.encode(err_obs, add_bos=False, add_end=False)
-                raw_parts.append(err_obs)
-                continue
+                # Do NOT let the Decoder fabricate a fake numeric answer when grounding rejected the tool command!
+                honest_msg = (
+                    "Non sono riuscito a tradurre con precisione questa espressione nel motore matematico "
+                    f"(comando bloccato: '{cmd}'), quindi preferisco non inventare una risposta."
+                )
+                return SolveResultV11(honest_msg, " ".join(raw_parts), last_ep, last_loops, True, tool_traces)
 
             # Final answer ready!
             clean_ans = self.tok.decode(tok_ids, skip_special=True).strip()
