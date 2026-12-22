@@ -5,6 +5,10 @@ import argparse
 import sys
 from pathlib import Path
 
+_ROOT = Path(__file__).resolve().parents[1]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
 import torch
 
 from neurosleep.v11.agentic_v11 import AgenticSolverV11
@@ -119,7 +123,9 @@ def main() -> None:
     ap.add_argument("--cli", action="store_true")
     ap.add_argument("--device", type=str, default=None)
     args = ap.parse_args()
+    print("Caricamento NeuroSleep v11-Pro MAX (277.6M) in corso...", flush=True)
     solver = load_solver_v11(args.data, args.brain, args.math, device=args.device)
+    print(f"Pronto su {solver.device}!", flush=True)
     if args.cli:
         run_cli(solver)
     else:
