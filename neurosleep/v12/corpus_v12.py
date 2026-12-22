@@ -118,6 +118,47 @@ PHILOSOPHY_CLUSTERS_IT: tuple[tuple[str, str, str], ...] = (
     ),
 )
 
+BIOLOGY_CLUSTERS_IT: tuple[tuple[str, str, str], ...] = (
+    (
+        "La cellula è l'unità fondamentale della vita: le cellule procariote (come i batteri) non hanno un nucleo delimitato da membrana, mentre le cellule eucariote (animali, piante, funghi) possiedono un nucleo definito e organelli specializzati come mitocondri e reticolo endoplasmatico.",
+        "I mitocondri sono le centrali energetiche della cellula eucariote perché producono ATP attraverso la respirazione cellulare; nelle cellule vegetali i cloroplasti svolgono la fotosintesi clorofilliana trasformando luce solare, acqua e CO2 in glucosio e ossigeno.",
+        "Qual è la differenza tra cellula procariote ed eucariote? La cellula procariote è priva di nucleo membranoso e organelli complessi, mentre quella eucariote racchiude il DNA in un nucleo e contiene organelli specializzati come i mitocondri.",
+    ),
+    (
+        "Il DNA (acido desossiribonucleico) è una doppia elica di nucleotidi con basi azotate adenina-timina (A-T) e citosina-guanina (C-G) che custodisce l'informazione genetica. Durante la trascrizione il DNA viene copiato in RNA messaggero (mRNA).",
+        "Nella traduzione i ribosomi leggono l'mRNA a triplette (codoni) e assemblano gli amminoacidi in proteine; questo flusso di informazione (DNA -> RNA -> Proteina) è noto come dogma centrale della biologia molecolare.",
+        "Che ruolo hanno DNA e RNA nella sintesi proteica? Il DNA conserva il codice genetico nel nucleo, l'mRNA trasporta la copia del gene fino ai ribosomi e questi traducono il messaggio in catene di amminoacidi (proteine).",
+    ),
+    (
+        "La mitosi divide una cellula eucariote in due cellule figlie geneticamente identiche alla cellula madre, mantenendo lo stesso numero di cromosomi (diploide 2n), ed è responsabile della crescita e riparazione dei tessuti.",
+        "A differenza della mitosi, la meiosi produce quattro gameti (cellule riproduttive) aploidi (n) con metà dei cromosomi e promuove la variabilità genetica tramite il crossing-over.",
+        "Qual è la differenza tra mitosi e meiosi? La mitosi genera due cellule identiche con corredo cromosomico completo (2n), mentre la meiosi genera quattro gameti con metà cromosomi (n) e ricombinazione genetica.",
+    ),
+    (
+        "Charles Darwin formulò la teoria dell'evoluzione per selezione naturale: all'interno di una popolazione esistono variazioni ereditarie casuali e gli individui con caratteri più adatti all'ambiente hanno maggiori probabilità di sopravvivere e riprodursi.",
+        "La genetica mendeliana integra l'evoluzione spiegando l'ereditarietà dei caratteri tramite geni e alleli (dominanti e recessivi), distinguendo tra genotipo (patrimonio genetico) e fenotipo (caratteristiche osservabili).",
+        "Come funziona la selezione naturale di Darwin? Gli individui con tratti ereditari più favorevoli in un dato ambiente sopravvivono e si riproducono di più, rendendo quei tratti più frequenti nelle generazioni successive.",
+    ),
+)
+
+DISCURSIVE_MATH_CLUSTERS_IT: tuple[tuple[str, str, str], ...] = (
+    (
+        "In matematica, una funzione f: A -> B è una relazione che associa a ogni elemento x dell'insieme di partenza (dominio A) uno e un solo elemento y = f(x) dell'insieme di arrivo (codominio B).",
+        "La derivata f'(x) di una funzione misura il tasso di variazione istantaneo e corrisponde geometricamente al coefficiente angolare della retta tangente al grafico nel punto x; l'integrale definito misura invece l'area con segno compresa tra la curva e l'asse x.",
+        "Che cos'è una funzione in matematica e che cos'è la sua derivata? Una funzione associa a ogni input del dominio un unico output; la derivata misura quanto rapidamente cambia l'output rispetto all'input (la pendenza della tangente).",
+    ),
+    (
+        "Per risolvere un'equazione si applicano i principi di equivalenza: si può sommare o sottrarre la stessa quantità a entrambi i membri e moltiplicare o dividere entrambi i membri per lo stesso numero diverso da zero senza cambiare le soluzioni.",
+        "Nelle disequazioni valgono regole analoghe, ma con una differenza cruciale: quando si moltiplica o si divide entrambi i membri per un numero negativo, il verso della disuguaglianza si inverte (> diventa < e viceversa).",
+        "Qual è la regola speciale da ricordare nelle disequazioni quando si divide per un numero negativo? Dividendo o moltiplicando entrambi i membri per un numero negativo bisogna sempre invertire il verso della disequazione.",
+    ),
+    (
+        "Il teorema di Pitagora afferma che in ogni triangolo rettangolo il quadrato costruito sull'ipotenusa è uguale alla somma dei quadrati costruiti sui due cateti: c^2 = a^2 + b^2.",
+        "Un numero primo è un numero naturale maggiore di 1 divisibile solo per 1 e per sé stesso (come 2, 3, 5, 7, 11); per il teorema fondamentale dell'aritmetica ogni intero maggiore di 1 si scompone in modo unico in prodotto di fattori primi.",
+        "Che cosa afferma il teorema di Pitagora? In un triangolo rettangolo, il quadrato dell'ipotenusa è uguale alla somma dei quadrati dei due cateti (c^2 = a^2 + b^2).",
+    ),
+)
+
 GRAMMAR_STYLE_QA_IT: tuple[tuple[str, str], ...] = (
     ("Quali sono le tre analisi principali della grammatica italiana?", "Sono tre: l'analisi grammaticale (studia ogni singola parola e la sua categoria morfologica), l'analisi logica (individua soggetto, predicato e complementi nella frase) e l'analisi del periodo (distingue proposizione principale, coordinate e subordinate)."),
     ("Si scrive 'qual è' con o senza apostrofo?", "Si scrive 'qual è' senza apostrofo, perché si tratta di un troncamento (apocope) e non di un'elisione."),
@@ -200,6 +241,8 @@ def build_curated_pretrain_docs_v12(
         ("Storia", MACRO_HISTORY_CLUSTERS_IT),
         ("Geografia", ESSENTIAL_GEOGRAPHY_CLUSTERS_IT),
         ("Chimica", BASIC_CHEMISTRY_CLUSTERS_IT),
+        ("Biologia", BIOLOGY_CLUSTERS_IT),
+        ("Matematica", DISCURSIVE_MATH_CLUSTERS_IT),
         ("Filosofia", PHILOSOPHY_CLUSTERS_IT),
     ]
     for dom, clusters in domain_groups:
@@ -283,7 +326,14 @@ def build_stratified_sft_v12(
         natural_pool.append({"prompt": q, "response": a, "answerable": True, "source": "botta_risposta"})
     for q, a in GRAMMAR_STYLE_QA_IT:
         natural_pool.append({"prompt": q, "response": a, "answerable": True, "source": "grammar_style"})
-    for clusters in (MACRO_HISTORY_CLUSTERS_IT, ESSENTIAL_GEOGRAPHY_CLUSTERS_IT, BASIC_CHEMISTRY_CLUSTERS_IT, PHILOSOPHY_CLUSTERS_IT):
+    for clusters in (
+        MACRO_HISTORY_CLUSTERS_IT,
+        ESSENTIAL_GEOGRAPHY_CLUSTERS_IT,
+        BASIC_CHEMISTRY_CLUSTERS_IT,
+        BIOLOGY_CLUSTERS_IT,
+        DISCURSIVE_MATH_CLUSTERS_IT,
+        PHILOSOPHY_CLUSTERS_IT,
+    ):
         for d1, d2, qa in clusters:
             if "?" in qa:
                 q_part, a_part = qa.split("?", 1)

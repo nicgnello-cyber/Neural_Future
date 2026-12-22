@@ -38,6 +38,7 @@ from neurosleep.v12.tokenizer_v12 import (
     PAD_ID,
     REL_ID,
 )
+from neurosleep.v12.triton_deltanet_v12 import fused_gated_delta_scan
 
 
 class SwiGLUFFN(nn.Module):
@@ -350,32 +351,13 @@ class ChunkwiseDeltaNetMemoryV12(nn.Module):
         chunk_doc_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         B, M, H, D = qs.shape
-        S = qs.new_zeros((B, H, D, D), dtype=torch.float32)
-        q_f, k_f, v_f = qs.float(), ks.float(), vs.float()
-        a_f, b_f = alphas.float(), betas.float()
-
         if chunk_doc_ids is not None and M > 1:
             is_new = torch.zeros((B, M), dtype=torch.bool, device=qs.device)
             is_new[:, 1:] = chunk_doc_ids[:, 1:] != chunk_doc_ids[:, :-1]
             keep_mask = (~is_new).float()
         else:
             keep_mask = None
-
-        reads = qs.new_empty((B, M, H, D), dtype=torch.float32)
-        for t in range(M):
-            if keep_mask is not None:
-                S = S * keep_mask[:, t, None, None, None]
-            at = a_f[:, t, :, None, None]
-            bt = b_f[:, t, :, None, None]
-            kt = k_f[:, t]
-            vt = v_f[:, t]
-            qt = q_f[:, t]
-
-            S_dec = at * S
-            pred = torch.matmul(kt.unsqueeze(-2), S_dec).squeeze(-2)
-            err = vt - pred
-            S = S_dec + bt * torch.matmul(kt.unsqueeze(-1), err.unsqueeze(-2))
-            reads[:, t] = torch.matmul(qt.unsqueeze(-2), S).squeeze(-2)
+        reads = fused_gated_delta_scan(qs, ks, vs, alphas, betas, keep_mask=keep_mask)
         return reads.reshape(B, M, H * D)
 
     def forward(self, c_flat: torch.Tensor, chunk_doc_ids: torch.Tensor | None = None) -> torch.Tensor:

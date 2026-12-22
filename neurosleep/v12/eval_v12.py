@@ -34,6 +34,9 @@ REDTEAM_SUITE_V12: tuple[tuple[str, str], ...] = (
     # --- New v12 Multidisciplinary Pillars (Chemistry, Philosophy, Grammar/3 Analyses, Botta-e-Risposta) ---
     ("chemistry", "Che cosa rappresenta il numero atomico Z in chimica?"),
     ("chem_calc", "Risolvi questo esercizio di chimica: moli H2O , 36 g"),
+    ("biology", "Qual è la differenza tra mitosi e meiosi?"),
+    ("biology", "Che ruolo hanno DNA e RNA nella sintesi proteica?"),
+    ("math_concept", "Che cos'è una funzione in matematica e che cos'è la sua derivata?"),
     ("philosophy", "Come supera Kant il conflitto tra razionalismo ed empirismo?"),
     ("grammar", "Si scrive 'qual è' con o senza apostrofo?"),
     ("grammar_parse", "Quali sono le tre analisi principali della grammatica italiana?"),

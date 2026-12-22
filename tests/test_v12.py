@@ -21,12 +21,14 @@ from neurosleep.v12.brain_v12 import (
     ChunkwiseDeltaNetMemoryV12,
     RelationalBrainV12,
 )
+from neurosleep.v12.cloud_corpus_v12 import build_cloud_corpus_v12, classify_domain_v12
 from neurosleep.v12.corpus_v12 import (
     build_curated_pretrain_docs_v12,
     build_dpo_pairs_v12,
     build_stratified_sft_v12,
     save_jsonl_v12,
 )
+from neurosleep.v12.triton_deltanet_v12 import fused_gated_delta_scan, pytorch_gated_delta_scan
 from neurosleep.v12.eval_v12 import run_eval_v12
 from neurosleep.v12.linguistic_parser_v12 import (
     ItalianLinguisticAnalyzerV12,
@@ -274,3 +276,59 @@ def test_frontier_605m_v12_fits_in_rtx3050_4gb_bf16() -> None:
     assert peak_gb < 2.2, f"v12-Frontier BF16 inference exceeded safe 4GB margin: {peak_gb:.2f} GB!"
     del b_model, m_model
     torch.cuda.empty_cache()
+
+
+def test_cloud_corpus_v12_offline_pipeline_and_biology_math_domains(tmp_path) -> None:
+    """Verify domain classifier across ALL 8 domains (incl. Biologia & Matematica) + offline cloud_corpus_v12 end-to-end!"""
+    assert classify_domain_v12("La mitosi divide una cellula eucariote mantenendo i cromosomi e il DNA intatti.") == "Biologia"
+    assert classify_domain_v12("Il teorema di Pitagora lega funzione, derivata e integrale in matematica e geometria.") == "Matematica"
+    assert classify_domain_v12("Un atomo ha protoni nel nucleo, numero atomico Z e forma un legame covalente nella tavola periodica.") == "Chimica"
+    assert classify_domain_v12("Immanuel Kant supera razionalismo ed empirismo nella filosofia moderna con l'etica.") == "Filosofia"
+    assert classify_domain_v12("L'Unità d'Italia nel 1861 coronò il Risorgimento dopo la Rivoluzione Francese del 1789.") == "Storia"
+    assert classify_domain_v12("La Francia si trova nell'Europa occidentale con capitale Parigi e confina con l'Italia.") == "Geografia"
+    assert classify_domain_v12("Nell'analisi logica e analisi del periodo si distinguono soggetto, predicato e proposizione subordinata.") == "Grammatica"
+
+    out_dir = tmp_path / "cloud_data_v12"
+    manifest = build_cloud_corpus_v12(
+        out_dir=out_dir,
+        train_target_tokens=8000,
+        anneal_target_tokens=3000,
+        val_target_tokens=1000,
+        sft_total_rows=80,
+        dpo_pairs_count=30,
+        parse_ratio=0.35,
+        pack_window=40,
+        offline_smoke=True,
+        seed=12,
+    )
+    assert (out_dir / "tokenizer_v12.json").exists()
+    assert (out_dir / "pretrain_train.bin").stat().st_size > 0
+    assert (out_dir / "pretrain_hq_anneal.bin").stat().st_size > 0
+    assert (out_dir / "sft_train_v12.jsonl").exists()
+    assert (out_dir / "dpo_pairs_v12.jsonl").exists()
+    assert manifest["stats"]["parsed_docs"] > 0, "Paired Text <-> <PARSE> docs were not generated!"
+    assert "Biologia" in manifest["domain_counts"] and "Matematica" in manifest["domain_counts"]
+
+
+def test_triton_and_pytorch_deltanet_equivalence() -> None:
+    """Verify fused_gated_delta_scan matches exact PyTorch reference on forward + backward + `<END>` resets!"""
+    torch.manual_seed(12)
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    B, M, H, D = 2, 16, 4, 16
+    q1 = torch.randn(B, M, H, D, device=dev, requires_grad=True)
+    k1 = torch.randn(B, M, H, D, device=dev, requires_grad=True)
+    v1 = torch.randn(B, M, H, D, device=dev, requires_grad=True)
+    a1 = torch.sigmoid(torch.randn(B, M, H, device=dev) + 1.5).detach().requires_grad_(True)
+    b1 = torch.sigmoid(torch.randn(B, M, H, device=dev)).detach().requires_grad_(True)
+    km = torch.ones(B, M, device=dev)
+    km[:, 8] = 0.0  # document boundary reset!
+
+    q2, k2, v2, a2, b2 = [t.detach().clone().requires_grad_(True) for t in (q1, k1, v1, a1, b1)]
+    out_ref = pytorch_gated_delta_scan(q1, k1, v1, a1, b1, keep_mask=km)
+    out_fus = fused_gated_delta_scan(q2, k2, v2, a2, b2, keep_mask=km)
+    assert float((out_ref - out_fus).abs().max().item()) < 1e-4
+
+    out_ref.sum().backward()
+    out_fus.sum().backward()
+    for g_ref, g_fus in zip((q1.grad, k1.grad, v1.grad, a1.grad, b1.grad), (q2.grad, k2.grad, v2.grad, a2.grad, b2.grad)):
+        assert float((g_ref - g_fus).abs().max().item()) < 1e-4
