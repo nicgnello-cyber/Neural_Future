@@ -677,6 +677,119 @@ def _gen_physics_chemistry_counting(rng: random.Random) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# 7. SPATIAL EVALUATION & 2D/3D GEOMETRIC WORLD-STATE REASONING (`spaziale`)
+# ---------------------------------------------------------------------------
+
+def _gen_spatial_reasoning(rng: random.Random) -> dict[str, Any]:
+    """Covers 5 spatial reasoning pillars:
+      1. 2D Cardinal composition & inversion + spatial underdetermination (`non_determinabile`!)
+      2. Egocentric 2D Grid Navigation `(x, y, dir)` with left/right turns & steps
+      3. 2D Coordinate Rotations (90/180/270 deg) & Axis Reflections (`asse_x`, `asse_y`)
+      4. 3D Box-Fit Packing (can a `l x w x h` object fit inside `L x W x H` with 3D rotation?)
+      5. 3D Topological Transitivity (`sopra/sotto`, `dentro/fuori`) + underdetermination trap!
+    """
+    kind = rng.choices(
+        ["cardinal_2d", "grid_nav", "transform_2d", "box_fit_3d", "topology_3d"],
+        weights=[22, 25, 20, 18, 15],
+    )[0]
+
+    if kind == "cardinal_2d":
+        if rng.random() < 0.30:
+            # Spatial underdetermination anti-parrot trap: A north of B, C north of B -> A vs C is `non_determinabile`!
+            d = rng.choice(["nord", "sud", "est", "ovest"])
+            prompt = f"spaziale a {d} b ; c {d} b |- GOAL a ? c"
+            cot = f"REWRITE a {d} b ; c {d} b ; non_valido"
+            return _pack("spatial_underdet", prompt, cot, "non_determinabile")
+        pair = rng.choice([
+            ("nord", "est", "nord_est", "sud_ovest"),
+            ("nord", "ovest", "nord_ovest", "sud_est"),
+            ("sud", "est", "sud_est", "nord_ovest"),
+            ("sud", "ovest", "sud_ovest", "nord_est"),
+        ])
+        d1, d2, comp, inv_comp = pair
+        if rng.random() < 0.5:
+            prompt = f"spaziale a {d1} b ; b {d2} c |- GOAL a ? c"
+            cot = f"APPLY {d1} + {d2} = {comp}"
+            return _pack("spatial_cardinal", prompt, cot, comp)
+        prompt = f"spaziale a {d1} b ; b {d2} c |- GOAL c ? a"
+        cot = f"APPLY a {comp} c ; inverti = {inv_comp}"
+        return _pack("spatial_cardinal", prompt, cot, inv_comp)
+
+    if kind == "grid_nav":
+        dirs = ["nord", "est", "sud", "ovest"]
+        deltas = {"nord": (0, 1), "est": (1, 0), "sud": (0, -1), "ovest": (-1, 0)}
+        x, y = rng.randint(-4, 4), rng.randint(-4, 4)
+        d_idx = rng.randint(0, 3)
+        start_x, start_y, start_dir = x, y, dirs[d_idx]
+        moves: list[str] = []
+        trace: list[str] = [f"pos ( {x} , {y} ) dir {start_dir}"]
+        for _ in range(rng.randint(2, 4)):
+            if rng.random() < 0.5:
+                step = rng.randint(1, 6)
+                dx, dy = deltas[dirs[d_idx]]
+                x += dx * step
+                y += dy * step
+                moves.append(f"avanti {step}")
+                trace.append(f"pos ( {x} , {y} )")
+            else:
+                turn = rng.choice(["destra", "sinistra"])
+                d_idx = (d_idx + (1 if turn == "destra" else -1)) % 4
+                moves.append(turn)
+                trace.append(f"dir {dirs[d_idx]}")
+        dist = abs(x - start_x) + abs(y - start_y)
+        prompt = f"spaziale griglia pos ( {start_x} , {start_y} ) dir {start_dir} ; {' ; '.join(moves)}"
+        ans = f"( {x} , {y} ) , {dirs[d_idx]} , {dist}"
+        cot = " ; ".join(trace) + f" ; distanza {dist}"
+        return _pack("spatial_grid_nav", prompt, cot, ans)
+
+    if kind == "transform_2d":
+        x, y = rng.randint(-9, 9), rng.randint(-9, 9)
+        op = rng.choice(["rot90_cw", "rot90_ccw", "rot180", "ref_x", "ref_y"])
+        if op == "rot90_cw":
+            nx, ny = y, -x
+            prompt = f"spaziale ruota ( {x} , {y} ) , 90 , orario"
+            cot = f"REWRITE ( y , - x ) = ( {nx} , {ny} )"
+        elif op == "rot90_ccw":
+            nx, ny = -y, x
+            prompt = f"spaziale ruota ( {x} , {y} ) , 90 , antiorario"
+            cot = f"REWRITE ( - y , x ) = ( {nx} , {ny} )"
+        elif op == "rot180":
+            nx, ny = -x, -y
+            prompt = f"spaziale ruota ( {x} , {y} ) , 180 , orario"
+            cot = f"REWRITE ( - x , - y ) = ( {nx} , {ny} )"
+        elif op == "ref_x":
+            nx, ny = x, -y
+            prompt = f"spaziale rifletti ( {x} , {y} ) , asse_x"
+            cot = f"REWRITE ( x , - y ) = ( {nx} , {ny} )"
+        else:
+            nx, ny = -x, y
+            prompt = f"spaziale rifletti ( {x} , {y} ) , asse_y"
+            cot = f"REWRITE ( - x , y ) = ( {nx} , {ny} )"
+        return _pack("spatial_transform", prompt, cot, f"( {nx} , {ny} )")
+
+    if kind == "box_fit_3d":
+        obj = [rng.randint(2, 20) for _ in range(3)]
+        box = [rng.randint(3, 22) for _ in range(3)]
+        so, sb = sorted(obj), sorted(box)
+        fits = all(o <= b for o, b in zip(so, sb))
+        ans = "entra" if fits else "non_entra"
+        prompt = f"spaziale scatola ( {obj[0]} , {obj[1]} , {obj[2]} ) in ( {box[0]} , {box[1]} , {box[2]} )"
+        cot = f"REWRITE ( {so[0]} , {so[1]} , {so[2]} ) <= ( {sb[0]} , {sb[1]} , {sb[2]} ) ; {ans}"
+        return _pack("spatial_box_fit", prompt, cot, ans)
+
+    # 3D topology (`sopra/sotto`, `dentro/fuori`) + underdetermination trap
+    rel, inv_rel = rng.choice([("sopra", "sotto"), ("dentro", "fuori")])
+    if rng.random() < 0.30:
+        prompt = f"spaziale a {rel} b ; c {rel} b |- GOAL a ? c"
+        return _pack("spatial_topology_underdet", prompt, f"APPLY {rel} ; non_valido", "non_determinabile")
+    if rng.random() < 0.5:
+        prompt = f"spaziale a {rel} b ; b {rel} c |- GOAL a ? c"
+        return _pack("spatial_topology", prompt, f"APPLY transitivo {rel} ; a {rel} c", rel)
+    prompt = f"spaziale a {rel} b ; b {rel} c |- GOAL c ? a"
+    return _pack("spatial_topology", prompt, f"APPLY a {rel} c ; inverti = {inv_rel}", inv_rel)
+
+
+# ---------------------------------------------------------------------------
 # UNIFIED SAMPLER & EQUIVALENCE PAIRS FOR MATH-JEPA v12
 # ---------------------------------------------------------------------------
 
@@ -691,6 +804,7 @@ ALL_V12_GENERATORS: tuple[tuple[str, Any], ...] = (
     ("calculus_linalg", _gen_transcendental_calculus),
     ("proof_world_model", _gen_proof_world_model),
     ("physics_chem_count", _gen_physics_chemistry_counting),
+    ("spatial_reasoning", _gen_spatial_reasoning),
 )
 
 

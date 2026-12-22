@@ -40,7 +40,7 @@ _INEQ_OP_RE = re.compile(r"(?:<=|>=|<|>)")
 UNIFIED_VERBS_V12 = {
     "risolvi", "disequazione", "radice", "calcola", "semplifica", "espandi", "scomponi",
     "deriva", "deriva2", "integra", "integrale", "limite", "matrice", "vettore",
-    "complesso", "modulare", "probabilita", "verifica", "dimostra", "fisica", "chimica", "conta",
+    "complesso", "modulare", "probabilita", "verifica", "dimostra", "fisica", "chimica", "conta", "spaziale",
 }
 
 

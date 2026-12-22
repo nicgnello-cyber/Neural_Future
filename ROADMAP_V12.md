@@ -55,9 +55,14 @@ Stesse mosse di un matematico umano (`EXPAND / COLLECT`, `ISOLATE`, `FACTOR`, `Q
 - Stato formale `(Contesto Γ, Obiettivo G)` con operatori universali (`UNFOLD`, `REWRITE`, `INTRO/WITNESS`, `APPLY`, `SPLIT_CASES`, `INDUCT`, `CONTRAPOSITIVE`, `CONTRADICT`, `COUNTEREXAMPLE`, `DIM_CHECK`).
 - **5 test anti-pappagallo obbligatori:** (1) $\alpha$-renaming & permutazione simboli; (2) Premise-Ablation (`IMPROVABLE / MANCA IPOTESI`); (3) False-Conjecture con controesempio esatto; (4) **Alien-Axiom World Test** (assiomi inventati `★`, zero memorizzazione); (5) Micro-Kernel Verificatore passo-passo in training/GRPO (zero Python a inferenza).
 
-### C. Fisica & Chimica Quantitativa Integrata
+### C. Fisica, Chimica Quantitativa & Valutazione Spaziale 2D/3D (`spaziale`)
 - **Fisica:** analisi dimensionale `[M, L, T, I, Θ]`, cinematica 1D/2D, dinamica/attrito, energia & quantità di moto (urti), gravitazione, elettromagnetismo (Ohm, Coulomb, Kirchhoff, Lorentz), termodinamica ($PV=nRT$, Carnot), ottica/onde.
 - **Chimica di Base (calcolo esatto + teoria):** tavola periodica ($Z$, massa molare, gruppi/periodi), moli ($n=m/M$), concentrazione/molarità ($M=n/V$), diluizioni ($C_1V_1=C_2V_2$), pH acidi/basi forti, bilanciamento stechiometrico di reazioni semplici e resa percentuale.
+- **Valutazione & Ragionamento Spaziale 2D/3D (`spaziale`):**
+  - **Composizione & inversione cardinale/topologica 2D/3D** (`nord/sud/est/ovest`, `sopra/sotto`, `dentro/fuori`) + **trappola anti-pappagallo di sottodeterminazione spaziale** (`a nord b ; c nord b -> a ? c` = `non_determinabile`!).
+  - **Navigazione egocentrica su griglia 2D** `(x, y, direzione)` con rotazioni `destra/sinistra`, passi `avanti` e distanza finale.
+  - **Trasformazioni geometriche 2D** (rotazioni $90^\circ/180^\circ/270^\circ$ orario/antiorario e riflessioni su `asse_x`/`asse_y`).
+  - **Incastro / Contenimento 3D (`scatola`):** stabilire se un oggetto $(l, w, h)$ entra in una scatola $(L, W, H)$ anche ruotandolo in 3D (`entra` / `non_entra`).
 
 ---
 

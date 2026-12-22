@@ -300,6 +300,10 @@ def sample_natural_math_tool_sft_v12(rng: random.Random) -> dict[str, Any]:
         syms = cmd.replace("conta simboli ", "").replace(" ", "")
         prompt = rng.choice([f"conta i simboli: {syms}", f"conta {syms}", f"Quanti simboli ci sono in {syms}?"])
         resp = f"<TOOL> {cmd} </TOOL> <OBS> {ans} </OBS> Ci sono esattamente {ans} simboli."
+    elif fam.startswith("spatial_"):
+        body = cmd.replace("spaziale ", "")
+        prompt = rng.choice([f"Valuta spazialmente: {body}", f"Ragionamento spaziale: {body}"])
+        resp = f"<TOOL> {cmd} </TOOL> <OBS> {ans} </OBS> Valutazione spaziale: {ans}."
     else:
         prompt = f"Calcola: {cmd}"
         resp = f"<TOOL> {cmd} </TOOL> <OBS> {ans} </OBS> Il risultato è {ans}."

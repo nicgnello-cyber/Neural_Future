@@ -37,7 +37,12 @@ _CORE_TOKENS: tuple[str, ...] = (
     "risolvi", "disequazione", "radice", "calcola", "semplifica", "espandi", "scomponi",
     "deriva", "deriva2", "integra", "integrale", "limite",
     "matrice", "vettore", "complesso", "modulare", "probabilita", "verifica",
-    "dimostra", "fisica", "chimica", "conta",
+    "dimostra", "fisica", "chimica", "conta", "spaziale",
+    # Spatial reasoning & 2D/3D geometric world-state tokens
+    "nord", "sud", "est", "ovest", "nord_est", "nord_ovest", "sud_est", "sud_ovest",
+    "sopra", "sotto", "sinistra", "destra", "avanti", "indietro", "dentro", "fuori",
+    "griglia", "ruota", "rifletti", "orario", "antiorario", "scatola", "entra", "non_entra",
+    "distanza", "non_determinabile", "asse_x", "asse_y", "dir", "pos",
     # Sub-descriptors & math functions
     "rad2", "rad3", "radn", "ln", "log", "exp", "sin", "cos", "tan", "abs", "mod",
     "det", "inv", "traccia", "scalare", "vettoriale", "norma",
