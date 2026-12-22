@@ -53,6 +53,8 @@ from neurosleep.v11.train_v11 import (
     _encode_prompt_mem,
     _seq_logprob_sft,
     _wsd_lr,
+    train_brain_dpo_v11,
+    train_brain_sft_v11,
 )
 
 
@@ -434,3 +436,43 @@ def test_full_scale_v11_fits_in_4gb_vram_if_cuda() -> None:
     assert infer_gb < 1.2, f"Local inference VRAM too high: {infer_gb:.2f} GB!"
     del b_pro, m_pro
     torch.cuda.empty_cache()
+
+
+def test_sft_dpo_trainer_end_to_end_smoke(tmp_path) -> None:
+    """Verify full train_brain_sft_v11 -> train_brain_dpo_v11 execution path (catches missing imports/typos!)."""
+    import json
+
+    tok = ItalianTokenizerV11.train_from_iterator(
+        ["dove si trova roma roma e la capitale italia non risolvere due piu due"], vocab_size=256, min_frequency=1
+    )
+    data_dir = tmp_path / "data"
+    out_dir = tmp_path / "run"
+    data_dir.mkdir()
+    out_dir.mkdir()
+    tok.save(data_dir / "tokenizer_v11.json")
+    sft_rows = [
+        {"prompt": "dove si trova roma?", "response": "Roma e la capitale d'Italia.", "answerable": True},
+        {"prompt": "non risolvere 2+2", "response": "Va bene, non eseguo il calcolo.", "answerable": True},
+        {"prompt": "quante monete ha Mattia?", "response": "<ABSTAIN> Non ho abbastanza dati.", "answerable": False},
+    ]
+    (data_dir / "sft_train.jsonl").write_text("\n".join(json.dumps(r) for r in sft_rows) + "\n", encoding="utf-8")
+
+    cfg = BrainConfigV11(
+        vocab_size=tok.vocab_size, width=64, concept_dim=48, heads=4,
+        chunk_size=4, slots_per_chunk=2, enc_layers=1, core_layers=1, dec_layers=1,
+    )
+    m = RelationalBrainV11(cfg)
+    pre_p = out_dir / "brain_v11_pretrain.pt"
+    torch.save({"cfg": cfg.to_dict(), "model": m.state_dict(), "step": 1}, pre_p)
+
+    rep_sft = train_brain_sft_v11(
+        data_dir=data_dir, pretrain_ckpt=pre_p, out_dir=out_dir,
+        steps=5, micro_batch=2, grad_accum=1, lr=1e-3, use_checkpoint=False, device="cpu",
+    )
+    assert rep_sft["steps"] == 5 and (out_dir / "brain_v11.pt").exists()
+
+    rep_dpo = train_brain_dpo_v11(
+        data_dir=data_dir, sft_ckpt=out_dir / "brain_v11.pt", out_dir=out_dir,
+        steps=2, micro_batch=2, grad_accum=1, lr=5e-5, use_checkpoint=False, device="cpu",
+    )
+    assert rep_dpo["steps"] == 2 and (out_dir / "brain_v11_dpo.pt").exists()

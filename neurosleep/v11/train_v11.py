@@ -50,7 +50,7 @@ from neurosleep.v11.relational_compiler_v11 import (
     build_dpo_preference_pairs_v11,
     sample_negated_instruction_pair,
 )
-from neurosleep.v11.tokenizer_v11 import ASSISTANT_ID, END_ID, PAD_ID, ItalianTokenizerV11
+from neurosleep.v11.tokenizer_v11 import ASSISTANT_ID, BOS_ID, END_ID, PAD_ID, ItalianTokenizerV11
 
 BRAIN_PRESETS_V11: dict[str, dict[str, int]] = {
     # ~35M Compute-Optimal for RTX 3050 4 GB laptop
