@@ -208,3 +208,7 @@ Ogni problema emerso nei test reali con l'utente **NON deve ripetersi in `v12`**
 9. **Vincoli Negativi Conversazionali Generali & Conteggio Simboli/Caratteri (`v12`):**
    - *Sintomi osservati:* (a) `Malta → Malfa` e `degli addendi → deglifidenti` confermano al 100% la perdita di identità lessicale del collo di bottiglia `W=32` pretrain vs `W=0` SFT; (b) su `"non c'entra niente malfa"` e `"smettila di dire malfa"` in multi-turno, il modello ha continuato a ripetere `"Malfa"` per 3 turni (obbediva solo a `"non risolvere X"`, non a vincoli negativi generali di parola/argomento!); (c) su `"conta i simboli: +++++++++++"` e `"conta ................"` il tokenizer BPE fondeva simboli ripetuti e il modello ripeteva i puntini o emetteva `complesso mod2 +++++`.
    - *Fix obbligatori `v12`:* (1) **Simboli atomici nel tokenizer `v12`** (impedire il merge BPE di caratteri ripetuti come `+`, `.`, `-`, `*`, `?`, `!`, esattamente come le cifre `0..9`!); (2) **SFT su vincoli negativi generali di conversazione** (*"smettila di dire X"*, *"non usare la parola Y"*, *"cambia argomento"*) + **task procedurali di conteggio simboli/lettere/parole/occorrenze**!
+
+---
+
+> **Prossima Generazione:** l'intero progetto completo di **`NeuroSleep v12-Frontier (~600M)`** (Corpo Calloso Neurale `CorpusCallosumV12`, Pointer-Copy Lossless, Motore Algebrico Unificato, Proof-State World Model, Storia/Geografia/Chimica/Filosofia e Triton `DeltaNet`) è dettagliato in **[ROADMAP_V12.md](ROADMAP_V12.md)**.
