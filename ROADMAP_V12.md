@@ -64,14 +64,18 @@ Stesse mosse di un matematico umano (`EXPAND / COLLECT`, `ISOLATE`, `FACTOR`, `Q
 
 ## 4. Nuovi Domini di Conoscenza Curati & Corpus `v12` (`8B–10B` Token Puliti)
 
-### A. I 4 Nuovi Pilastri Umanistico-Scientifici (Pretraining + Graph-Packing + QA SFT)
-1. **Storia (Antica, Medievale, Moderna, Contemporanea & Italiana):**
-   - Cronologie, cause→effetti, grandi eventi e date chiave (476 d.C., 1492, 1789, **Unità d'Italia 1861**, 1914–18, 1939–45, Costituzione 1948, Guerra Fredda), impacchettati via `<REL>` per catena causale (`causa <REL> evento <REL> conseguenza`).
-2. **Geografia (Italia, Europa, Mondo — Fisica & Politica):**
-   - Stati, capitali, confini, continenti, regioni italiane, fiumi, mari, catene montuose e climi (*Francia → Europa occidentale, Parigi*; *Italia → Europa meridionale, Roma*; *Malta → Mediterraneo, La Valletta*), **rimuovendo il rumore degli stub di micro-comuni** così la geografia principale emerge nitida!
-3. **Chimica di Base:**
+### A. I 5 Pilastri Umanistico-Scientifici & Linguistici (Bilanciati per `~480M` — Zero "Minestrone"!)
+- **Principio guida di capacità:** i principi/leggi (**Matematica, Logica, Fisica, Chimica, Filosofia, Grammatica**) si comprimono benissimo in un `480M` e generano infinite risposte esatte; i fatti storici/geografici minuti invece collidono nei pesi. Quindi **alta profondità sui principi**, **essenzialità pulita (zero minestrone) su Storia e Geografia**, e **astensione calibrata** sui dettagli oscuri!
+1. **Grammatica, Ortografia & Stile Italiano Curato (per scrivere bene davvero!):**
+   - Morfologia e analisi grammaticale/logica, coniugazioni (verbi regolari/irregolari, congiuntivo/condizionale), concordanze di genere e numero, articoli/apostrofi (*un'amica* vs *un amico*, *qual è* senza apostrofo), ortografia (*cuore* vs *quore*), punteggiatura e sinonimi/riformulazioni (stop a tautologie tipo *"un manga di genere manga"* o *"una funzione è una funzione"*).
+   - Task SFT di **correzione e riscrittura stilistica** (*frase sgrammaticata/ripetitiva → italiano pulito e naturale*) + **filtro anti-traduzioni automatiche scadenti** (elimina calchi come *"il metodo è la seguente"*!).
+2. **Macro-Storia Essenziale (~200–400 grandi snodi, NO enciclopedia infinita di battaglie/biografie minori!):**
+   - Epoche, cause→effetti e date chiave (Impero Romano 476 d.C., Medioevo, Rinascimento, 1492, Rivoluzione Francese 1789, **Unità d'Italia 1861**, 1ª/2ª Guerra Mondiale, Costituzione 1948, Guerra Fredda), collegati via `<REL>` (`causa <REL> evento <REL> conseguenza`); sui dettagli minori il modello si astiene onestamente.
+3. **Geografia Essenziale (Stati, Capitali, Regioni Italiane, Continenti, Grandi Fiumi/Mari/Montagne):**
+   - Copertura pulita e ad alta ripetizione di geografia principale (*Francia → Europa occidentale, Parigi*; *Italia → Europa meridionale, Roma*; *Malta → Mediterraneo, La Valletta*), **eliminando il rumore degli 8.000 micro-comuni**!
+4. **Chimica di Base:**
    - Struttura atomica, tavola periodica, legami (ionico, covalente, metallico, a idrogeno), stati della materia, acidi/basi, reazioni redox e chimica organica introduttiva — collegata via `<REL>` ai relativi esercizi di stechiometria in `MathNet v12`.
-4. **Filosofia (Storia della Filosofia, Logica & Filosofia della Scienza):**
+5. **Filosofia (Storia della Filosofia, Logica & Filosofia della Scienza):**
    - Presocratici, Socrate, Platone, Aristotele, Stoicismo/Epicureismo, Agostino/Tommaso, Cartesio, Spinoza, Locke, Hume, Kant, Hegel, Schopenhauer, Nietzsche, Popper, Kuhn — impacchettati via `<REL>` per **confronti dialettici** (`Razionalismo <REL> Empirismo <REL> Criticismo Kantiano`), ideali per il Core Relazionale!
 
 ### B. Pulizia Corpus & Controllo Anti-Attrattore Wikipedia IT
