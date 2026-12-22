@@ -660,15 +660,16 @@ class RelationalConceptCoreV11(nn.Module):
         return self.norm(h)
 
     def predict_next_concepts(self, h_states: torch.Tensor, horizon_idx: int = 0) -> torch.Tensor:
-        raw = self.horizon_heads[min(horizon_idx, len(self.horizon_heads) - 1)](h_states.float())
+        head = self.horizon_heads[min(horizon_idx, len(self.horizon_heads) - 1)]
+        raw = head(h_states.to(head[0].weight.dtype)).float()
         return F.normalize(raw.view(*h_states.shape[:-1], self.slots_per_chunk, self.concept_dim), dim=-1)
 
     def predict_bridge_concepts(self, h_states: torch.Tensor) -> torch.Tensor:
-        raw = self.bridge_head(h_states.float())
+        raw = self.bridge_head(h_states.to(self.bridge_head[0].weight.dtype)).float()
         return F.normalize(raw.view(*h_states.shape[:-1], self.slots_per_chunk, self.concept_dim), dim=-1)
 
     def epistemic_logit(self, h_last: torch.Tensor) -> torch.Tensor:
-        return self.epistemic_head(h_last.float()).squeeze(-1)
+        return self.epistemic_head(h_last.to(self.epistemic_head[0].weight.dtype)).float().squeeze(-1)
 
     def think_latent_steps(
         self,
