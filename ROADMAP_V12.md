@@ -88,12 +88,13 @@ Stesse mosse di un matematico umano (`EXPAND / COLLECT`, `ISOLATE`, `FACTOR`, `Q
 
 ---
 
-## 5. SFT, Calibrazione Epistemica Reale & DPO Sicuro (`v12`)
+## 5. SFT, Dialoghi Botta e Risposta, Calibrazione Epistemica Reale & DPO Sicuro (`v12`)
 
-1. **Inversione del Mix SFT (`65–70%` Reale/Enciclopedico vs `30–35%` Formale/Tool):**
+1. **Inversione del Mix SFT (`65–70%` Reale/Conversazionale/Enciclopedico vs `30–35%` Formale/Tool):**
+   - **Dialoghi "Botta e Risposta" in italiano naturale (Priorità conversazionale!):** ampio corpus di scambi rapidi, spontanei e realistici (saluti, chiacchiera quotidiana, domande informali/ironiche tipo *"hai un cuore?"*, *"io sono tuo padre"*, *"sono una seppia"*, richieste di chiarimento, risposte brevi e dirette) da fonti di dialogo umano italiano curato (OASST IT, Aya IT, dialoghi naturali/narrativi puliti filtrati da burocratese e calchi), così il modello parla con **ritmo umano naturale** invece di rispondere in stile voce Wikipedia!
    - Campionamento **stratificato per fonte** (mai più 80% template sintetici che schiacciano la chat e producono *"Simone ha 27 libri"* o *"Ora hai 778 chiavi"*!).
    - Zero frasi prefabbricate ripetute migliaia di volte (`"Capisco, riposati un po'"`, `"non calcolo 10+4"`): alta diversità stilistica e risposte concise e naturali.
-2. **Vero Multi-Turno (`30–40%` dell'intera SFT, 2–6 turni):**
+2. **Vero Multi-Turno (`30–40%` dell'intera SFT, 2–6 turni di botta e risposta):**
    - **Aggiornamenti di stato (`DeltaNet` overwrite)** + **cambi bruschi di argomento (`topic switch`)** dove il modello DEVE ignorare i turni vecchi;
    - **Dialoghi di contestazione & auto-correzione epistemica** (`"ma sei sicuro?"`, `"strano, non era di Verdi"`, `"no, hai sbagliato"`) → il modello riesamina e riconosce l'errore/incertezza invece di ricopiare l'allucinazione;
    - **Vincoli negativi generali di conversazione** (`"smettila di dire X"`, `"non usare la parola Y"`, `"non risolvere Z"`).
