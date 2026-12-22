@@ -4,14 +4,13 @@
 
 ---
 
-## 1. Scala & Budget Parametri (`~600M` Totali — 2,2× `v11`, `~1,4 GB` VRAM BF16 locale)
+## 1. Scala & Budget Parametri (`722,4M` Totali Verificati — 2,6× `v11`, `1,49 GB` VRAM BF16 locale!)
 
-| Modulo | `v11-Pro MAX` | **`v12-Frontier`** | Ruolo | VRAM BF16 (RTX 3050) |
+| Modulo | `v11-Pro MAX` | **`v12-Frontier` (Verificato)** | Ruolo | VRAM BF16 (RTX 3050) |
 |---|---:|---:|---|---:|
-| **`RelationalBrainV12`** | `227,2M` | **`~480M`** (`W=1280, D=768, H=16, 4 enc + 8 core + 8 dec, V=32.768`) | Linguaggio naturale, ragionamento concettuale Token-Free (`Gated DeltaNet` Triton + Relational Attention + Multi-Horizon JEPA + Coconut), conoscenza multidisciplinare & dialogo multi-turno | `~0,96 GB` |
-| **`MathNetV12-Pro`** | `50,4M` | **`~110M`** (100% DENSE, `W=896, H=14, 3 enc + 6 core + 4 dec, max_loops=4`) | Motore Algebrico Unificato, Proof-State World Model, Fisica & Chimica/Stechiometria (zero Python a inferenza) | `~0,22 GB` |
-| **`CorpusCallosumV12`** | *(assente)* | **`~15M`** | Ponte neurale bidirezionale + Pointer-Copy Lossless dal prompt + controllo coerenza intento/verbo | `~0,03 GB` |
-| **TOTALE SISTEMA** | **`277,6M`** | **`~605M`** | **2,18× più grande di `v11`** | **`~1,4 GB` picco** *(>2,5 GB liberi su RTX 3050 4 GB!)* |
+| **`RelationalBrainV12` + `CorpusCallosumV12`** | `227,2M` | **`582,1M`** (`W=1280, D=768, H=16, 4 enc + 8 core + 8 dec, V=32.768`, di cui `Callosum = 9,2M`) | Linguaggio naturale, ragionamento concettuale Token-Free (`Gated DeltaNet` + Relational Attention + Multi-Horizon JEPA + Coconut), Pointer-Copy Lossless & Ponte Latente Bidirezionale | `~1,17 GB` |
+| **`MathNetV12-Pro`** | `50,4M` | **`140,3M`** (100% DENSE, `W=896, H=14, 3 enc + 6 core + 4 dec, max_loops=4`) | Motore Algebrico Unificato, Proof-State World Model, Fisica & Chimica/Stechiometria (zero Python a inferenza) | `~0,28 GB` |
+| **TOTALE SISTEMA** | **`277,6M`** | **`722,4M`** | **2,60× più grande di `v11`** | **`1,49 GB` picco misurato!** *(>2,5 GB liberi su RTX 3050 4 GB!)* |
 
 > **Regola Chinchilla Obbligatoria (lezione da `v11`):**
 > In `v11` un Brain da `227M` su soli `1,44B` token (`6,3 tok/param`) ha appreso grammatica perfetta (`val_ppl=14.1`) ma memoria fattuale fragile. Un **`Brain v12` da `~480M`** richiede **`8B–10B` token** (`~17–21 tok/param`) per consolidare davvero Storia, Geografia, Chimica, Filosofia e linguaggio fluido. Grazie al **kernel Triton chunkwise per `DeltaNet` (`~3×` più veloce)** + `torch.compile` + **Pod CPU separato (`~$0,15/h`) su Network Volume** per il corpus, questo pretraining diventa sostenibile anche su budget cloud contenuti (e riprendibile in più sessioni grazie a **WSD**).

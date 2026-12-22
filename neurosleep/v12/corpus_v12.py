@@ -1,0 +1,413 @@
+"""NeuroSleep v12 — Multidisciplinary Corpus, Botta-e-Risposta Multi-Turn SFT & Tool-Protected DPO Builder.
+
+Directly implements ALL Roadmap v12 data breakthroughs:
+  1. **5 Curated Knowledge & Language Pillars** (balanced for ~480M — ZERO Wikipedia stub soup!):
+       - Grammatica, Ortografia, Stile & 3 Analisi (grammaticale, logica, del periodo) + Paired Text <-> `<PARSE>`!
+       - Macro-Storia Essenziale (causal `<REL>` chains: Impero Romano, Rinascimento, 1789, Unità d'Italia 1861, Costituzione 1948, ecc.)
+       - Geografia Essenziale (Stati, Capitali, Regioni italiane, Continenti — Francia/Parigi, Italia/Roma, Malta/La Valletta)
+       - Chimica di Base (Tavola periodica, legami, reazioni, acidi/basi/pH, gas perfetti — linked to MathNet `chimica`!)
+       - Filosofia (Presocratici, Platone, Aristotele, Cartesio, Hume, Kant, Hegel, Nietzsche, Popper — dialectical `<REL>`!)
+  2. **Natural Italian "Botta e Risposta" Dialogues** (single-turn + 2..6 multi-turn!):
+       - Spontaneous human conversation (banter, greetings, informal questions — NO Wikipedia voice!)
+       - Multi-turn Topic Switches (ignore old turns when topic changes!)
+       - Multi-turn Epistemic Revision / Self-Correction (`"ma sei sicuro?"`, `"no, hai sbagliato"`)
+       - General Negative Conversational Constraints (`"smettila di dire X"`, `"non usare la parola Y"`, `"non risolvere 3+3"`)
+  3. **Inverted Stratified SFT Ratio (`65-70%` Real/Conversational/Encyclopedic vs `30-35%` Formal/Tool)**!
+  4. **Tool-Protected DPO Preference Pairs (`>= 40%` `<TOOL>...</TOOL><OBS>...</OBS>` pairs)** preventing digit corruption
+     (`774->777`), wrong verbs (`deriva2` on `x^2>4`), and unwanted tool calls (`dimmi un numero da 1 a 10`).
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import random
+from typing import Any
+
+from neurosleep.v12.algebra_engine_v12 import sample_v12_math_item
+from neurosleep.v12.linguistic_parser_v12 import ItalianLinguisticAnalyzerV12
+
+
+# ---------------------------------------------------------------------------
+# 1. Curated High-Signal Knowledge Clusters (`<REL>` causal / dialectical links!)
+# ---------------------------------------------------------------------------
+
+MACRO_HISTORY_CLUSTERS_IT: tuple[tuple[str, str, str], ...] = (
+    (
+        "L'Impero Romano d'Occidente cadde nel 476 d.C. con la deposizione di Romolo Augusto da parte di Odoacre, segnando convenzionalmente la fine dell'età antica e l'inizio del Medioevo.",
+        "Dopo la caduta del 476 d.C., l'Europa occidentale si frammentò nei regni romano-barbarici, mentre l'Impero Romano d'Oriente (Impero Bizantino) sopravvisse con capitale Costantinopoli fino al 1453.",
+        "In che anno cadde l'Impero Romano d'Occidente? Nel 476 d.C., evento che segna il passaggio dall'età antica al Medioevo.",
+    ),
+    (
+        "La Rivoluzione Francese scoppiò nel 1789 con la presa della Bastiglia il 14 luglio, abbattendo l'assolutismo monarchico e proclamando la Dichiarazione dei diritti dell'uomo e del cittadino.",
+        "Le idee di libertà, uguaglianza e sovranità popolare della Rivoluzione Francese si diffusero in tutta Europa durante l'età napoleonica, preparando il terreno ai moti risorgimentali dell'Ottocento.",
+        "Quando scoppiò la Rivoluzione Francese? Nel 1789, con la presa della Bastiglia il 14 luglio.",
+    ),
+    (
+        "Il Risorgimento fu il movimento politico e culturale ottocentesco che portò all'unificazione della penisola italiana, guidato da figure come Giuseppe Mazzini, Camillo Benso di Cavour, Giuseppe Garibaldi e Vittorio Emanuele II.",
+        "L'Unità d'Italia avvenne ufficialmente il 17 marzo 1861 con la proclamazione del Regno d'Italia a Torino; Roma divenne capitale nel 1871 dopo la breccia di Porta Pia del 1870.",
+        "In che anno è avvenuta l'Unità d'Italia? Nel 1861 (il 17 marzo 1861 fu proclamato il Regno d'Italia).",
+    ),
+    (
+        "La Seconda Guerra Mondiale (1939-1945) si concluse con la sconfitta delle potenze dell'Asse e portò in Italia alla caduta del fascismo e alla nascita della Repubblica Italiana tramite il referendum del 2 giugno 1946.",
+        "La Costituzione della Repubblica Italiana fu approvata dall'Assemblea Costituente nel dicembre 1947 ed entrò in vigore il 1° gennaio 1948, stabilendo i diritti fondamentali e la separazione dei poteri.",
+        "Quando entrò in vigore la Costituzione Italiana? Il 1° gennaio 1948, dopo il referendum istituzionale del 2 giugno 1946 che sancì la Repubblica.",
+    ),
+    (
+        "Il Rinascimento fiorì in Italia tra Quattrocento e Cinquecento, riscoprendo la cultura classica e mettendo l'essere umano e la ragione al centro con artisti e scienziati come Leonardo da Vinci, Michelangelo e Galileo Galilei.",
+        "Il metodo sperimentale di Galileo Galilei nel Seicento fondò la scienza moderna, basando la fisica sull'osservazione controllata e sul linguaggio matematico.",
+        "Che cosa caratterizza il Rinascimento italiano? La rinascita culturale, artistica e scientifica tra Quattrocento e Cinquecento che pose l'uomo, l'osservazione e la ragione al centro.",
+    ),
+)
+
+ESSENTIAL_GEOGRAPHY_CLUSTERS_IT: tuple[tuple[str, str, str], ...] = (
+    (
+        "L'Italia è una repubblica parlamentare situata nell'Europa meridionale, su una penisola affacciata sul Mar Mediterraneo. La sua capitale è Roma, nel Lazio; confina a nord con Francia, Svizzera, Austria e Slovenia.",
+        "L'Italia è divisa in 20 regioni; le catene montuose principali sono le Alpi a nord e gli Appennini lungo la penisola, mentre il fiume più lungo è il Po che scorre nella Pianura Padana fino al Mare Adriatico.",
+        "Dove si trova l'Italia e qual è la sua capitale? L'Italia si trova nell'Europa meridionale, nel Mar Mediterraneo, e la sua capitale è Roma.",
+    ),
+    (
+        "La Francia è uno Stato dell'Europa occidentale, bagnato dall'Oceano Atlantico, dal Canale della Manica e dal Mar Mediterraneo. La sua capitale è Parigi, attraversata dal fiume Senna.",
+        "La Francia confina a est con l'Italia, la Svizzera e la Germania, a nord-est con il Belgio e il Lussemburgo, e a sud-ovest con la Spagna lungo i Pirenei.",
+        "Dove si trova la Francia e qual è la sua capitale? La Francia si trova nell'Europa occidentale e la sua capitale è Parigi.",
+    ),
+    (
+        "Malta è una repubblica insulare situata nel cuore del Mar Mediterraneo, a sud della Sicilia. La sua capitale è La Valletta ed è membro dell'Unione Europea.",
+        "L'Ordine di Malta (Sovrano Militare Ordine di Malta) è un antico ordine cavalleresco ospedaliero nato a Gerusalemme nell'XI secolo, noto per la sua storica sede sull'isola di Malta dal 1530 al 1798.",
+        "Dove si trova Malta? Malta è uno Stato insulare nel Mar Mediterraneo, a sud della Sicilia, con capitale La Valletta.",
+    ),
+    (
+        "La Germania si trova nell'Europa centrale con capitale Berlino; la Spagna si trova nella Penisola Iberica (Europa sud-occidentale) con capitale Madrid; il Regno Unito è uno Stato insulare dell'Europa nord-occidentale con capitale Londra.",
+        "I continenti della Terra sono Europa, Asia, Africa, America, Oceania e Antartide; gli oceani principali sono Pacifico, Atlantico, Indiano, Artico e Antartico.",
+        "Quali sono le capitali di Francia, Germania e Spagna? Parigi per la Francia, Berlino per la Germania e Madrid per la Spagna.",
+    ),
+)
+
+BASIC_CHEMISTRY_CLUSTERS_IT: tuple[tuple[str, str, str], ...] = (
+    (
+        "Un atomo è composto da un nucleo centrale con protoni (carica positiva) e neutroni (carica neutra), circondato da elettroni (carica negativa). Il numero atomico Z indica il numero di protoni e identifica l'elemento nella tavola periodica.",
+        "Nella tavola periodica gli elementi sono ordinati per numero atomico Z crescente: l'idrogeno (H) ha Z=1, il carbonio (C) ha Z=6, l'azoto (N) ha Z=7 e l'ossigeno (O) ha Z=8.",
+        "Che cosa rappresenta il numero atomico Z in chimica? Il numero di protoni presenti nel nucleo di un atomo, che identifica in modo univoco ogni elemento chimico.",
+    ),
+    (
+        "I legami chimici uniscono gli atomi per formare molecole e solidi: nel legame ionico un atomo cede elettroni a un altro (come nel cloruro di sodio NaCl), mentre nel legame covalente gli atomi condividono coppie di elettroni (come nell'acqua H2O).",
+        "L'acqua (H2O) forma legami a idrogeno tra molecole vicine grazie alla polarità tra ossigeno e idrogeno: questo spiega il suo alto punto di ebollizione (100 °C) e perché il ghiaccio galleggia sull'acqua liquida.",
+        "Qual è la differenza tra legame ionico e legame covalente? Nel legame ionico avviene un trasferimento di elettroni formando ioni opposti, mentre nel legame covalente gli atomi condividono elettroni.",
+    ),
+    (
+        "La mole (mol) è l'unità di misura della quantità di sostanza (costante di Avogadro ≈ 6,022 × 10^23 particelle). Il numero di moli si calcola dividendo la massa in grammi per la massa molare: n = m / M.",
+        "La scala del pH misura l'acidità di una soluzione acquosa da 0 a 14: pH < 7 indica una soluzione acida (eccesso di ioni H+), pH = 7 è neutra (acqua pura) e pH > 7 è basica o alcalina.",
+        "Come si interpreta la scala del pH? Un pH minore di 7 indica una soluzione acida, uguale a 7 una soluzione neutra, e maggiore di 7 una soluzione basica.",
+    ),
+)
+
+PHILOSOPHY_CLUSTERS_IT: tuple[tuple[str, str, str], ...] = (
+    (
+        "Socrate (469-399 a.C.) fondò il metodo dialettico e maieutico: attraverso domande mirate e il riconoscimento del 'so di non sapere', aiutava l'interlocutore a esaminare criticamente le proprie convinzioni.",
+        "Platone, allievo di Socrate, distinse il mondo sensibile (mutevole) dal mondo delle Idee (eterno e perfetto), mentre il suo allievo Aristotele riportò le forme dentro le cose concrete, fondando la logica formale del sillogismo.",
+        "Qual è la differenza principale tra Platone e Aristotele? Per Platone le Idee esistono in un mondo separato da quello sensibile, mentre per Aristotele la forma è immanente nella materia delle cose reali.",
+    ),
+    (
+        "René Descartes (Cartesio) inaugurò il razionalismo moderno con il dubbio metodico, giungendo alla certezza del 'Cogito, ergo sum' (penso, dunque sono) come fondamento della conoscenza razionale.",
+        "In contrasto con il razionalismo, gli empiristi britannici come John Locke e David Hume sostennero che tutta la conoscenza deriva dall'esperienza sensibile e criticarono l'idea di causalità necessaria come abitudine psicologica.",
+        "Qual è il contrasto tra razionalismo ed empirismo? Il razionalismo (Cartesio) pone la ragione e le idee innate alla base della conoscenza, mentre l'empirismo (Locke, Hume) la fonda sull'esperienza sensibile.",
+    ),
+    (
+        "Immanuel Kant operò nella 'Critica della ragion pura' la sintesi tra razionalismo ed empirismo: la conoscenza nasce dall'esperienza sensibile, ma viene organizzata dalle forme a priori della mente (spazio, tempo e categorie).",
+        "Nell'etica, Kant formulò l'imperativo categorico: agisci trattando l'umanità, in te e negli altri, sempre anche come fine e mai semplicemente come mezzo.",
+        "Come supera Kant il conflitto tra razionalismo ed empirismo? Sostenendo che i dati vengono dall'esperienza, ma la mente li ordina attraverso strutture a priori (spazio, tempo e categorie).",
+    ),
+)
+
+GRAMMAR_STYLE_QA_IT: tuple[tuple[str, str], ...] = (
+    ("Quali sono le tre analisi principali della grammatica italiana?", "Sono tre: l'analisi grammaticale (studia ogni singola parola e la sua categoria morfologica), l'analisi logica (individua soggetto, predicato e complementi nella frase) e l'analisi del periodo (distingue proposizione principale, coordinate e subordinate)."),
+    ("Si scrive 'qual è' con o senza apostrofo?", "Si scrive 'qual è' senza apostrofo, perché si tratta di un troncamento (apocope) e non di un'elisione."),
+    ("Si scrive 'un'amica' o 'un amica'?", "Si scrive 'un'amica' con l'apostrofo perché 'amica' è femminile; invece con i nomi maschili come 'un amico' l'apostrofo non si mette mai."),
+    ("Hai scritto 'quore', come si scrive correttamente?", "La grafia corretta è 'cuore', con la 'c': in italiano le parole 'cuore', 'cuoco', 'scuola' e 'cuoio' si scrivono con 'cu'."),
+    ("Correggi la frase: 'Il mio metodo di analisi è la seguente.'", "La forma corretta è: 'Il mio metodo di analisi è il seguente.', perché 'metodo' è un nome maschile singolare e l'aggettivo deve concordare al maschile."),
+    ("Cos'è il soggetto nell'analisi logica?", "Il soggetto è l'elemento della frase di cui il predicato dice qualcosa (chi compie l'azione nella forma attiva o chi la subisce nella forma passiva)."),
+    ("Cos'è una proposizione subordinata causale nell'analisi del periodo?", "È una proposizione dipendente che esprime la causa o il motivo di quanto detto nella reggente, spesso introdotta da 'perché', 'poiché' o 'siccome'."),
+)
+
+# Spontaneous Italian "Botta e Risposta" dialogues (natural rhythm, zero Wikipedia voice!)
+BOTTA_E_RISPOSTA_SINGLE_IT: tuple[tuple[str, str], ...] = (
+    ("ciao", "Ciao! Dimmi pure, di cosa vuoi parlare o su cosa lavoriamo oggi?"),
+    ("come stai?", "Tutto bene, grazie! Tu come stai?"),
+    ("come va?", "Alla grande! Dimmi pure cosa hai in mente."),
+    ("chi sei?", "Sono NeuroSleep v12, un assistente italiano basato su ragionamento concettuale e un motore matematico neurale dedicato."),
+    ("cosa sai fare?", "Posso chiacchierare, spiegare grammatica, filosofia, chimica, fisica, geografia e macro-storia, risolvere equazioni, disequazioni, radici e dimostrazioni, e dirti onestamente quando non so qualcosa."),
+    ("hai un cuore?", "Non in senso biologico: sono un programma neurale, quindi niente battito cardiaco, ma cerco di ragionare e rispondere con cura!"),
+    ("hai un quore?", "Si scrive 'cuore' con la c! Comunque no, sono un modello neurale e non ho un cuore fisico."),
+    ("io sono tuo padre", "Nooooo! Scherzi a parte, bella citazione di Star Wars. Come posso aiutarti oggi?"),
+    ("sono una seppia", "Una seppia che scrive sulla tastiera sarebbe davvero notevole! Dimmi pure cosa vuoi chiedermi."),
+    ("ho fame", "Allora fai bene a fare una pausa e mangiare qualcosa! Quando torni sono qui."),
+    ("dimmi un numero qualsiasi da 1 a 10", "Scelgo il 7."),
+    ("dimmi un numero a caso tra 1 e 10", "Ti dico 4."),
+    ("cos'è il titanic?", "Il Titanic era un celebre transatlantico britannico considerato inaffondabile, affondato nell'Oceano Atlantico nell'aprile del 1912 dopo aver urtato un iceberg durante il suo viaggio inaugurale."),
+    ("mi parli della bibbia?", "La Bibbia è la raccolta di testi sacri dell'ebraismo e del cristianesimo, divisa per i cristiani in Antico e Nuovo Testamento; ha avuto un'enorme influenza storica, culturale e letteraria."),
+    ("cos'è la matematica?", "La matematica è la scienza che studia numeri, quantità, strutture, spazio e relazioni attraverso il ragionamento logico e le dimostrazioni formali."),
+    ("vaffanculo", "Capisco che qualcosa ti abbia fatto arrabbiare: dimmi cosa non ha funzionato così lo sistemiamo."),
+    ("nooooooooooooooo, ma cosa dici?", "Hai ragione a fermarmi se ho detto una sciocchezza! Dimmi qual è il punto che vuoi chiarire e ripartiamo con ordine."),
+)
+
+# True Multi-Turn Botta e Risposta (2..5 turns: topic switches, self-correction, negative constraints, DeltaNet state!)
+BOTTA_E_RISPOSTA_MULTITURN_IT: tuple[list[tuple[str, str]], ...] = (
+    # 1. Topic switch (greeting -> math -> geography -> casual)
+    [
+        ("ciao", "Ciao! Come posso aiutarti?"),
+        ("dove si trova la Francia?", "La Francia si trova nell'Europa occidentale e la sua capitale è Parigi."),
+        ("e l'Italia?", "L'Italia si trova nell'Europa meridionale, nel Mar Mediterraneo, e la sua capitale è Roma."),
+    ],
+    # 2. Epistemic pushback / self-correction (NEVER stubbornly repeat a mistake!)
+    [
+        ("mi parli di un compositore minore del 1612 chiamato Alberico Zanchi?", "<ABSTAIN> Non ho informazioni affidabili su Alberico Zanchi e preferisco non inventare."),
+        ("ma sei sicuro che non lo conosci?", "Sì, preferisco essere trasparente: non ho dati verificati su questa figura."),
+    ],
+    [
+        ("secondo me la Bibbia l'ha scritta Giuseppe Verdi", "No, attenzione: Giuseppe Verdi era un compositore italiano dell'Ottocento, mentre la Bibbia è una raccolta antica di testi sacri dell'ebraismo e del cristianesimo."),
+        ("ah ok, scusa mi ero confuso", "Nessun problema, capita! Se vuoi approfondire uno dei due argomenti dimmi pure."),
+    ],
+    # 3. General negative conversational constraint ("smettila di dire X", "cambia argomento")
+    [
+        ("parliamo di Malta", "Volentieri! Malta è uno Stato insulare nel Mar Mediterraneo, a sud della Sicilia, con capitale La Valletta."),
+        ("basta, non parlare più di Malta e smettila di nominare quella parola", "Ricevuto, cambio subito argomento senza più nominarla. Di cosa preferisci parlare adesso?"),
+        ("dimmi qual è la capitale della Francia", "La capitale della Francia è Parigi."),
+    ],
+    # 4. DeltaNet entity overwrite across turns!
+    [
+        ("Ricorda: Marco è in cucina e Matteo è in salotto.", "Capito: Marco è in cucina e Matteo è in salotto."),
+        ("Ora Marco va in giardino.", "Aggiornato: Marco ora è in giardino, mentre Matteo resta in salotto."),
+        ("Dove si trovano Marco e Matteo?", "Marco è in giardino e Matteo è in salotto."),
+    ],
+    # 5. Negated math instruction inside multi-turn!
+    [
+        ("ciao", "Ciao! Dimmi pure."),
+        ("non risolvere 3+3", "Nessun problema, lascio da parte 3+3 senza calcolarlo."),
+        ("bravo, invece dimmi in che anno c'è stata l'Unità d'Italia", "L'Unità d'Italia è avvenuta nel 1861."),
+    ],
+)
+
+
+def build_curated_pretrain_docs_v12(
+    include_paired_parse_ratio: float = 0.15,
+    seed: int = 12,
+) -> list[str]:
+    """Build `<REL>`-linked multidisciplinary pretraining documents with 10-15% Paired Text <-> `<PARSE>`!"""
+    rng = random.Random(seed)
+    analyzer = ItalianLinguisticAnalyzerV12(prefer_spacy=False)
+    docs: list[str] = []
+
+    domain_groups = [
+        ("Storia", MACRO_HISTORY_CLUSTERS_IT),
+        ("Geografia", ESSENTIAL_GEOGRAPHY_CLUSTERS_IT),
+        ("Chimica", BASIC_CHEMISTRY_CLUSTERS_IT),
+        ("Filosofia", PHILOSOPHY_CLUSTERS_IT),
+    ]
+    for dom, clusters in domain_groups:
+        for d1, d2, qa in clusters:
+            linked = f"[{dom}] {d1} <REL> {d2} <REL> {qa}"
+            docs.append(linked)
+            if rng.random() < max(0.35, include_paired_parse_ratio):
+                docs.append(analyzer.build_paired_parse_document(d1, domain_tag=dom))
+    return docs
+
+
+def sample_natural_math_tool_sft_v12(rng: random.Random) -> dict[str, Any]:
+    """Natural-Italian prompt -> Unified `<TOOL>...</TOOL><OBS>...</OBS>` -> Clear Italian explanation!"""
+    ex = sample_v12_math_item(rng)
+    cmd = ex["prompt"]
+    ans = ex["answer"]
+    cot = ex["cot"]
+    fam = ex["family"]
+
+    # Generate varied natural Italian phrasing (including compact unspaced math like `774+978`, `x^2-1=0`, `x^2>4`!)
+    if fam.startswith("eq_"):
+        expr = cmd.replace("risolvi ", "")
+        compact = expr.replace(" ", "") if rng.random() < 0.5 else expr
+        prompt = rng.choice([f"Risolvi {compact}", f"risolvi questa {compact}", f"{compact}", f"Trova x in {compact}"])
+        resp = f"<TOOL> {cmd} </TOOL> <OBS> {ans} </OBS> La soluzione è {ans}."
+    elif fam.startswith("ineq_"):
+        expr = cmd.replace("disequazione ", "")
+        compact = expr.replace(" ", "") if rng.random() < 0.5 else expr
+        prompt = rng.choice([f"Risolvi la disequazione {compact}", f"risolvi {compact}", compact])
+        resp = f"<TOOL> {cmd} </TOOL> <OBS> {ans} </OBS> L'intervallo soluzione è {ans}."
+    elif fam.startswith("rad_"):
+        expr = cmd.replace("radice ", "")
+        prompt = rng.choice([f"Semplifica la radice {expr}", f"Quanto vale {expr}?"])
+        resp = f"<TOOL> {cmd} </TOOL> <OBS> {ans} </OBS> Il valore semplificato è {ans}."
+    elif fam.startswith("arith_"):
+        expr = cmd.replace("calcola ", "")
+        compact = expr.replace(" ", "") if rng.random() < 0.6 else expr
+        prompt = rng.choice([f"quanto fa {compact}", f"Quanto fa {compact}?", compact, f"Calcola {compact}"])
+        resp = f"<TOOL> {cmd} </TOOL> <OBS> {ans} </OBS> Il risultato è {ans}."
+    elif fam == "calc_deriva_transc":
+        expr = cmd.replace("deriva ", "")
+        p_expr = expr.replace("ln ( x )", rng.choice(["log(x)", "ln(x)"]))
+        prompt = rng.choice([f"derivata di {p_expr}", f"Calcola la derivata di {p_expr}"])
+        resp = f"<TOOL> {cmd} </TOOL> <OBS> {ans} </OBS> La derivata è {ans}."
+    elif fam.startswith("proof_"):
+        prompt = f"Dimostra o verifica la validità: {cmd.replace('dimostra ', '')}"
+        resp = f"<TOOL> {cmd} </TOOL> <OBS> {ans} </OBS> Esito verifica formale: {ans} ({cot})."
+    elif fam.startswith("chem_"):
+        prompt = f"Risolvi questo esercizio di chimica: {cmd.replace('chimica ', '')}"
+        resp = f"<TOOL> {cmd} </TOOL> <OBS> {ans} </OBS> Il risultato chimico è {ans}."
+    elif fam.startswith("phys_"):
+        prompt = f"Calcola in fisica: {cmd.replace('fisica ', '')}"
+        resp = f"<TOOL> {cmd} </TOOL> <OBS> {ans} </OBS> Il risultato fisico è {ans}."
+    elif fam == "count_symbols":
+        syms = cmd.replace("conta simboli ", "").replace(" ", "")
+        prompt = rng.choice([f"conta i simboli: {syms}", f"conta {syms}", f"Quanti simboli ci sono in {syms}?"])
+        resp = f"<TOOL> {cmd} </TOOL> <OBS> {ans} </OBS> Ci sono esattamente {ans} simboli."
+    else:
+        prompt = f"Calcola: {cmd}"
+        resp = f"<TOOL> {cmd} </TOOL> <OBS> {ans} </OBS> Il risultato è {ans}."
+    return {"prompt": prompt, "response": resp, "answerable": True, "source": "formal_tool"}
+
+
+def build_stratified_sft_v12(
+    total_rows: int = 2000,
+    seed: int = 12,
+    external_human_rows: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Build v12 SFT enforcing the INVERTED ratio:
+      - `65-70%` Natural Italian Chat (Botta e Risposta + Multi-Turn + 5 Knowledge Pillars + 3 Analyses + Epistemic)
+      - `30-35%` Unified Formal Tools (Algebra, Roots, Inequalities, Proofs, Physics, Chemistry, Counting)!
+    """
+    rng = random.Random(seed)
+    analyzer = ItalianLinguisticAnalyzerV12(prefer_spacy=False)
+    n_formal = int(total_rows * 0.32)
+    n_natural = total_rows - n_formal
+
+    natural_pool: list[dict[str, Any]] = []
+    # 1. Single-turn Botta e Risposta + Knowledge + Grammar QA
+    for q, a in BOTTA_E_RISPOSTA_SINGLE_IT:
+        natural_pool.append({"prompt": q, "response": a, "answerable": True, "source": "botta_risposta"})
+    for q, a in GRAMMAR_STYLE_QA_IT:
+        natural_pool.append({"prompt": q, "response": a, "answerable": True, "source": "grammar_style"})
+    for clusters in (MACRO_HISTORY_CLUSTERS_IT, ESSENTIAL_GEOGRAPHY_CLUSTERS_IT, BASIC_CHEMISTRY_CLUSTERS_IT, PHILOSOPHY_CLUSTERS_IT):
+        for d1, d2, qa in clusters:
+            if "?" in qa:
+                q_part, a_part = qa.split("?", 1)
+                natural_pool.append({"prompt": q_part.strip() + "?", "response": a_part.strip(), "answerable": True, "source": "knowledge"})
+            # Explicit linguistic analysis Q&A on real sentences!
+            an = analyzer.analyze_sentence(d1.split(".")[0] + ".")
+            natural_pool.append({
+                "prompt": f"Fai l'analisi logica e del periodo della frase: \"{d1.split('.')[0]}.\"",
+                "response": f"Analisi logica: {an['logica']}. Analisi del periodo: {an['periodo']}.",
+                "answerable": True,
+                "source": "grammar_parse_qa",
+            })
+
+    # 2. True Multi-Turn Botta e Risposta (explicit `<TURN>` boundaries!)
+    mt_rows: list[dict[str, Any]] = []
+    for conv in BOTTA_E_RISPOSTA_MULTITURN_IT:
+        for turn_i in range(len(conv)):
+            hist_str = " ".join(f"<USER> {u} <ASSISTANT> {a} <TURN>" for u, a in conv[:turn_i])
+            cur_u, cur_a = conv[turn_i]
+            prompt = f"{hist_str} {cur_u}".strip() if hist_str else cur_u
+            mt_rows.append({
+                "prompt": prompt,
+                "response": cur_a,
+                "answerable": "<ABSTAIN>" not in cur_a,
+                "source": "multiturn_botta_risposta",
+            })
+
+    # 3. Real Italian Epistemic Honesty (BOTH unknown words AND real Italian questions outside knowledge!)
+    epistemic_rows = [
+        {"prompt": "jujutsu kaisen", "response": "<ABSTAIN> Non ho informazioni affidabili su 'jujutsu kaisen' e preferisco non inventare.", "answerable": False, "source": "epistemic"},
+        {"prompt": "Chi vinse la battaglia minore di Castelvecchio del 1347?", "response": "<ABSTAIN> Non dispongo di fonti storiche affidabili su questo evento specifico e preferisco non inventare.", "answerable": False, "source": "epistemic"},
+        {"prompt": "modulo di 43", "response": "<ABSTAIN> Per il modulo (resto della divisione) servono due numeri, ad esempio '43 mod 5'. Se intendevi il valore assoluto |43|, vale 43.", "answerable": False, "source": "epistemic"},
+        {"prompt": "3*pugno+2*cavolacci=tripoli", "response": "<ABSTAIN> Non è un'equazione numerica risolvibile: contiene tre parole non definite e una sola uguaglianza.", "answerable": False, "source": "epistemic"},
+    ]
+
+    # 4. General Negative Instructions (not just `non risolvere 2+2`!)
+    neg_rows = [
+        {"prompt": "non risolvere 2+2", "response": "Ricevuto: non eseguo il calcolo di 2+2.", "answerable": True, "source": "negation"},
+        {"prompt": "non risolvere 3+3", "response": "Nessun problema, lascio da parte 3+3 senza calcolarlo.", "answerable": True, "source": "negation"},
+        {"prompt": "rispondi senza usare la parola malfa", "response": "Va bene, rispetto il vincolo e rispondo senza mai usare quella parola.", "answerable": True, "source": "negation"},
+        {"prompt": "smettila di parlare di opere liriche e cambia argomento", "response": "Perfetto, chiudo subito quell'argomento. Di cosa vuoi parlare adesso?", "answerable": True, "source": "negation"},
+    ]
+
+    ext = list(external_human_rows or [])
+    rows: list[dict[str, Any]] = []
+    # Stratified natural allocation (~68% total): multi-turn gets ~32% of natural rows!
+    n_mt = int(n_natural * 0.35)
+    n_ep_neg = int(n_natural * 0.15)
+    n_core_nat = n_natural - n_mt - n_ep_neg
+
+    for _ in range(n_mt):
+        rows.append(dict(rng.choice(mt_rows)))
+    for _ in range(n_ep_neg):
+        rows.append(dict(rng.choice(epistemic_rows + neg_rows)))
+    for _ in range(n_core_nat):
+        if ext and rng.random() < 0.50:
+            rows.append(dict(rng.choice(ext)))
+        else:
+            rows.append(dict(rng.choice(natural_pool)))
+    for _ in range(n_formal):
+        rows.append(sample_natural_math_tool_sft_v12(rng))
+
+    rng.shuffle(rows)
+    return rows
+
+
+def build_dpo_pairs_v12(count: int = 1000, seed: int = 120) -> list[dict[str, str]]:
+    """Build Tool-Protected DPO pairs (`>= 45%` `<TOOL>` fidelity + anti-parrot + epistemic + constraints)."""
+    rng = random.Random(seed)
+    pairs: list[dict[str, str]] = []
+
+    static_pairs = [
+        # Anti-Wiki-Attractor & Epistemic Honesty
+        ("mi parli della bibbia?", "La Bibbia è la raccolta di testi sacri dell'ebraismo e del cristianesimo, divisa in Antico e Nuovo Testamento.", "La bibbia è un'opera teatrale in tre atti di Giuseppe Verdi, su libretto di Giuseppe Verdi."),
+        ("cos'è il titanic?", "Il Titanic era un transatlantico britannico affondato nel 1912 nell'Oceano Atlantico dopo aver colpito un iceberg.", "Il ticeli (in italiano anche ticeli) è un tipo di ticeli che si riferisce a un'area di cielo."),
+        ("dove si trova la francia?", "La Francia si trova nell'Europa occidentale e la sua capitale è Parigi.", "La luglio è un'area geografica dell'Europa occidentale. La sua capitale è Jena, in Russia."),
+        ("dove si trova l'italia?", "L'Italia si trova nell'Europa meridionale, nel Mar Mediterraneo, e la sua capitale è Roma.", "L'unità è un'unità di misura della potenza, la cui unità di misura è la stessa di una unità."),
+        ("in che anno è avvenuta l'unità d'italia?", "L'Unità d'Italia è avvenuta il 17 marzo 1861.", "15 anni"),
+        # Anti-unwanted-tool & Negative Constraints
+        ("dimmi un numero qualsiasi da 1 a 10", "Scelgo il 7.", "<TOOL> sottrai 10 11 </TOOL> <OBS> -1 </OBS> Il risultato è 11."),
+        ("non risolvere 3+3", "Nessun problema, lascio da parte 3+3 senza calcolarlo.", "<TOOL> calcola 3 + 3 </TOOL> <OBS> 6 </OBS> Il risultato è 6."),
+        ("smettila di dire malfa", "Ricevuto, non la nomino più. Di cosa preferisci parlare?", "Il controllo di Malfa è un'attività di gestione di Malfa."),
+    ]
+
+    for i in range(count):
+        if i % 2 == 0:
+            # 50% Tool-Protected DPO pairs (exact digits & right verb vs corrupted digit or wrong verb!)
+            kind = rng.choice(["digit_exact", "quad_ineq_verb", "quad_b0", "transc_deriv"])
+            if kind == "digit_exact":
+                a, b = rng.randint(100, 999), rng.randint(100, 999)
+                bad_a = a + rng.choice([1, 3, 10])
+                pairs.append({
+                    "prompt": f"{a}+{b}",
+                    "chosen": f"<TOOL> calcola {a} + {b} </TOOL> <OBS> {a + b} </OBS> Il risultato è {a + b}.",
+                    "rejected": f"<TOOL> calcola {bad_a} + {b} </TOOL> <OBS> {bad_a + b} </OBS> Ora hai {a + 4} chiavi.",
+                })
+            elif kind == "quad_ineq_verb":
+                r = rng.randint(2, 9)
+                pairs.append({
+                    "prompt": f"risolvi la x^2>{r * r}",
+                    "chosen": f"<TOOL> disequazione x ^ 2 > {r * r} </TOOL> <OBS> x < -{r} o x > {r} </OBS> L'intervallo soluzione è x < -{r} o x > {r}.",
+                    "rejected": f"<TOOL> deriva2 x ^ 2 > {r * r} </TOOL> <OBS> 2 </OBS> La derivata è 2.",
+                })
+            elif kind == "quad_b0":
+                r = rng.randint(1, 9)
+                pairs.append({
+                    "prompt": f"x^2-{r * r}=0",
+                    "chosen": f"<TOOL> risolvi x ^ 2 - {r * r} = 0 </TOOL> <OBS> -{r} , {r} </OBS> Le soluzioni sono -{r} e {r}.",
+                    "rejected": f"<TOOL> risolvi x ^ 2 = {r * r}0 </TOOL> <OBS> {r} </OBS> Le soluzioni sono x = {r} e x = {r}.",
+                })
+            else:
+                pairs.append({
+                    "prompt": "derivata di log(x)",
+                    "chosen": "<TOOL> deriva ln ( x ) </TOOL> <OBS> 1 / x </OBS> La derivata di ln(x) è 1 / x.",
+                    "rejected": "L' logx () è un tipo di log che si occupa dello studio dell' log in questione.",
+                })
+        else:
+            p, c, rj = rng.choice(static_pairs)
+            pairs.append({"prompt": p, "chosen": c, "rejected": rj})
+    return pairs
+
+
+def save_jsonl_v12(rows: list[dict[str, Any]], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        for r in rows:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
