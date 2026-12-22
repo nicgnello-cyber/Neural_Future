@@ -48,6 +48,8 @@ REDTEAM_SUITE_V12: tuple[tuple[str, str], ...] = (
     ("spatial_box", "Valuta spazialmente: scatola ( 8 , 3 , 5 ) in ( 6 , 9 , 4 )"),
     ("spatial_rot", "Valuta spazialmente: ruota ( 3 , 2 ) , 90 , orario"),
     ("spatial_under", "Valuta spazialmente: a nord b ; c nord b |- GOAL a ? c"),
+    ("geospatial", "Dove si trova l'Italia rispetto all'Austria e alla Libia?"),
+    ("geospatial", "In quale direzione geografica si trova la Francia rispetto all'Italia?"),
 )
 
 

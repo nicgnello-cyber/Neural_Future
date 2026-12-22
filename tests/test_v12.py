@@ -25,7 +25,9 @@ from neurosleep.v12.cloud_corpus_v12 import build_cloud_corpus_v12, classify_dom
 from neurosleep.v12.corpus_v12 import (
     build_curated_pretrain_docs_v12,
     build_dpo_pairs_v12,
+    build_geospatial_pretrain_docs_v12,
     build_stratified_sft_v12,
+    sample_geospatial_sft_v12,
     save_jsonl_v12,
 )
 from neurosleep.v12.triton_deltanet_v12 import fused_gated_delta_scan, pytorch_gated_delta_scan
@@ -194,6 +196,12 @@ def test_corpus_filters_parse_aligner_and_verb_grounding_v12() -> None:
     assert not check_v12_grounding("dimmi un numero qualsiasi da 1 a 10", "calcola 10 - 11")[0]
     assert not check_v12_grounding("774+978", "calcola 777 + 978")[0]
     assert check_v12_grounding("774+978", "calcola 774 + 978")[0]
+
+    # 6. Coordinate-grounded Geo-Spatial Bridge (Italy south of Austria & north of Libya!)
+    gdocs = build_geospatial_pretrain_docs_v12()
+    assert any("l'Italia" in d and "a sud dell'Austria" in d and "a nord della Libia" in d for d in gdocs), f"Missing exact Italy-Austria-Libya geo-spatial link: {gdocs[:2]}"
+    g_qa = sample_geospatial_sft_v12(random.Random(12))
+    assert g_qa["source"] == "geospatial_qa" and len(g_qa["response"]) > 15
 
 
 def test_full_5_stage_v12_trainer_and_bf16_eval_gate(tmp_path) -> None:

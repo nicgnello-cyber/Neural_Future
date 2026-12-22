@@ -82,6 +82,137 @@ ESSENTIAL_GEOGRAPHY_CLUSTERS_IT: tuple[tuple[str, str, str], ...] = (
     ),
 )
 
+# Coordinate-grounded 2D Geographic Mental Map: `(name, lat, lon, kind, capital_or_note)`
+# Enables mathematically exact, contradiction-free geo-spatial relations (`Italia a sud dell'Austria e a nord della Libia`)!
+GEO_MAP_COORDS_IT: tuple[tuple[str, float, float, str, str], ...] = (
+    ("l'Italia", 42.5, 12.5, "stato", "capitale Roma"),
+    ("l'Austria", 47.5, 14.5, "stato", "capitale Vienna"),
+    ("la Svizzera", 46.8, 8.2, "stato", "capitale Berna"),
+    ("la Francia", 46.6, 2.2, "stato", "capitale Parigi"),
+    ("la Germania", 51.2, 10.4, "stato", "capitale Berlino"),
+    ("la Spagna", 40.4, -3.7, "stato", "capitale Madrid"),
+    ("il Portogallo", 39.4, -8.2, "stato", "capitale Lisbona"),
+    ("il Regno Unito", 54.5, -2.5, "stato", "capitale Londra"),
+    ("la Polonia", 52.0, 19.1, "stato", "capitale Varsavia"),
+    ("la Grecia", 39.1, 21.8, "stato", "capitale Atene"),
+    ("la Croazia", 45.1, 15.5, "stato", "capitale Zagabria"),
+    ("Malta", 35.9, 14.4, "stato", "capitale La Valletta"),
+    ("la Libia", 27.0, 17.0, "stato", "capitale Tripoli"),
+    ("la Tunisia", 34.0, 9.5, "stato", "capitale Tunisi"),
+    ("l'Egitto", 26.8, 30.8, "stato", "capitale Il Cairo"),
+    ("il Marocco", 31.8, -7.1, "stato", "capitale Rabat"),
+    ("la Svezia", 60.1, 18.6, "stato", "capitale Stoccolma"),
+    ("la Lombardia", 45.6, 9.8, "regione", "capoluogo Milano"),
+    ("il Piemonte", 45.1, 7.9, "regione", "capoluogo Torino"),
+    ("il Veneto", 45.5, 11.9, "regione", "capoluogo Venezia"),
+    ("la Toscana", 43.4, 11.2, "regione", "capoluogo Firenze"),
+    ("il Lazio", 41.9, 12.7, "regione", "capoluogo Roma"),
+    ("la Campania", 40.8, 14.8, "regione", "capoluogo Napoli"),
+    ("la Puglia", 41.0, 16.6, "regione", "capoluogo Bari"),
+    ("la Sicilia", 37.6, 14.0, "regione", "capoluogo Palermo"),
+    ("la Sardegna", 40.1, 9.0, "regione", "capoluogo Cagliari"),
+)
+
+
+def _cardinal_rel_geo(lat_a: float, lon_a: float, lat_b: float, lon_b: float) -> str:
+    """Compute exact 8-way Italian cardinal direction of place A relative to place B (`A sta a <dir> di B`)."""
+    dlat = lat_a - lat_b
+    dlon = lon_a - lon_b
+    # Scale lon by cos(mean_lat) for realistic 2D Euclidean aspect ratio
+    import math as _m
+    dlon_s = dlon * _m.cos(_m.radians(0.5 * (lat_a + lat_b)))
+    ns = "nord" if dlat > 1.8 else ("sud" if dlat < -1.8 else "")
+    ew = "est" if dlon_s > 1.8 else ("ovest" if dlon_s < -1.8 else "")
+    if ns and ew:
+        # If one axis strongly dominates (>2.4x), prefer pure cardinal (`Italia a sud dell'Austria`, `Italia a nord della Libia`)!
+        if abs(dlat) > 2.4 * abs(dlon_s):
+            return ns
+        if abs(dlon_s) > 2.4 * abs(dlat):
+            return ew
+        return f"{ns}-{ew}"
+    if ns:
+        return ns
+    if ew:
+        return ew
+    return "nord" if abs(dlat) >= abs(dlon_s) and dlat >= 0 else ("sud" if abs(dlat) >= abs(dlon_s) else ("est" if dlon_s >= 0 else "ovest"))
+
+
+def _di_prep(place: str) -> str:
+    """Natural Italian articulated preposition `di + luogo` (`l'Austria -> dell'Austria`, `la Libia -> della Libia`)."""
+    if place.startswith("l'"):
+        return "dell'" + place[2:]
+    if place.startswith("la "):
+        return "della " + place[3:]
+    if place.startswith("il "):
+        return "del " + place[3:]
+    return "di " + place
+
+
+def _a_prep(place: str) -> str:
+    """Natural Italian articulated preposition `a + luogo` (`l'Austria -> all'Austria`, `la Libia -> alla Libia`, `il Lazio -> al Lazio`)."""
+    if place.startswith("l'"):
+        return "all'" + place[2:]
+    if place.startswith("la "):
+        return "alla " + place[3:]
+    if place.startswith("il "):
+        return "al " + place[3:]
+    return "a " + place
+
+
+def build_geospatial_pretrain_docs_v12() -> list[str]:
+    """Generate exact `<REL>`-linked Geo-Spatial mental map docs grounded in real coordinates!"""
+    curated_triples = [
+        ("l'Italia", "l'Austria", "la Libia"),
+        ("l'Italia", "la Francia", "la Grecia"),
+        ("l'Italia", "la Svizzera", "Malta"),
+        ("la Francia", "il Regno Unito", "la Spagna"),
+        ("la Germania", "la Svezia", "l'Italia"),
+        ("la Spagna", "la Francia", "il Marocco"),
+        ("il Lazio", "la Lombardia", "la Sicilia"),
+        ("la Toscana", "il Veneto", "la Campania"),
+        ("la Sardegna", "il Piemonte", "la Tunisia"),
+    ]
+    by_name = {row[0]: row for row in GEO_MAP_COORDS_IT}
+    docs: list[str] = []
+    for a, b, c in curated_triples:
+        _, la, loa, _, note_a = by_name[a]
+        _, lb, lob, _, note_b = by_name[b]
+        _, lc, loc, _, note_c = by_name[c]
+        r_ab = _cardinal_rel_geo(la, loa, lb, lob)
+        r_ac = _cardinal_rel_geo(la, loa, lc, loc)
+        r_bc = _cardinal_rel_geo(lb, lob, lc, loc)
+        r_cb = _cardinal_rel_geo(lc, loc, lb, lob)
+        s1 = f"Sulla mappa geografica, {a} ({note_a}) si trova a {r_ab} {_di_prep(b)} ({note_b}) e a {r_ac} {_di_prep(c)} ({note_c})."
+        s2 = f"Di conseguenza, in senso geografico-spaziale, {b} si trova a {r_bc} {_di_prep(c)}, mentre {c} si trova a {r_cb} {_di_prep(b)}."
+        docs.append(f"[Geografia] {s1} <REL> {s2}")
+    return docs
+
+
+def sample_geospatial_sft_v12(rng: random.Random) -> dict[str, Any]:
+    """Procedurally sample exact 2D Geo-Spatial QA (direct relative position, twin-anchor, & multi-hop deduction!)."""
+    kind_filter = rng.choice(["stato", "stato", "regione"])
+    pool = [row for row in GEO_MAP_COORDS_IT if row[3] == kind_filter]
+    a, b, c = rng.sample(pool, 3)
+    na, la, loa, _, _ = a
+    nb, lb, lob, _, _ = b
+    nc, lc, loc, _, _ = c
+    r_ab = _cardinal_rel_geo(la, loa, lb, lob)
+    r_ac = _cardinal_rel_geo(la, loa, lc, loc)
+    r_ba = _cardinal_rel_geo(lb, lob, la, loa)
+
+    mode = rng.choice(["single", "twin_anchor", "inverse"])
+    na_cap = na[0].upper() + na[1:]
+    if mode == "twin_anchor":
+        prompt = f"Dove si trova {na} rispetto {_a_prep(nb)} e {_a_prep(nc)}?"
+        resp = f"Geograficamente {na} si trova a {r_ab} {_di_prep(nb)} e a {r_ac} {_di_prep(nc)}."
+    elif mode == "inverse":
+        prompt = f"Se {na} si trova a {r_ab} {_di_prep(nb)}, in quale direzione si trova {nb} rispetto {_a_prep(na)}?"
+        resp = f"Per simmetria spaziale, {nb} si trova a {r_ba} {_di_prep(na)}."
+    else:
+        prompt = f"In quale direzione geografica si trova {na} rispetto {_a_prep(nb)}?"
+        resp = f"{na_cap} si trova a {r_ab} {_di_prep(nb)}."
+    return {"prompt": prompt, "response": resp, "answerable": True, "source": "geospatial_qa"}
+
 BASIC_CHEMISTRY_CLUSTERS_IT: tuple[tuple[str, str, str], ...] = (
     (
         "Un atomo è composto da un nucleo centrale con protoni (carica positiva) e neutroni (carica neutra), circondato da elettroni (carica negativa). Il numero atomico Z indica il numero di protoni e identifica l'elemento nella tavola periodica.",
@@ -251,6 +382,12 @@ def build_curated_pretrain_docs_v12(
             docs.append(linked)
             if rng.random() < max(0.35, include_paired_parse_ratio):
                 docs.append(analyzer.build_paired_parse_document(d1, domain_tag=dom))
+    # Include exact 2D Geo-Spatial mental map docs (Italy/Europe/Mediterranean!)
+    for gdoc in build_geospatial_pretrain_docs_v12():
+        docs.append(gdoc)
+        if rng.random() < max(0.35, include_paired_parse_ratio):
+            body = gdoc.replace("[Geografia] ", "", 1)
+            docs.append(analyzer.build_paired_parse_document(body, domain_tag="Geografia"))
     return docs
 
 
@@ -393,7 +530,10 @@ def build_stratified_sft_v12(
     for _ in range(n_ep_neg):
         rows.append(dict(rng.choice(epistemic_rows + neg_rows)))
     for _ in range(n_core_nat):
-        if ext and rng.random() < 0.50:
+        r_pick = rng.random()
+        if r_pick < 0.14:
+            rows.append(sample_geospatial_sft_v12(rng))
+        elif ext and r_pick < 0.57:
             rows.append(dict(rng.choice(ext)))
         else:
             rows.append(dict(rng.choice(natural_pool)))

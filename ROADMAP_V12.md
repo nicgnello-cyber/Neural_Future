@@ -63,6 +63,7 @@ Stesse mosse di un matematico umano (`EXPAND / COLLECT`, `ISOLATE`, `FACTOR`, `Q
   - **Navigazione egocentrica su griglia 2D** `(x, y, direzione)` con rotazioni `destra/sinistra`, passi `avanti` e distanza finale.
   - **Trasformazioni geometriche 2D** (rotazioni $90^\circ/180^\circ/270^\circ$ orario/antiorario e riflessioni su `asse_x`/`asse_y`).
   - **Incastro / Contenimento 3D (`scatola`):** stabilire se un oggetto $(l, w, h)$ entra in una scatola $(L, W, H)$ anche ruotandolo in 3D (`entra` / `non_entra`).
+  - **Ponte Geo-Spaziale su Mappa 2D Reale (`GEO_MAP_COORDS_IT`):** collega la valutazione spaziale alla geografia reale con coordinate esatte di Stati europei/mediterranei e regioni italiane (*"l'Italia sta a sud dell'Austria e a nord della Libia"*, *"la Francia sta a ovest dell'Italia"*, *"la Lombardia sta a nord della Sicilia"*), generando relazioni dirette, inverse e deduzioni multi-hop prive di contraddizioni!
 
 ---
 
