@@ -1,21 +1,23 @@
-"""NeuroSleep v12 — Large-Scale CPU-Pod Corpus Builder (`8B-10B` Graph-Packed Tokens + spaCy `<PARSE>` + Real Botta-e-Risposta).
+"""NeuroSleep v12 — Large-Scale CPU-Pod Corpus Builder (`10B + 1.5B = 11.5B` FineWeb2-HQ Interleaved Tokens + spaCy `<PARSE>` + Real Botta-e-Risposta).
 
-Designed to run on a cheap Runpod **CPU Pod (`~$0.15/hr`)** mounted to a Network Volume BEFORE spinning up any GPU!
-Saves ~$6-$10 per run and guarantees every v12 data invariant:
+Designed for **NeuroSleep v12-Frontier (`722.4M` total / `582.1M` Brain)** at true 1-epoch Chinchilla ratio (`~19.8 tok/param`)!
+Runs on a cheap Runpod **CPU Pod (`~$0.15/hr`)** mounted to a Network Volume BEFORE spinning up any GPU:
   1. **Domain Tagging & Balanced Coverage across ALL 8 Pillars:**
      `[Biologia]`, `[Matematica]`, `[Chimica]`, `[Fisica]`, `[Filosofia]`, `[Storia]`, `[Geografia]`, `[Grammatica]`!
-  2. **Global Anti-Attractor Protection:**
+  2. **Global Anti-Attractor & Educational Web Protection:**
      Applies `WikiTemplateCapperV12` (caps comuni, opere di Verdi, film, manga, calciatori, asteroidi, frazioni,
-     album, specie) + `passes_italian_style_quality_v12` (rejects MT calques `"è la seguente"` & tautologies!).
-  3. **Large-Scale Paired Text <-> `<PARSE>` Alignment (`12%` of ALL real docs across ALL domains!):**
-     Runs `ItalianLinguisticAnalyzerV12` (using `spaCy it_core_news_lg` batched `nlp.pipe` on CPU, with clean
-     zero-dependency fallback) to pair real Biology, Math, Chemistry, Physics, History, Geography, Philosophy &
-     Dialogue texts with their exact **Analisi grammaticale + Analisi logica + Analisi del periodo** inside `<PARSE>...</PARSE>`,
+     album, specie) + `passes_italian_style_quality_v12` (rejects MT calques & tautologies) +
+     `passes_educational_web_quality_v12` (rejects e-commerce, cookie/privacy boilerplate, listicle spam).
+  3. **Weighted Interleaved Streaming (Tokenizer + Packer + Anneal all balanced!):**
+     Interleaves capped **Wikipedia IT**, **`epfml/FineWeb2-HQ` (`ita_Latn`)** (with automatic `FineWeb-2` fallback),
+     and **`HuggingFaceTB/finemath` (`finemath-4plus`)** with paragraph-safe multi-chunking (up to `13.5k` chars/doc).
+  4. **Two-Tier Paired Text <-> `<PARSE>` Alignment (`20%` Train / `45%` High-IQ Anneal, up to 2 diverse sentences/doc):**
+     Runs `ItalianLinguisticAnalyzerV12` (`spaCy it_core_news_lg` batched on CPU, with zero-dependency fallback) to pair
+     real documents across ALL 8 domains with **Analisi grammaticale + Analisi logica + Analisi del periodo** inside `<PARSE>...</PARSE>`,
      AND extracts real SFT analysis Q&A pairs!
-  4. **Real Multi-Turn Italian "Botta e Risposta" Dialogues:**
+  5. **Real Multi-Turn Italian "Botta e Risposta" Dialogues:**
      Reconstructs multi-turn Italian trees from `OpenAssistant/oasst1` & `oasst2` (with explicit `<TURN>` boundaries),
-     plus `CohereForAI/aya_dataset` (IT) and `openai/MMMLU` (IT_IT STEM/Humanities), fused via `build_stratified_sft_v12`
-     at the strict inverted ratio **`68%` Real/Conversational/Encyclopedic vs `32%` Unified Formal Tools**!
+     plus `CohereForAI/aya_dataset` (IT), fused via `build_stratified_sft_v12` at **`68%` Natural/Conversational/Encyclopedic vs `32%` Unified Formal Tools**!
 """
 from __future__ import annotations
 
@@ -103,6 +105,76 @@ _MINOR_HIST_NOISE_RE = re.compile(
     r"battaglia minore|scaramuccia del \d{4})\b",
     re.I,
 )
+
+# Reject low-IQ Italian web boilerplate (e-commerce, cookie walls, newsletter/footer spam)
+_WEB_BOILERPLATE_RE = re.compile(
+    r"\b(?:aggiungi al carrello|spedizione gratuita|iva inclusa|cookie policy|politica sulla privacy|"
+    r"iscriviti alla newsletter|tutti i diritti riservati|accedi o registrati|termini e condizioni|"
+    r"p\.?\s*iva\s*\d{8,}|codice sconto|acquista ora|vai alla cassa)\b",
+    re.I,
+)
+
+
+def passes_educational_web_quality_v12(text: str, domain: str = "Cultura") -> bool:
+    """Strict educational-prose quality gate for web crawls (`FineWeb2-HQ` / `FineWeb-2 IT`).
+
+    Keeps dense, discursive Italian knowledge articles while rejecting e-commerce, cookie walls,
+    link/hashtag spam, and fragmented menu/listicle dumps.
+    """
+    t = text.strip()
+    min_len = 360 if domain != "Cultura" else 600
+    if len(t) < min_len:
+        return False
+    if _WEB_BOILERPLATE_RE.search(t):
+        return False
+    if t.count("http://") + t.count("https://") > 3 or t.count("#") > 5:
+        return False
+    lines = [ln.strip() for ln in t.splitlines() if ln.strip()]
+    if len(lines) >= 8:
+        short_lines = sum(1 for ln in lines if len(ln) < 40)
+        if short_lines / len(lines) > 0.55:
+            return False
+    if domain != "Matematica":
+        digit_ratio = sum(ch.isdigit() for ch in t) / max(len(t), 1)
+        if digit_ratio > 0.25:
+            return False
+    return True
+
+
+def _yield_clean_chunks(text: str, max_chars: int = 4500, max_total_chars: int = 13_500) -> list[str]:
+    """Split long encyclopedic/textbook articles on paragraph or sentence boundaries (no mid-word chopping)."""
+    t = text.strip()[:max_total_chars]
+    if len(t) <= max_chars:
+        return [t] if t else []
+    chunks: list[str] = []
+    cur: list[str] = []
+    cur_len = 0
+    for para in re.split(r"\n{2,}|\n", t):
+        p = para.strip()
+        if not p:
+            continue
+        if len(p) > max_chars:
+            # Split oversized paragraph cleanly on sentence boundaries
+            for sent in re.split(r"(?<=[.!?])\s+", p):
+                s = sent.strip()
+                if not s:
+                    continue
+                if cur_len + len(s) + 1 > max_chars and cur:
+                    chunks.append(" ".join(cur))
+                    cur, cur_len = [s[:max_chars]], min(len(s), max_chars)
+                else:
+                    cur.append(s)
+                    cur_len += len(s) + 1
+            continue
+        if cur_len + len(p) + 2 > max_chars and cur:
+            chunks.append("\n".join(cur))
+            cur, cur_len = [p], len(p)
+        else:
+            cur.append(p)
+            cur_len += len(p) + 2
+    if cur:
+        chunks.append("\n".join(cur))
+    return [c for c in chunks if len(c) >= 240]
 
 
 def classify_domain_v12(text: str) -> str:
@@ -262,26 +334,9 @@ def _stream_real_italian_dialogues_hf(max_rows: int = 80_000) -> list[dict[str, 
     return out
 
 
-def _stream_pretrain_docs_hf(
-    max_wiki: int = 350_000,
-    max_edu: int = 2_500_000,
-    max_math: int = 400_000,
-    cap_scale: float = 1.0,
-) -> Iterable[tuple[str, str, bool]]:
-    """Yield `(domain, text, is_high_iq_anneal)` from capped Wikipedia IT, FineWeb-Edu IT & FineMath-4plus."""
+def _iter_wiki_it_v12(max_wiki: int, cap_scale: float) -> Iterable[tuple[str, str, bool]]:
     from datasets import load_dataset
-
     capper = WikiTemplateCapperV12(cap_scale=cap_scale)
-
-    # 1. Curated seed documents (all 8 domains, always included in High-IQ!)
-    for doc in build_curated_pretrain_docs_v12(include_paired_parse_ratio=0.0, seed=12):
-        m = re.match(r"^\[([A-Za-z]+)\]\s*(.*)$", doc)
-        if m:
-            yield m.group(1), m.group(2), True
-        else:
-            yield "Cultura", doc, True
-
-    # 2. Wikipedia IT with GLOBAL template capper (stops Ferrara, Verdi, film, manga, calciatori, asteroidi!)
     try:
         wiki = load_dataset("wikimedia/wikipedia", "20231101.it", split="train", streaming=True)
         kept_w = 0
@@ -294,55 +349,122 @@ def _stream_pretrain_docs_hf(
             if not capper.allow(txt):
                 continue
             dom = classify_domain_v12(txt)
-            # Keep ALL articles in our 7 core domains, subsample generic Cultura stubs to protect 480M capacity!
             if dom == "Cultura" and len(txt) < 1200:
                 continue
             is_hq = dom in ("Biologia", "Matematica", "Chimica", "Fisica", "Filosofia", "Grammatica", "Storia", "Geografia") and len(txt) >= 500
-            yield dom, txt[:4500], is_hq
-            kept_w += 1
+            for chunk in _yield_clean_chunks(txt, max_chars=4500, max_total_chars=13_500):
+                yield dom, chunk, is_hq
+                kept_w += 1
+                if kept_w >= max_wiki:
+                    break
             if kept_w >= max_wiki:
                 break
-        print(f"  [Wiki IT Capped] kept={kept_w:,} | summary={capper.summary()}", flush=True)
+        print(f"  [Wiki IT Capped] kept_chunks={kept_w:,} | summary={capper.summary()}", flush=True)
     except Exception as e:
         print(f"  [WARN] Wikipedia IT stream error: {e}", flush=True)
 
-    # 3. FineWeb-2 / FineWeb-Edu IT (high educational quality + Italian style filter)
-    try:
-        fw = load_dataset("HuggingFaceFW/fineweb-2", name="ita_Latn", split="train", streaming=True)
-        kept_fw = 0
-        for row in fw:
-            txt = (row.get("text") or "").strip()
-            if not passes_italian_style_quality_v12(txt, min_chars=300):
-                continue
-            dom = classify_domain_v12(txt)
-            is_hq = dom != "Cultura" and len(txt) >= 600
-            yield dom, txt[:4500], is_hq
-            kept_fw += 1
-            if kept_fw >= max_edu:
-                break
-    except Exception as e:
-        print(f"  [WARN] FineWeb-2 IT stream error: {e}", flush=True)
 
-    # 4. FineMath-4plus (high-IQ math & reasoning proofs!)
+def _iter_fineweb_hq_it_v12(max_edu: int) -> Iterable[tuple[str, str, bool]]:
+    """Stream `epfml/FineWeb2-HQ` (`ita_Latn`, XLM-RoBERTa top-tier knowledge Italian!) first,
+    then seamlessly continue with `HuggingFaceFW/fineweb-2` (`ita_Latn`) if more tokens are needed."""
+    from datasets import load_dataset
+    kept_fw = 0
+    sources = (
+        ("epfml/FineWeb2-HQ", "ita_Latn", True),
+        ("HuggingFaceFW/fineweb-2", "ita_Latn", False),
+    )
+    for repo_id, cfg_name, is_model_filtered in sources:
+        if kept_fw >= max_edu:
+            break
+        try:
+            ds = load_dataset(repo_id, name=cfg_name, split="train", streaming=True)
+            src_kept = 0
+            for row in ds:
+                txt = (row.get("text") or "").strip()
+                if not passes_italian_style_quality_v12(txt, min_chars=360):
+                    continue
+                dom = classify_domain_v12(txt)
+                if not passes_educational_web_quality_v12(txt, domain=dom):
+                    continue
+                is_hq = (dom != "Cultura" and len(txt) >= 600) or (is_model_filtered and len(txt) >= 1400)
+                for chunk in _yield_clean_chunks(txt, max_chars=4500, max_total_chars=13_500):
+                    yield dom, chunk, is_hq
+                    kept_fw += 1
+                    src_kept += 1
+                    if kept_fw >= max_edu:
+                        break
+                if kept_fw >= max_edu:
+                    break
+            print(f"  [{repo_id} {cfg_name}] kept_chunks={src_kept:,}", flush=True)
+        except Exception as e:
+            print(f"  [WARN] {repo_id} ({cfg_name}) stream error: {e}", flush=True)
+
+
+def _iter_finemath_v12(max_math: int) -> Iterable[tuple[str, str, bool]]:
+    from datasets import load_dataset
     try:
         fm = load_dataset("HuggingFaceTB/finemath", "finemath-4plus", split="train", streaming=True)
         kept_m = 0
         for row in fm:
             txt = (row.get("text") or "").strip()
-            if len(txt) < 250:
+            if len(txt) < 280:
                 continue
-            yield "Matematica", txt[:4000], True
-            kept_m += 1
+            for chunk in _yield_clean_chunks(txt, max_chars=4000, max_total_chars=12_000):
+                yield "Matematica", chunk, True
+                kept_m += 1
+                if kept_m >= max_math:
+                    break
             if kept_m >= max_math:
                 break
+        print(f"  [FineMath-4plus] kept_chunks={kept_m:,}", flush=True)
     except Exception as e:
         print(f"  [WARN] FineMath-4plus stream error: {e}", flush=True)
 
 
+def _stream_pretrain_docs_hf(
+    max_wiki: int = 600_000,
+    max_edu: int = 25_000_000,
+    max_math: int = 1_500_000,
+    cap_scale: float = 1.0,
+) -> Iterable[tuple[str, str, bool]]:
+    """Yield `(domain, text, is_high_iq_anneal)` via **weighted interleaved streaming** across:
+      - Curated 8-domain + geo-spatial seeds (yielded first into both Train & High-IQ Anneal)
+      - Capped Wikipedia IT (~20%)
+      - `epfml/FineWeb2-HQ` IT + `FineWeb-2` IT fallback (~65%)
+      - `HuggingFaceTB/finemath` (`finemath-4plus`, ~15%)
+    Interleaving guarantees the tokenizer, graph-packer windows, val split, and anneal split all receive a balanced mix!
+    """
+    # 1. Curated seed documents (all 8 domains + geo-spatial mental map, always included in High-IQ!)
+    for doc in build_curated_pretrain_docs_v12(include_paired_parse_ratio=0.0, seed=12):
+        m = re.match(r"^\[([A-Za-z]+)\]\s*(.*)$", doc)
+        if m:
+            yield m.group(1), m.group(2), True
+        else:
+            yield "Cultura", doc, True
+
+    # 2. Weighted round-robin interleave: 4 Wiki : 13 FineWeb2-HQ : 3 FineMath-4plus (token-budget driven!)
+    streams: list[tuple[Any, int]] = [
+        (iter(_iter_wiki_it_v12(max_wiki=max_wiki, cap_scale=cap_scale)), 4),
+        (iter(_iter_fineweb_hq_it_v12(max_edu=max_edu)), 13),
+        (iter(_iter_finemath_v12(max_math=max_math)), 3),
+    ]
+    alive = [True] * len(streams)
+    while any(alive):
+        for idx, (it, quota) in enumerate(streams):
+            if not alive[idx]:
+                continue
+            for _ in range(quota):
+                try:
+                    yield next(it)
+                except StopIteration:
+                    alive[idx] = False
+                    break
+
+
 def build_cloud_corpus_v12(
     out_dir: Path,
-    train_target_tokens: int = 8_000_000_000,
-    anneal_target_tokens: int = 1_000_000_000,
+    train_target_tokens: int = 10_000_000_000,
+    anneal_target_tokens: int = 1_500_000_000,
     val_target_tokens: int = 25_000_000,
     sft_total_rows: int = 350_000,
     dpo_pairs_count: int = 12_000,
@@ -448,6 +570,14 @@ def build_cloud_corpus_v12(
                 _flush_window(win_train, f_tr, "train_tokens", ratio=parse_ratio, is_val_split=True)
             if len(win_anneal) >= pack_window:
                 _flush_window(win_anneal, f_an, "anneal_tokens", ratio=anneal_parse_ratio, is_val_split=False)
+            if stats["docs_seen"] % 50_000 == 0:
+                dt = max(1.0, time.perf_counter() - t0)
+                print(
+                    f"  [Corpus v12] docs={stats['docs_seen']:,} | train={stats['train_tokens']/1e9:.2f}B/{train_target_tokens/1e9:.2f}B "
+                    f"| anneal={stats['anneal_tokens']/1e9:.2f}B/{anneal_target_tokens/1e9:.2f}B | parsed={stats['parsed_docs']:,} "
+                    f"| {stats['train_tokens']/dt:,.0f} tok/s",
+                    flush=True,
+                )
             if stats["train_tokens"] >= train_target_tokens and stats["anneal_tokens"] >= anneal_target_tokens:
                 break
 
@@ -465,7 +595,7 @@ def build_cloud_corpus_v12(
     save_jsonl_v12(dpo_pairs, out_dir / "dpo_pairs_v12.jsonl")
 
     manifest = dict(
-        version="v12-Frontier-8B-GraphPacked-PARSE",
+        version="v12-Frontier-11.5B-FineWeb2HQ-PARSE",
         vocab_size=tok.vocab_size,
         tokenizer_backend=tok.backend,
         parser_backend=analyzer.backend,
@@ -483,10 +613,10 @@ def build_cloud_corpus_v12(
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Build NeuroSleep v12-Frontier Graph-Packed Corpus (CPU Pod Optimized)")
+    ap = argparse.ArgumentParser(description="Build NeuroSleep v12-Frontier 11.5B FineWeb2-HQ Graph-Packed Corpus (CPU Pod Optimized)")
     ap.add_argument("--out", type=Path, default=Path("data_v12"))
-    ap.add_argument("--train-tokens", type=int, default=8_000_000_000)
-    ap.add_argument("--anneal-tokens", type=int, default=1_000_000_000)
+    ap.add_argument("--train-tokens", type=int, default=10_000_000_000)
+    ap.add_argument("--anneal-tokens", type=int, default=1_500_000_000)
     ap.add_argument("--val-tokens", type=int, default=25_000_000)
     ap.add_argument("--sft-rows", type=int, default=350_000)
     ap.add_argument("--dpo-pairs", type=int, default=12_000)

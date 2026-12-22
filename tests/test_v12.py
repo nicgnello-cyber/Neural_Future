@@ -21,7 +21,12 @@ from neurosleep.v12.brain_v12 import (
     ChunkwiseDeltaNetMemoryV12,
     RelationalBrainV12,
 )
-from neurosleep.v12.cloud_corpus_v12 import build_cloud_corpus_v12, classify_domain_v12
+from neurosleep.v12.cloud_corpus_v12 import (
+    _yield_clean_chunks,
+    build_cloud_corpus_v12,
+    classify_domain_v12,
+    passes_educational_web_quality_v12,
+)
 from neurosleep.v12.corpus_v12 import (
     build_curated_pretrain_docs_v12,
     build_dpo_pairs_v12,
@@ -295,6 +300,23 @@ def test_cloud_corpus_v12_offline_pipeline_and_biology_math_domains(tmp_path) ->
     assert classify_domain_v12("L'Unità d'Italia nel 1861 coronò il Risorgimento dopo la Rivoluzione Francese del 1789.") == "Storia"
     assert classify_domain_v12("La Francia si trova nell'Europa occidentale con capitale Parigi e confina con l'Italia.") == "Geografia"
     assert classify_domain_v12("Nell'analisi logica e analisi del periodo si distinguono soggetto, predicato e proposizione subordinata.") == "Grammatica"
+
+    # Educational web quality gate rejects e-commerce/cookie spam & listicle dumps, keeps dense Italian prose!
+    spam_ecom = ("Acquista ora il miglior prodotto con spedizione gratuita e IVA inclusa! " * 12) + "Aggiungi al carrello e accetta la cookie policy."
+    assert not passes_educational_web_quality_v12(spam_ecom, domain="Cultura")
+    listicle = "\n".join(f"Voce {i}: link breve" for i in range(40))
+    assert not passes_educational_web_quality_v12(listicle, domain="Cultura")
+    good_bio = (
+        "La respirazione cellulare nei mitocondri trasforma il glucosio in energia chimica sotto forma di ATP attraverso la glicolisi, "
+        "il ciclo di Krebs e la fosforilazione ossidativa. Nelle cellule eucariote questo processo coordina enzimi specifici e membrane selettive "
+        "che mantengono il gradiente protonico indispensabile per la sintesi energetica. "
+    ) * 3
+    assert passes_educational_web_quality_v12(good_bio, domain="Biologia")
+
+    # Paragraph-safe multi-chunking preserves long encyclopedic articles without mid-word chopping!
+    long_article = "\n\n".join(f"Paragrafo {i}: " + good_bio for i in range(12))
+    chunks = _yield_clean_chunks(long_article, max_chars=4500, max_total_chars=13_500)
+    assert len(chunks) >= 2 and all(240 <= len(c) <= 4500 for c in chunks)
 
     out_dir = tmp_path / "cloud_data_v12"
     manifest = build_cloud_corpus_v12(

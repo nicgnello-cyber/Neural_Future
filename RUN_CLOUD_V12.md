@@ -1,7 +1,7 @@
 # Runpod Cloud Playbook — NeuroSleep v12-Frontier (`722,4M`, CPU/GPU Network-Volume Split + Triton DeltaNet)
 
 > **Regola d'oro del risparmio cloud:** MAI costruire il corpus su una GPU da `$2,69/hr`!
-> Con un **Runpod Network Volume (`100 GB`)** prepariamo l'intero corpus `8B–10B` + annotazioni `spaCy` `<PARSE>` su un **Pod CPU economico (`~$0,15/hr`)**, lo spegniamo, e accendiamo la GPU **solo** quando `pretrain_train.bin` + `pretrain_hq_anneal.bin` + `sft_train_v12.jsonl` sono già pronti su `/workspace`!
+> Con un **Runpod Network Volume (`100 GB`)** prepariamo l'intero corpus **`10B` + `1,5B` High-IQ Anneal = `11,5B` token** (`~19,8 tok/param` sul Brain `582,1M`, 1 epoca Chinchilla-ottimale, con **`epfml/FineWeb2-HQ` IT + Wikipedia IT cappata + `FineMath-4plus` interleaved** + annotazioni `spaCy` `<PARSE>`) su un **Pod CPU economico (`~$0,15/hr`)**, lo spegniamo, e accendiamo la GPU **solo** quando i file sono già pronti su `/workspace`!
 
 ---
 
@@ -13,12 +13,12 @@ cd Neural_Future
 PIP_BREAK_SYSTEM_PACKAGES=1 pip install -q tokenizers==0.21.4 datasets numpy spacy
 python3 -m spacy download it_core_news_lg
 
-# Costruisce corpus 8B train (20% <PARSE>) + 1B High-IQ Anneal (45% <PARSE>, 2 frasi variegate/doc!)
-# su Biologia, Matematica, Chimica, Fisica, Filosofia, Grammatica, Macro-Storia, Geografia + Botta e Risposta OASST/Aya IT!
+# Costruisce corpus 10B train (20% <PARSE>) + 1,5B High-IQ Anneal (45% <PARSE>, 2 frasi variegate/doc!)
+# Interleaved: epfml/FineWeb2-HQ IT + Wikipedia IT cappata + FineMath-4plus + Geo-Spaziale + Botta e Risposta OASST/Aya IT!
 python3 -u -m neurosleep.v12.cloud_corpus_v12 \
   --out /workspace/data_v12 \
-  --train-tokens 8000000000 \
-  --anneal-tokens 1000000000 \
+  --train-tokens 10000000000 \
+  --anneal-tokens 1500000000 \
   --sft-rows 350000 \
   --dpo-pairs 12000 \
   --parse-ratio 0.20 \
@@ -43,10 +43,12 @@ python3 -u -m neurosleep.v12.train_v12 \
   --steps 24000 --micro-batch 64 --lr 3.0e-4
 
 # 2. Brain v12-Frontier (582,1M + Callosum 9,2M — Dual-Mode Pretrain: 50% Causal W=4 + 50% Split Prefix->Suffix + WSD Anneal)
+#    --steps 44000 @ 262.144 tok/step (micro-batch 32 x grad-accum 8 x seq-len 1024) = 11,53B token (1 epoca piena Chinchilla!)
+#    (Per un run budget da ~6B token usa --steps 23000)
 python3 -u -m neurosleep.v12.train_v12 \
   --stage pretrain --preset frontier480m \
   --data /workspace/data_v12 --out /workspace/runs/v12 \
-  --steps 32000 --seq-len 1024 --micro-batch 16 --grad-accum 8 --lr 3.0e-4 --no-checkpoint
+  --steps 44000 --seq-len 1024 --micro-batch 32 --grad-accum 8 --lr 3.0e-4 --no-checkpoint
 
 # 3. Stratified SFT (68% Italiano Naturale/Botta-e-Risposta/Multi-Turno/7 Pilastri vs 32% Tool Unificati)
 python3 -u -m neurosleep.v12.train_v12 \
