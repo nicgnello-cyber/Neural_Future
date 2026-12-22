@@ -36,8 +36,9 @@ def load_solver_v11(data_dir: Path, brain_ckpt: Path, math_ckpt: Path | None, de
 
 
 def run_cli(solver: AgenticSolverV11) -> None:
-    print("NeuroSleep v11-Pro (Multi-Turn Relational World Model) — scrivi 'reset' per nuova chat, 'esci' per uscire.\n")
+    print("NeuroSleep v11-Pro — scrivi '/mem' per attivare/disattivare memoria multi-turno (OFF di default), 'reset' per azzerare, 'esci' per uscire.\n")
     history: list[tuple[str, str]] = []
+    use_mem = False
     while True:
         try:
             q = input("Tu: ").strip()
@@ -45,14 +46,21 @@ def run_cli(solver: AgenticSolverV11) -> None:
             break
         if not q or q.lower() in ("esci", "quit", "exit"):
             break
+        if q.lower() == "/mem":
+            use_mem = not use_mem
+            if not use_mem:
+                history.clear()
+            print(f"[Memoria multi-turno: {'ON' if use_mem else 'OFF'}]\n")
+            continue
         if q.lower() == "reset":
             history.clear()
             print("[Conversazione azzerata]\n")
             continue
-        r = solver.solve(q, history=history)
-        history.append((q, r.answer))
+        r = solver.solve(q, history=history if use_mem else None)
+        if use_mem:
+            history.append((q, r.answer))
         print(f"Risposta: {r.answer}")
-        print(f"  [Brain v11] ep={r.epistemic_prob:.3f} loops={r.brain_loops} abstained={r.abstained} turns={len(history)}")
+        print(f"  [Brain v11] ep={r.epistemic_prob:.3f} loops={r.brain_loops} abstained={r.abstained} mem={'ON' if use_mem else 'OFF'} turns={len(history)}")
         for t in r.tool_calls:
             print(f"  [MathNet v11] {t.formal_cmd} -> {t.result} (conf={t.math_conf:.3f}, loops={t.math_loops})")
             if t.work:
@@ -65,8 +73,8 @@ def run_gui(solver: AgenticSolverV11) -> None:
     from tkinter import scrolledtext
 
     root = tk.Tk()
-    root.title("NeuroSleep v11-Pro — Multi-Turn Relational World Model")
-    root.geometry("880x660")
+    root.title("NeuroSleep v11-Pro — Relational World Model")
+    root.geometry("920x680")
 
     chat = scrolledtext.ScrolledText(root, wrap=tk.WORD, font=("Consolas", 10), state=tk.DISABLED)
     chat.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
@@ -79,6 +87,7 @@ def run_gui(solver: AgenticSolverV11) -> None:
     ent = tk.Entry(frm, font=("Consolas", 11))
     ent.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
     history: list[tuple[str, str]] = []
+    use_mem_var = tk.BooleanVar(value=False)
 
     def _append(txt: str, tag: str) -> None:
         chat.config(state=tk.NORMAL)
@@ -90,22 +99,33 @@ def run_gui(solver: AgenticSolverV11) -> None:
         history.clear()
         _append("--- Nuova conversazione ---\n\n", "meta")
 
+    def _toggle_mem() -> None:
+        if not use_mem_var.get():
+            history.clear()
+        st = "ATTIVA" if use_mem_var.get() else "DISATTIVA (domande indipendenti)"
+        _append(f"[Memoria multi-turno: {st}]\n\n", "meta")
+
     def _send(_event=None) -> None:
         q = ent.get().strip()
         if not q:
             return
         ent.delete(0, tk.END)
         _append(f"Tu: {q}\n", "user")
-        r = solver.solve(q, history=history)
-        history.append((q, r.answer))
+        use_mem = bool(use_mem_var.get())
+        r = solver.solve(q, history=history if use_mem else None)
+        if use_mem:
+            history.append((q, r.answer))
         _append(f"Risposta: {r.answer}\n", "bot")
-        _append(f"  [Brain v11 token-free] ep={r.epistemic_prob:.3f} loops={r.brain_loops} abstained={r.abstained} turns={len(history)}\n", "meta")
+        mem_tag = f"mem=ON(turns={len(history)})" if use_mem else "mem=OFF"
+        _append(f"  [Brain v11 token-free] ep={r.epistemic_prob:.3f} loops={r.brain_loops} abstained={r.abstained} {mem_tag}\n", "meta")
         for t in r.tool_calls:
             _append(f"  [MathNet v11 DENSE] {t.formal_cmd} -> {t.result} (conf={t.math_conf:.3f}, loops={t.math_loops})\n", "meta")
             if t.work:
                 _append(f"    CoT: {t.work}\n", "meta")
         _append("\n", "meta")
 
+    chk_mem = tk.Checkbutton(frm, text="Memoria multi-turno", variable=use_mem_var, command=_toggle_mem)
+    chk_mem.pack(side=tk.RIGHT, padx=(6, 0))
     btn_rst = tk.Button(frm, text="Nuova Chat", command=_reset, width=11)
     btn_rst.pack(side=tk.RIGHT, padx=(6, 0))
     btn = tk.Button(frm, text="Invia", command=_send, width=10)

@@ -148,3 +148,37 @@ Obiettivi fissati per la prossima generazione (dopo il completamento del trainin
 - **Training `MathNet` & `Brain` senza sprechi:** se `MathNet` gira in parallelo al corpus, proteggere sempre con lockfile `.mathnet_running`/`.mathnet_done`; conservare sempre sia il checkpoint SFT (`mathnet_v11.pt`) sia GRPO (`mathnet_v11_grpo.pt`) e selezionare automaticamente il migliore per `overall_acc`!
 - **Pin esplicito `tokenizers==0.21.4` + `PIP_BREAK_SYSTEM_PACKAGES=1` + `assert tok.backend == "hf"`:** evita il silent fallback Python `(py)` causato da `tokenizers 1.0.0` (che raddoppiava il numero di token) e il blocco PEP 668 su Ubuntu 24.04.
 - **Arricchimento SFT dialogo umano italiano naturale** per unire rigore dimostrativo/fisico a una conversazione ancora più fluida e umana.
+
+---
+
+## 6. Post-Mortem Empirico `NeuroSleep v11-Pro MAX` (Run Cloud `$35.90` — Risultati & Correzioni Obbligatorie per `v12`)
+
+### A. Cosa ha funzionato in modo eccellente (`v11-Pro MAX` verificato su RTX 3050 4 GB)
+- **Scaling & Stabilità del Core Token-Free (`227,2M` parametri):** pretraining completato su `1,442B` token (`11.000` step con 20% High-IQ Anneal) su RTX PRO 6000 Blackwell → `val_ppl = 14.1` (`val_lm = 2.6462`), `jepa = 0.486`, `bridge = 0.575`, **`concept_erank = 109.1`** (zero collasso dimensionale!).
+- **`MathNetV11-Pro` (`50,4M` parametri, 100% DENSE, zero Python a inferenza):** **`84,45%`** medio su **82 famiglie matematiche/STEM** fino a 12 cifre (**55/82 al `100%`**); inferenza locale esatta verificata su decimali (`3,2*2 = 6.4`), determinanti (`det2 = 7`), logaritmi (`log_2 32 = 5`), fisica (`energia 10 kg, 4 m/s = 80 J`), derivate, integrali, complessi, modulare.
+- **Impronta VRAM locale eccezionale:** entrambi i modelli caricati insieme in BF16 (`277,6M` totali) occupano solo **`0,59 GB` di picco VRAM** sulla RTX 3050 4 GB.
+- **Obbedienza alla negazione & Onestà Epistemica (`AUROC = 1.000`, `ECE = 0.000` su `sft_test`):** `non risolvere 2+2`, `jujutsu kaisen`, `modulo di 43`, `3*pugno+2*cavolacci=tripoli` gestiti al `100%` senza allucinazioni né tool leak.
+- **Routing `<TOOL>` avanzato:** il Brain SFT (`brain_v11.pt`) ha tradotto correttamente **15/16** prompt naturali di Analisi/Algebra Lineare/Complessi/Modulare/Fisica in comandi formali esatti; dopo il fix del prefill KV-cache al Turno 2 (`783cbb0`), il Brain copia fedelmente l'esito di `MathNet` nella risposta italiana (**8/8** sul test locale end-to-end).
+
+### B. Errori Empirici Emersi dal Red-Teaming Utente & Fix Obbligatori in `v12`
+Ogni problema emerso nei test reali con l'utente **NON deve ripetersi in `v12`**:
+1. **Avvelenamento da Cronologia Multi-Turno (Multi-Turn History Poisoning):**
+   - *Sintomo osservato:* concatenando 5 turni indipendenti (`come va?` → `chi sei?` → `cosa è la matematica?` → `2*x^3=25` → `1+1`), il modello perdeva focus sull'ultimo turno e a `quanto fa 1+1?` rispondeva `x^3 = 25/2` (la domanda del turno precedente!), mentre in single-turn rispondeva correttamente (`2`).
+   - *Causa:* ~`98%` di `sft_train.jsonl` era a turno singolo, e in inferenza venivano incollati fino a 8 turni senza separatore `<END>` né training su cambi di argomento.
+   - *Fix `v11` (GUI):* aggiunta checkbox `Memoria multi-turno` (spenta di default) in `dialogo_v11.py`.
+   - *Fix strutturale `v12`:* **almeno il `30–40%` della SFT deve essere composto da vere conversazioni multi-turno (2–6 turni)**, includendo **sia** aggiornamenti dipendenti dallo stato (`DeltaNet` overwrite) **sia** cambi bruschi di argomento (`topic switch` in cui il modello DEVE ignorare i turni vecchi e rispondere solo all'ultimo `<USER>`), separando ogni turno con confine esplicito.
+2. **Sbilanciamento SFT (`80%` Sintetico vs `20%` Italiano Naturale / Enciclopedico):**
+   - *Sintomo osservato:* `come va?` rispondeva con il template di *"cosa sai fare?"*; `dove si trova roma?` rispondeva `"Simone ha 27 libri."` (contaminazione da template sintetici di entity-tracking); `cosa è la matematica?` entrava in loop definitorio (`"una funzione è una funzione..."`).
+   - *Causa:* in `cloud_corpus_v11.py`, `650.000` righe SFT su `815.584` (`80%`) erano template sintetici relazionali/matematici contro solo `165.584` (`20%`) di dialogo/QA reale italiano, e in 6.000 step il modello ha visto solo `192k` esempi.
+   - *Fix obbligatorio `v12`:* **invertire la proporzione SFT → `65–70%` dialogo umano italiano curato + QA enciclopedico (Wikipedia QA, spiegazioni chiare, conversazione multi-turno naturale), `30–35%` tool matematici & ragionamento relazionale** (con campionamento stratificato per fonte, così nessun template sintetico può mai schiacciare la chat naturale né far comparire *"Simone ha 27 libri"* su domande geografiche!).
+3. **Pretraining Sotto-Soglia Chinchilla per `227M` Parametri:**
+   - *Sintomo osservato:* conoscenza enciclopedica aperta ancora fragile (`1,44B` token visti su `227,2M` parametri ≈ `6,3` token/parametro, contro i `20+` token/parametro Chinchilla-optimal = `4,5B–6B` token).
+   - *Fix obbligatorio `v12`:* grazie al **kernel Triton chunkwise per `DeltaNet` (`~3×` tok/s)** + **build del corpus su Pod CPU (`~$0,15/h`)**, allocare l'intero budget GPU a raggiungere **`>= 20` token/parametro** (es. `125M–150M` su `3,5B–4B` token oppure `227M` su `4,5B–5B` token).
+4. **DPO Over-Optimization & Drift sui `<TOOL>`:**
+   - *Sintomo osservato:* `1.500` step di DPO su sole coppie testuali (senza coppie `<TOOL>`) hanno portato `dpo_loss` a `0.0019` (`pref_acc=1.000` già allo step 200!), degradando la sintassi `<TOOL>` (corruzioni UTF-8 e loop `ide,ide,ide`) rispetto al checkpoint SFT puro (`brain_v11.pt`).
+   - *Fix obbligatorio `v12`:* **DPO breve e regolare (`200–400` step con early-stop su `val_tool_syntax` + `pref_acc`)** includendo **almeno `40%` di coppie DPO con `<TOOL>...</TOOL><OBS>...</OBS>`** (chosen = comando esatto & grounding valido, rejected = comando corrotto o allucinato) e monitorando `KL divergence` dal modello SFT!
+5. **Astensione su Matematica Fuori Dominio (`2*x^3=25`):**
+   - *Sintomo osservato:* su un'equazione cubica con radice irrazionale (`2*x^3=25`), non coperta da `risolvi` (grado 1) né `risolvi2` (grado 2), il Brain ha forzato `risolvi 2 * x = 32` invece di astenersi o risolverla simbolicamente.
+   - *Fix obbligatorio `v12`:* espandere `MathNet v12` a potenze/radicali/equazioni di grado superiore (`x^n = c`, simbolico/approssimato) **e** addestrare l'`epistemic_head` del Brain a riconoscere e dichiarare onestamente quando un'espressione esce dai tool supportati, senza mai alterare i numeri dell'utente!
+6. **Checklist di Ingegneria Obbligatoria Prima di Ogni Run Cloud (`v12`):**
+   - Test end-to-end locale obbligatorio che esegue **tutti** gli stage (`pretrain` + `sft` + `dpo` + `eval` in **BF16 puro** su entrambi i modelli `Brain` + `MathNet` + Turn-2 Decoder KV-cache prefill) prima di lanciare qualsiasi Pod GPU — elimina sul nascere bug come `BOS_ID` mancante o mismatch `Float vs BFloat16` nelle head di proiezione!
