@@ -271,7 +271,7 @@ class MathNetV11(nn.Module):
         h = self.encode_hidden(prompt_ids, pfx)
         valid = (prompt_ids != PAD).float().unsqueeze(-1)
         pooled = (h.float() * valid).sum(dim=1) / valid.sum(dim=1).clamp_min(1.0)
-        return F.normalize(self.eq_proj(pooled), dim=-1)
+        return F.normalize(self.eq_proj(pooled.to(self.eq_proj[0].weight.dtype)).float(), dim=-1)
 
     def verify_logits(self, x: torch.Tensor, prefix_lens: torch.Tensor, h: torch.Tensor | None = None) -> torch.Tensor:
         if h is None:
@@ -292,7 +292,8 @@ class MathNetV11(nn.Module):
         h_f = h.float()
         pfx_vec = (h_f * pfx_m.float().unsqueeze(-1)).sum(dim=1) / pfx_m.float().sum(dim=1, keepdim=True).clamp_min(1.0)
         ans_vec = (h_f * use_ans_m.float().unsqueeze(-1)).sum(dim=1) / use_ans_m.float().sum(dim=1, keepdim=True).clamp_min(1.0)
-        return self.verifier(torch.cat((pfx_vec, ans_vec), dim=-1)).squeeze(-1)
+        v_in = torch.cat((pfx_vec, ans_vec), dim=-1).to(self.verifier[0].weight.dtype)
+        return self.verifier(v_in).float().squeeze(-1)
 
     def latent_step_jepa_loss(self, x: torch.Tensor, h: torch.Tensor, prefix_lens: torch.Tensor) -> tuple[torch.Tensor, float]:
         B, T, _ = h.shape
