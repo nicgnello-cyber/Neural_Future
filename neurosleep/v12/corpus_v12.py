@@ -25,6 +25,11 @@ from typing import Any
 
 from neurosleep.v12.algebra_engine_v12 import sample_v12_math_item
 from neurosleep.v12.linguistic_parser_v12 import ItalianLinguisticAnalyzerV12
+from neurosleep.v12.python_code_v12 import (
+    build_curated_python_pretrain_docs_v12,
+    sample_python_dpo_pair_v12,
+    sample_python_sft_v12,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -388,6 +393,9 @@ def build_curated_pretrain_docs_v12(
         if rng.random() < max(0.35, include_paired_parse_ratio):
             body = gdoc.replace("[Geografia] ", "", 1)
             docs.append(analyzer.build_paired_parse_document(body, domain_tag="Geografia"))
+    # Include curated Italian-explained Python [Codice] docs + AST <PARSE> pairs!
+    docs.extend(build_curated_python_pretrain_docs_v12(include_parse_ratio=max(0.45, include_paired_parse_ratio), seed=seed))
+    rng.shuffle(docs)
     return docs
 
 
@@ -520,20 +528,23 @@ def build_stratified_sft_v12(
 
     ext = list(external_human_rows or [])
     rows: list[dict[str, Any]] = []
-    # Stratified natural allocation (~68% total): multi-turn gets ~32% of natural rows!
-    n_mt = int(n_natural * 0.35)
-    n_ep_neg = int(n_natural * 0.15)
-    n_core_nat = n_natural - n_mt - n_ep_neg
+    # Stratified natural+code allocation (~68% total): multi-turn, epistemic/negation, Python (~12% total), Geo-Spatial & Italian!
+    n_mt = int(n_natural * 0.30)
+    n_ep_neg = int(n_natural * 0.13)
+    n_py = int(total_rows * 0.12)
+    n_core_nat = max(0, n_natural - n_mt - n_ep_neg - n_py)
 
     for _ in range(n_mt):
         rows.append(dict(rng.choice(mt_rows)))
     for _ in range(n_ep_neg):
         rows.append(dict(rng.choice(epistemic_rows + neg_rows)))
+    for _ in range(n_py):
+        rows.append(sample_python_sft_v12(rng))
     for _ in range(n_core_nat):
         r_pick = rng.random()
-        if r_pick < 0.14:
+        if r_pick < 0.15:
             rows.append(sample_geospatial_sft_v12(rng))
-        elif ext and r_pick < 0.57:
+        elif ext and r_pick < 0.58:
             rows.append(dict(rng.choice(ext)))
         else:
             rows.append(dict(rng.choice(natural_pool)))
@@ -595,8 +606,11 @@ def build_dpo_pairs_v12(count: int = 1000, seed: int = 120) -> list[dict[str, st
                     "rejected": "L' logx () è un tipo di log che si occupa dello studio dell' log in questione.",
                 })
         else:
-            p, c, rj = rng.choice(static_pairs)
-            pairs.append({"prompt": p, "chosen": c, "rejected": rj})
+            if rng.random() < 0.25:
+                pairs.append(sample_python_dpo_pair_v12(rng))
+            else:
+                p, c, rj = rng.choice(static_pairs)
+                pairs.append({"prompt": p, "chosen": c, "rejected": rj})
     return pairs
 
 

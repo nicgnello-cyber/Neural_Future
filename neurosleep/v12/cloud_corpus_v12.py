@@ -1,23 +1,19 @@
-"""NeuroSleep v12 — Large-Scale CPU-Pod Corpus Builder (`10B + 1.5B = 11.5B` FineWeb2-HQ Interleaved Tokens + spaCy `<PARSE>` + Real Botta-e-Risposta).
+"""NeuroSleep v12 — Large-Scale CPU-Pod Corpus Builder (`11.5B + 1.8B = 13.3B` FineWeb2-HQ + Python-Edu Interleaved Tokens + `<PARSE>`).
 
-Designed for **NeuroSleep v12-Frontier (`722.4M` total / `582.1M` Brain)** at true 1-epoch Chinchilla ratio (`~19.8 tok/param`)!
+Designed for **NeuroSleep v12-Frontier (`722.4M` total / `582.1M` Brain)** at ~`22.8 tok/param` (9 complete pillars!):
 Runs on a cheap Runpod **CPU Pod (`~$0.15/hr`)** mounted to a Network Volume BEFORE spinning up any GPU:
-  1. **Domain Tagging & Balanced Coverage across ALL 8 Pillars:**
-     `[Biologia]`, `[Matematica]`, `[Chimica]`, `[Fisica]`, `[Filosofia]`, `[Storia]`, `[Geografia]`, `[Grammatica]`!
-  2. **Global Anti-Attractor & Educational Web Protection:**
-     Applies `WikiTemplateCapperV12` (caps comuni, opere di Verdi, film, manga, calciatori, asteroidi, frazioni,
-     album, specie) + `passes_italian_style_quality_v12` (rejects MT calques & tautologies) +
-     `passes_educational_web_quality_v12` (rejects e-commerce, cookie/privacy boilerplate, listicle spam).
+  1. **Domain Tagging & Balanced Coverage across ALL 9 Pillars:**
+     `[Biologia]`, `[Matematica]`, `[Chimica]`, `[Fisica]`, `[Filosofia]`, `[Storia]`, `[Geografia]`, `[Grammatica]`, `[Codice]` (Python)!
+  2. **Global Anti-Attractor, Educational Web & AST-Verified Python Protection:**
+     Applies `WikiTemplateCapperV12` + `passes_italian_style_quality_v12` + `passes_educational_web_quality_v12` +
+     `passes_python_code_quality_v12` (100% `ast.parse`-valid Python 3, zero license walls or minified junk!).
   3. **Weighted Interleaved Streaming (Tokenizer + Packer + Anneal all balanced!):**
      Interleaves capped **Wikipedia IT**, **`epfml/FineWeb2-HQ` (`ita_Latn`)** (with automatic `FineWeb-2` fallback),
-     and **`HuggingFaceTB/finemath` (`finemath-4plus`)** with paragraph-safe multi-chunking (up to `13.5k` chars/doc).
-  4. **Two-Tier Paired Text <-> `<PARSE>` Alignment (`20%` Train / `45%` High-IQ Anneal, up to 2 diverse sentences/doc):**
-     Runs `ItalianLinguisticAnalyzerV12` (`spaCy it_core_news_lg` batched on CPU, with zero-dependency fallback) to pair
-     real documents across ALL 8 domains with **Analisi grammaticale + Analisi logica + Analisi del periodo** inside `<PARSE>...</PARSE>`,
-     AND extracts real SFT analysis Q&A pairs!
-  5. **Real Multi-Turn Italian "Botta e Risposta" Dialogues:**
-     Reconstructs multi-turn Italian trees from `OpenAssistant/oasst1` & `oasst2` (with explicit `<TURN>` boundaries),
-     plus `CohereForAI/aya_dataset` (IT), fused via `build_stratified_sft_v12` at **`68%` Natural/Conversational/Encyclopedic vs `32%` Unified Formal Tools**!
+     **`HuggingFaceTB/finemath` (`finemath-4plus`)**, and **Python-Edu** (`nampdn-ai/tiny-codes` + `smollm-corpus/python-edu` + `codeparrot-clean`).
+  4. **Two-Tier Paired Text/Code <-> `<PARSE>` Alignment (`20%` Train / `45%` High-IQ Anneal):**
+     Italian docs -> `spaCy` **Analisi grammaticale + logica + del periodo**; Python `[Codice]` docs -> deterministic stdlib **`ast`** structural analysis inside `<PARSE>...</PARSE>`, mining real Q&A pairs for SFT!
+  5. **Real Multi-Turn Italian "Botta e Risposta" + Anti-Parrot Python SFT (`400k` rows):**
+     `OpenAssistant/oasst1` & `oasst2` (`<TURN>`), `CohereForAI/aya_dataset` (IT), + 4 Anti-Parrot Python families (`trace`, `debug`, `write`, `explain`), fused at **`68%` Natural/Code vs `32%` Unified Formal Tools**!
 """
 from __future__ import annotations
 
@@ -42,6 +38,12 @@ from neurosleep.v12.linguistic_parser_v12 import (
     ItalianLinguisticAnalyzerV12,
     WikiTemplateCapperV12,
     passes_italian_style_quality_v12,
+)
+from neurosleep.v12.python_code_v12 import (
+    analyze_python_ast_v12,
+    build_paired_code_parse_document_v12,
+    passes_python_code_quality_v12,
+    strip_license_header_v12,
 )
 from neurosleep.v12.tokenizer_v12 import END_ID, REL_ID, ItalianTokenizerV12
 
@@ -96,6 +98,10 @@ _DOMAIN_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "capitale", "continente", "penisola", "oceano", "mar mediterraneo", "catena montuosa",
         "alpi", "appennini", "fiume", "confina con", "europa occidentale", "europa meridionale",
         "europa centrale", "regioni italiane", "clima", "arcipelago", "stato insulare",
+    )),
+    ("Codice", (
+        "def ", "return ", "import ", "elif ", "python", "list comprehension", "dizionario",
+        "ricorsione", "ricerca binaria", "try:", "except ", "class ", "__init__", "algoritmo",
     )),
 )
 
@@ -206,6 +212,21 @@ def annotate_paired_parse_batch(
     parse_sft_rows: list[dict[str, Any]] = []
 
     for dom, text in docs_with_domains:
+        if dom == "Codice":
+            if rng.random() < parse_ratio:
+                out_docs.append(build_paired_code_parse_document_v12(text))
+                if rng.random() < 0.08 and len(text) <= 900:
+                    an = analyze_python_ast_v12(text)
+                    parse_sft_rows.append({
+                        "prompt": f"Analizza la struttura di questo codice Python:\n```python\n{text.strip()}\n```",
+                        "response": an["riepilogo"] + ".",
+                        "answerable": True,
+                        "source": "python_ast_qa",
+                    })
+            else:
+                out_docs.append(f"[Codice]\n{text.strip()}")
+            continue
+
         tagged = f"[{dom}] {text.strip()}"
         if rng.random() < parse_ratio:
             paired = analyzer.build_paired_parse_document(text, domain_tag=dom)
@@ -421,32 +442,121 @@ def _iter_finemath_v12(max_math: int) -> Iterable[tuple[str, str, bool]]:
         print(f"  [WARN] FineMath-4plus stream error: {e}", flush=True)
 
 
+def _iter_python_edu_v12(max_code: int) -> Iterable[tuple[str, str, bool]]:
+    """Stream AST-verified educational Python 3 code (`[Codice]`):
+      1. `nampdn-ai/tiny-codes` (Python subset: textbook-quality problem + clean Python!)
+      2. `HuggingFaceTB/smollm-corpus` (`python-edu` if inline `text`/`content` is available)
+      3. `codeparrot/codeparrot-clean` (ungated deduplicated Python 3 files, AST-verified!)
+    """
+    from datasets import load_dataset
+    kept_c = 0
+
+    # 1. Textbook-quality Python (`nampdn-ai/tiny-codes`)
+    try:
+        ds_tc = load_dataset("nampdn-ai/tiny-codes", split="train", streaming=True)
+        src_kept = 0
+        for row in ds_tc:
+            lang = str(row.get("programming_language") or "").lower()
+            if lang != "python":
+                continue
+            raw = (row.get("response") or row.get("code") or "").strip()
+            # Extract fenced python code block if present, else validate raw
+            m = re.search(r"```(?:python)?\s*\n(.*?)```", raw, re.S | re.I)
+            code = m.group(1).strip() if m else raw
+            if not passes_python_code_quality_v12(code):
+                continue
+            yield "Codice", strip_license_header_v12(code)[:4500], True
+            kept_c += 1
+            src_kept += 1
+            if kept_c >= max_code or src_kept >= 250_000:
+                break
+        print(f"  [tiny-codes Python] kept={src_kept:,}", flush=True)
+    except Exception as e:
+        print(f"  [WARN] nampdn-ai/tiny-codes stream error: {e}", flush=True)
+
+    # 2. SmolLM `python-edu` (auto-skips cleanly if parquet rows only contain SWH `blob_id` without inline text!)
+    if kept_c < max_code:
+        try:
+            ds_pe = load_dataset("HuggingFaceTB/smollm-corpus", "python-edu", split="train", streaming=True)
+            src_kept = 0
+            checked = 0
+            for row in ds_pe:
+                checked += 1
+                code = (row.get("text") or row.get("content") or "").strip()
+                if not code:
+                    if checked >= 25 and src_kept == 0:
+                        print("  [INFO] smollm-corpus/python-edu has no inline text (blob_id only); moving to codeparrot-clean.", flush=True)
+                        break
+                    continue
+                if not passes_python_code_quality_v12(code):
+                    continue
+                clean = strip_license_header_v12(code)
+                for chunk in _yield_clean_chunks(clean, max_chars=4500, max_total_chars=12_000):
+                    yield "Codice", chunk, True
+                    kept_c += 1
+                    src_kept += 1
+                    if kept_c >= max_code:
+                        break
+                if kept_c >= max_code:
+                    break
+            if src_kept:
+                print(f"  [smollm python-edu] kept_chunks={src_kept:,}", flush=True)
+        except Exception as e:
+            print(f"  [WARN] smollm-corpus/python-edu stream error: {e}", flush=True)
+
+    # 3. `codeparrot/codeparrot-clean` (ungated deduplicated Python 3 files, AST-verified!)
+    if kept_c < max_code:
+        try:
+            ds_cp = load_dataset("codeparrot/codeparrot-clean", split="train", streaming=True)
+            src_kept = 0
+            for row in ds_cp:
+                code = (row.get("content") or row.get("text") or "").strip()
+                if not passes_python_code_quality_v12(code):
+                    continue
+                clean = strip_license_header_v12(code)
+                is_hq = ("def " in clean and ('"""' in clean or "'''" in clean or "class " in clean))
+                for chunk in _yield_clean_chunks(clean, max_chars=4500, max_total_chars=12_000):
+                    yield "Codice", chunk, is_hq
+                    kept_c += 1
+                    src_kept += 1
+                    if kept_c >= max_code:
+                        break
+                if kept_c >= max_code:
+                    break
+            print(f"  [codeparrot-clean Python] kept_chunks={src_kept:,}", flush=True)
+        except Exception as e:
+            print(f"  [WARN] codeparrot-clean stream error: {e}", flush=True)
+
+
 def _stream_pretrain_docs_hf(
     max_wiki: int = 600_000,
     max_edu: int = 25_000_000,
     max_math: int = 1_500_000,
+    max_code: int = 2_500_000,
     cap_scale: float = 1.0,
 ) -> Iterable[tuple[str, str, bool]]:
-    """Yield `(domain, text, is_high_iq_anneal)` via **weighted interleaved streaming** across:
-      - Curated 8-domain + geo-spatial seeds (yielded first into both Train & High-IQ Anneal)
-      - Capped Wikipedia IT (~20%)
-      - `epfml/FineWeb2-HQ` IT + `FineWeb-2` IT fallback (~65%)
-      - `HuggingFaceTB/finemath` (`finemath-4plus`, ~15%)
+    """Yield `(domain, text, is_high_iq_anneal)` via **weighted interleaved streaming** across ALL 9 pillars:
+      - Curated 9-domain + geo-spatial + Python seeds (yielded first into both Train & High-IQ Anneal)
+      - Capped Wikipedia IT (~17%)
+      - `epfml/FineWeb2-HQ` IT + `FineWeb-2` IT fallback (~54%)
+      - `HuggingFaceTB/finemath` (`finemath-4plus`, ~12.5%)
+      - AST-verified Python Edu (`tiny-codes` + `python-edu` + `codeparrot-clean`, ~16.5%)
     Interleaving guarantees the tokenizer, graph-packer windows, val split, and anneal split all receive a balanced mix!
     """
-    # 1. Curated seed documents (all 8 domains + geo-spatial mental map, always included in High-IQ!)
+    # 1. Curated seed documents (all 9 domains + geo-spatial mental map + Python, always included in High-IQ!)
     for doc in build_curated_pretrain_docs_v12(include_paired_parse_ratio=0.0, seed=12):
-        m = re.match(r"^\[([A-Za-z]+)\]\s*(.*)$", doc)
+        m = re.match(r"^\[([A-Za-z]+)\]\s*(.*)$", doc, re.S)
         if m:
             yield m.group(1), m.group(2), True
         else:
             yield "Cultura", doc, True
 
-    # 2. Weighted round-robin interleave: 4 Wiki : 13 FineWeb2-HQ : 3 FineMath-4plus (token-budget driven!)
+    # 2. Weighted round-robin interleave: 4 Wiki : 13 FineWeb2-HQ : 3 FineMath-4plus : 4 Python-Edu!
     streams: list[tuple[Any, int]] = [
         (iter(_iter_wiki_it_v12(max_wiki=max_wiki, cap_scale=cap_scale)), 4),
         (iter(_iter_fineweb_hq_it_v12(max_edu=max_edu)), 13),
         (iter(_iter_finemath_v12(max_math=max_math)), 3),
+        (iter(_iter_python_edu_v12(max_code=max_code)), 4),
     ]
     alive = [True] * len(streams)
     while any(alive):
@@ -463,10 +573,10 @@ def _stream_pretrain_docs_hf(
 
 def build_cloud_corpus_v12(
     out_dir: Path,
-    train_target_tokens: int = 10_000_000_000,
-    anneal_target_tokens: int = 1_500_000_000,
+    train_target_tokens: int = 11_500_000_000,
+    anneal_target_tokens: int = 1_800_000_000,
     val_target_tokens: int = 25_000_000,
-    sft_total_rows: int = 350_000,
+    sft_total_rows: int = 400_000,
     dpo_pairs_count: int = 12_000,
     parse_ratio: float = 0.20,
     anneal_parse_ratio: float = 0.45,
@@ -491,7 +601,7 @@ def build_cloud_corpus_v12(
     if offline_smoke:
         raw_stream: list[tuple[str, str, bool]] = []
         for doc in build_curated_pretrain_docs_v12(include_paired_parse_ratio=0.0, seed=seed) * 12:
-            m = re.match(r"^\[([A-Za-z]+)\]\s*(.*)$", doc)
+            m = re.match(r"^\[([A-Za-z]+)\]\s*(.*)$", doc, re.S)
             dom, body = (m.group(1), m.group(2)) if m else ("Cultura", doc)
             raw_stream.append((dom, body, True))
         doc_iter = iter(raw_stream)
@@ -595,7 +705,7 @@ def build_cloud_corpus_v12(
     save_jsonl_v12(dpo_pairs, out_dir / "dpo_pairs_v12.jsonl")
 
     manifest = dict(
-        version="v12-Frontier-11.5B-FineWeb2HQ-PARSE",
+        version="v12-Frontier-13.3B-FineWeb2HQ-PythonEdu-PARSE",
         vocab_size=tok.vocab_size,
         tokenizer_backend=tok.backend,
         parser_backend=analyzer.backend,
@@ -613,12 +723,12 @@ def build_cloud_corpus_v12(
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Build NeuroSleep v12-Frontier 11.5B FineWeb2-HQ Graph-Packed Corpus (CPU Pod Optimized)")
+    ap = argparse.ArgumentParser(description="Build NeuroSleep v12-Frontier 13.3B FineWeb2-HQ + Python-Edu Graph-Packed Corpus (CPU Pod Optimized)")
     ap.add_argument("--out", type=Path, default=Path("data_v12"))
-    ap.add_argument("--train-tokens", type=int, default=10_000_000_000)
-    ap.add_argument("--anneal-tokens", type=int, default=1_500_000_000)
+    ap.add_argument("--train-tokens", type=int, default=11_500_000_000)
+    ap.add_argument("--anneal-tokens", type=int, default=1_800_000_000)
     ap.add_argument("--val-tokens", type=int, default=25_000_000)
-    ap.add_argument("--sft-rows", type=int, default=350_000)
+    ap.add_argument("--sft-rows", type=int, default=400_000)
     ap.add_argument("--dpo-pairs", type=int, default=12_000)
     ap.add_argument("--parse-ratio", type=float, default=0.20)
     ap.add_argument("--anneal-parse-ratio", type=float, default=0.45)
