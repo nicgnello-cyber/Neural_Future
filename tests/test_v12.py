@@ -7,7 +7,7 @@ import numpy as np
 import torch
 
 from neurosleep.models import SparseMoEFFN
-from neurosleep.v12.agentic_v12 import AgenticSolverV12, check_v12_grounding
+from neurosleep.v12.agentic_v12 import AgenticSolverV12, check_v12_grounding, strip_think_spans_v12
 from neurosleep.v12.algebra_engine_v12 import (
     ALL_V12_GENERATORS,
     _fmt_radical,
@@ -49,6 +49,12 @@ from neurosleep.v12.python_code_v12 import (
     sample_python_dpo_pair_v12,
     sample_python_sft_v12,
     strip_license_header_v12,
+)
+from neurosleep.v12.reasoning_bridges_v12 import (
+    build_cross_domain_bridges_v12,
+    sample_everyday_logic_sft_v12,
+    sample_in_context_rag_sft_v12,
+    sample_word_problem_tool_sft_v12,
 )
 from neurosleep.v12.math_vocab_v12 import VOCAB_SIZE_V12, decode_math_v12, encode_math_v12
 from neurosleep.v12.mathnet_v12 import MATHNET_PRESETS_V12, MathNetV12, MathNetV12Config
@@ -401,6 +407,73 @@ def test_python_code_pillar_ast_parse_and_antiparrot_v12() -> None:
     assert dpo_py["chosen"] != dpo_py["rejected"]
     dpo = build_dpo_pairs_v12(count=100, seed=12)
     assert sum("<TOOL>" in p["chosen"] for p in dpo) / len(dpo) >= 0.45
+
+
+def test_muon_true_resume_val_ppl_and_reasoning_upgrades_v12(tmp_path) -> None:
+    """Verify ALL 6 pre-cloud upgrades: Muon+AdamW, true resumable pretrain + val_ppl, bridges, <THINK>, word problems, logic & RAG!"""
+    import re
+
+    # 1. Cross-Domain Interdisciplinary Bridges (`<REL>` across ALL 9 pillars!)
+    bridges = build_cross_domain_bridges_v12()
+    assert len(bridges) >= 10
+    assert all("<REL>" in b for b in bridges)
+    joined_b = " ".join(bridges)
+    for tag in ("[Fisica]", "[Matematica]", "[Codice]", "[Biologia]", "[Chimica]", "[Geografia]", "[Storia]", "[Filosofia]", "[Grammatica]"):
+        assert tag in joined_b, f"Missing pillar {tag} in cross-domain bridges!"
+
+    # 2. Word Problems -> Native `<TOOL>` (every single command passes check_v12_grounding + has `<THINK>`!)
+    rng = random.Random(42)
+    for _ in range(60):
+        row = sample_word_problem_tool_sft_v12(rng)
+        assert row["source"] == "formal_tool"
+        assert "<THINK>" in row["response"] and "</THINK>" in row["response"]
+        m_tool = re.search(r"<TOOL>\s*(.*?)\s*</TOOL>", row["response"], re.S)
+        assert m_tool is not None
+        ok_g, reason = check_v12_grounding(row["prompt"], m_tool.group(1))
+        assert ok_g, f"Word problem failed grounding guard ({reason}): prompt={row['prompt']} cmd={m_tool.group(1)}"
+        # Verify `<THINK>` stripping leaves crisp visible text
+        th, cleaned = strip_think_spans_v12(row["response"])
+        assert len(th) > 5 and "<THINK>" not in cleaned
+
+    # 3. Everyday Logic & In-Context RAG (with grounded `<ABSTAIN>`!)
+    logic_rows = [sample_everyday_logic_sft_v12(rng) for _ in range(40)]
+    assert all("<THINK>" in r["response"] and "</THINK>" in r["response"] for r in logic_rows)
+    rag_rows = [sample_in_context_rag_sft_v12(rng) for _ in range(50)]
+    assert any(r["answerable"] and r["source"] == "in_context_rag" for r in rag_rows)
+    assert any((not r["answerable"]) and "<ABSTAIN>" in r["response"] for r in rag_rows)
+
+    # 4. Hybrid Muon + AdamW + True Resumable Pretrain + Periodic `val_ppl` + `best.pt`!
+    docs = build_curated_pretrain_docs_v12(seed=12)
+    tok = ItalianTokenizerV12.train_from_iterator(docs, vocab_size=512, min_frequency=1, prefer_hf=False)
+    data_dir = tmp_path / "data_muon"
+    out_dir = tmp_path / "run_muon"
+    data_dir.mkdir()
+    tok.save(data_dir / "tokenizer_v12.json")
+    all_ids: list[int] = []
+    for d in docs * 3:
+        all_ids.extend(tok.encode(d, add_bos=False, add_end=True))
+    np.asarray(all_ids, dtype=np.uint16).tofile(data_dir / "pretrain_train.bin")
+    np.asarray(all_ids[: max(600, len(all_ids) // 3)], dtype=np.uint16).tofile(data_dir / "pretrain_val.bin")
+
+    # Run steps 1..2 with Muon -> save checkpoint -> resume to step 4!
+    tiny_cfg = BrainConfigV12(
+        vocab_size=tok.vocab_size, width=64, concept_dim=48, heads=4,
+        chunk_size=4, chunk_overlap=2, slots_per_chunk=2,
+        enc_layers=1, core_layers=1, dec_layers=1, mem_heads=2,
+        dec_local_window=4, callosum_dim=32, callosum_slots=2, max_seq_len=128,
+    )
+    rep1 = train_brain_pretrain_v12(
+        data_dir, out_dir, steps=2, seq_len=32, micro_batch=2, grad_accum=1,
+        lr=3e-4, optimizer_name="muon", eval_every=2, use_checkpoint=False, cfg_override=tiny_cfg, device="cpu",
+    )
+    assert rep1["optimizer"] == "muon" and rep1["muon_params"] > 0 and rep1["best_val_ppl"] is not None
+    assert (out_dir / "brain_v12_pretrain_best.pt").exists()
+    rep2 = train_brain_pretrain_v12(
+        data_dir, out_dir, steps=4, seq_len=32, micro_batch=2, grad_accum=1,
+        lr=3e-4, optimizer_name="muon", eval_every=2, use_checkpoint=False, cfg_override=tiny_cfg,
+        resume=out_dir / "brain_v12_pretrain.pt", device="cpu",
+    )
+    assert rep2["resumed_from"] == 2 and rep2["steps"] == 4
 
 
 def test_triton_and_pytorch_deltanet_equivalence() -> None:

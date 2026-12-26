@@ -73,7 +73,7 @@ def run_gui(solver: AgenticSolverV12) -> None:
     from tkinter import scrolledtext
 
     root = tk.Tk()
-    root.title("NeuroSleep v12-Frontier (~605M) — Neural Corpus Callosum")
+    root.title("NeuroSleep v12-Frontier (722,4M) — Neural Corpus Callosum")
     root.geometry("940x700")
 
     chat = scrolledtext.ScrolledText(root, wrap=tk.WORD, font=("Consolas", 10), state=tk.DISABLED)
@@ -110,6 +110,8 @@ def run_gui(solver: AgenticSolverV12) -> None:
         if use_mem:
             history.append((q, r.answer))
         _append(f"Risposta: {r.answer}\n", "bot")
+        if r.thought:
+            _append(f"  [Pensiero] {r.thought}\n", "meta")
         _append(f"  [Brain v12 + Callosum] ep={r.epistemic_prob:.3f} loops={r.brain_loops} abstained={r.abstained} turns={len(history)}\n", "meta")
         for t in r.tool_calls:
             _append(f"  [MathNet v12 DENSE] {t.formal_cmd} -> {t.result} (conf={t.math_conf:.3f}, loops={t.math_loops})\n", "meta")
@@ -133,7 +135,7 @@ def main() -> None:
     ap.add_argument("--cli", action="store_true")
     ap.add_argument("--device", type=str, default=None)
     args = ap.parse_args()
-    print("Caricamento NeuroSleep v12-Frontier (~605M) in corso...", flush=True)
+    print("Caricamento NeuroSleep v12-Frontier (722,4M) in corso...", flush=True)
     solver = load_solver_v12(args.data, args.brain, args.math, device=args.device)
     print(f"Pronto su {solver.device}!", flush=True)
     if args.cli:

@@ -37,16 +37,16 @@ PIP_BREAK_SYSTEM_PACKAGES=1 pip install -q tokenizers==0.21.4
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export TOKENIZERS_PARALLELISM=true
 
-# 1. MathNetV12-Pro (140,3M 100% DENSE — Algebra Unificata + Proof-State 5 Controlli + Fisica + Chimica + Conteggio)
+# 1. MathNetV12-Pro (140,3M 100% DENSE — Muon+AdamW ibrido + vero --resume!)
 python3 -u -m neurosleep.v12.train_v12 \
-  --stage math --math-preset pro110m --out /workspace/runs/v12 \
+  --stage math --math-preset pro110m --optimizer muon --out /workspace/runs/v12 \
   --steps 24000 --micro-batch 64 --lr 3.0e-4
 
-# 2. Brain v12-Frontier (582,1M + Callosum 9,2M — Dual-Mode Pretrain: 50% Causal W=4 + 50% Split Prefix->Suffix + WSD Anneal)
+# 2. Brain v12-Frontier (582,1M + Callosum 9,2M — Muon+AdamW ibrido, val_ppl ogni 500 step, vero --resume!)
 #    --steps 50000 @ 262.144 tok/step (micro-batch 32 x grad-accum 8 x seq-len 1024) = 13,11B token (9 pilastri incl. Python!)
-#    (Per un run budget da ~7B token usa --steps 27000)
+#    (Con Muon converge ~25-35% più in fretta; per un run budget da ~7B token usa --steps 27000)
 python3 -u -m neurosleep.v12.train_v12 \
-  --stage pretrain --preset frontier480m \
+  --stage pretrain --preset frontier480m --optimizer muon --eval-every 500 \
   --data /workspace/data_v12 --out /workspace/runs/v12 \
   --steps 50000 --seq-len 1024 --micro-batch 32 --grad-accum 8 --lr 3.0e-4 --no-checkpoint
 

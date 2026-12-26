@@ -32,7 +32,9 @@ from neurosleep.v12.tokenizer_v12 import (
 )
 
 _TOOL_SPAN_RE = re.compile(r"<TOOL>\s*(.*?)\s*</TOOL>", re.S)
+_THINK_SPAN_RE = re.compile(r"<THINK>\s*(.*?)\s*</THINK>", re.S)
 _NUM_RE = re.compile(r"\d+(?:[.,]\d+)?")
+_WORD_MULT_NUMS = {"doppio": "2", "doppia": "2", "metà": "2", "triplo": "3", "tripla": "3", "quadruplo": "4"}
 _NON_CALC_INTENT_RE = re.compile(r"\b(?:dimmi un numero|scegli un numero|numero a caso|numero qualsiasi)\b", re.I)
 _DERIV_INTENT_RE = re.compile(r"\b(?:deriv\w*|d/dx)\b", re.I)
 _INEQ_OP_RE = re.compile(r"(?:<=|>=|<|>)")
@@ -64,6 +66,15 @@ class SolveResultV12:
     brain_loops: int
     abstained: bool
     tool_calls: list[ToolTraceV12] = field(default_factory=list)
+    thought: str = ""
+
+
+def strip_think_spans_v12(raw_text: str) -> tuple[str, str]:
+    """Extract compact `<THINK>...</THINK>` blocks into `thought` and return clean visible text."""
+    thoughts = [m.group(1).strip() for m in _THINK_SPAN_RE.finditer(raw_text) if m.group(1).strip()]
+    cleaned = _THINK_SPAN_RE.sub(" ", raw_text)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return " | ".join(thoughts), cleaned
 
 
 def normalize_cmd_v12(raw_cmd: str) -> str:
@@ -97,6 +108,10 @@ def check_v12_grounding(user_prompt: str, formal_cmd: str) -> tuple[bool, str]:
     if verb not in ("conta", "dimostra", "radice"):
         p_norm = re.sub(r"(?<=\d),(?=\d)", ".", user_prompt)
         p_nums = set(_NUM_RE.findall(p_norm))
+        low_p = p_norm.lower()
+        for w, num_s in _WORD_MULT_NUMS.items():
+            if w in low_p:
+                p_nums.add(num_s)
         c_nums = set(_NUM_RE.findall(cmd))
         # Allow standard implicit constants like `0`, `1`, `2`, `10` (e.g. log base 10 / x^2)
         extra = [n for n in c_nums if n not in p_nums and n not in {"0", "1", "2", "10"}]
@@ -184,10 +199,11 @@ class AgenticSolverV12:
 
             if ABSTAIN_ID in tok_ids or (turn == 0 and last_ep < epistemic_abstain_threshold and TOOL_ID not in tok_ids):
                 abstained = True
-                clean_ans = self.tok.decode(tok_ids, skip_special=True).strip()
+                thought_txt, stripped_raw = strip_think_spans_v12(decoded_full)
+                clean_ans = self.tok.decode(self.tok.encode(stripped_raw, add_bos=False, add_end=False), skip_special=True).strip()
                 if not clean_ans:
                     clean_ans = "Non ho informazioni affidabili per rispondere con sicurezza e preferisco non inventare."
-                return SolveResultV12(clean_ans, " ".join(raw_parts), last_ep, last_loops, True, tool_traces)
+                return SolveResultV12(clean_ans, " ".join(raw_parts), last_ep, last_loops, True, tool_traces, thought=thought_txt)
 
             m_tool = _TOOL_SPAN_RE.search(decoded_full)
             if m_tool and self.mathnet is not None and len(tool_traces) < max_tool_calls:
@@ -220,8 +236,13 @@ class AgenticSolverV12:
                 )
                 return SolveResultV12(honest_msg, " ".join(raw_parts), last_ep, last_loops, True, tool_traces)
 
-            clean_ans = self.tok.decode(tok_ids, skip_special=True).strip()
-            return SolveResultV12(clean_ans, " ".join(raw_parts), last_ep, last_loops, abstained, tool_traces)
+            all_raw = " ".join(raw_parts)
+            thought_txt, _ = strip_think_spans_v12(all_raw)
+            _, stripped_turn = strip_think_spans_v12(decoded_full)
+            clean_ans = self.tok.decode(self.tok.encode(stripped_turn, add_bos=False, add_end=False), skip_special=True).strip()
+            return SolveResultV12(clean_ans, all_raw, last_ep, last_loops, abstained, tool_traces, thought=thought_txt)
 
-        final_txt = self.tok.decode(self.tok.encode(" ".join(raw_parts)), skip_special=True).strip()
-        return SolveResultV12(final_txt, " ".join(raw_parts), last_ep, last_loops, abstained, tool_traces)
+        all_raw = " ".join(raw_parts)
+        thought_txt, stripped_all = strip_think_spans_v12(all_raw)
+        final_txt = self.tok.decode(self.tok.encode(stripped_all, add_bos=False, add_end=False), skip_special=True).strip()
+        return SolveResultV12(final_txt, all_raw, last_ep, last_loops, abstained, tool_traces, thought=thought_txt)

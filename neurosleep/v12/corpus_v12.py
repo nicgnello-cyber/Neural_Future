@@ -30,6 +30,12 @@ from neurosleep.v12.python_code_v12 import (
     sample_python_dpo_pair_v12,
     sample_python_sft_v12,
 )
+from neurosleep.v12.reasoning_bridges_v12 import (
+    build_cross_domain_bridges_v12,
+    sample_everyday_logic_sft_v12,
+    sample_in_context_rag_sft_v12,
+    sample_word_problem_tool_sft_v12,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -395,6 +401,8 @@ def build_curated_pretrain_docs_v12(
             docs.append(analyzer.build_paired_parse_document(body, domain_tag="Geografia"))
     # Include curated Italian-explained Python [Codice] docs + AST <PARSE> pairs!
     docs.extend(build_curated_python_pretrain_docs_v12(include_parse_ratio=max(0.45, include_paired_parse_ratio), seed=seed))
+    # Include Cross-Domain Interdisciplinary Bridges (`<REL>` uniting all 9 pillars!)
+    docs.extend(build_cross_domain_bridges_v12())
     rng.shuffle(docs)
     return docs
 
@@ -528,11 +536,14 @@ def build_stratified_sft_v12(
 
     ext = list(external_human_rows or [])
     rows: list[dict[str, Any]] = []
-    # Stratified natural+code allocation (~68% total): multi-turn, epistemic/negation, Python (~12% total), Geo-Spatial & Italian!
-    n_mt = int(n_natural * 0.30)
-    n_ep_neg = int(n_natural * 0.13)
+    # Stratified natural+code+reasoning allocation (~68% total):
+    #   multi-turn, epistemic/negation, Python (~12%), everyday logic (<THINK>, ~7%), in-context RAG (~8%), & core Italian/Geo-Spatial!
+    n_mt = int(total_rows * 0.16)
+    n_ep_neg = int(total_rows * 0.07)
     n_py = int(total_rows * 0.12)
-    n_core_nat = max(0, n_natural - n_mt - n_ep_neg - n_py)
+    n_logic = int(total_rows * 0.07)
+    n_rag = int(total_rows * 0.08)
+    n_core_nat = max(0, n_natural - n_mt - n_ep_neg - n_py - n_logic - n_rag)
 
     for _ in range(n_mt):
         rows.append(dict(rng.choice(mt_rows)))
@@ -540,15 +551,23 @@ def build_stratified_sft_v12(
         rows.append(dict(rng.choice(epistemic_rows + neg_rows)))
     for _ in range(n_py):
         rows.append(sample_python_sft_v12(rng))
+    for _ in range(n_logic):
+        rows.append(sample_everyday_logic_sft_v12(rng))
+    for _ in range(n_rag):
+        rows.append(sample_in_context_rag_sft_v12(rng))
     for _ in range(n_core_nat):
         r_pick = rng.random()
-        if r_pick < 0.15:
+        if r_pick < 0.18:
             rows.append(sample_geospatial_sft_v12(rng))
-        elif ext and r_pick < 0.58:
+        elif ext and r_pick < 0.62:
             rows.append(dict(rng.choice(ext)))
         else:
             rows.append(dict(rng.choice(natural_pool)))
-    for _ in range(n_formal):
+    # Formal tool allocation (`32%` total): ~70% direct math/proof/phys/chem/spatial + ~30% Italian Word Problems -> `<TOOL>`!
+    n_wp = int(n_formal * 0.30)
+    for _ in range(n_wp):
+        rows.append(sample_word_problem_tool_sft_v12(rng))
+    for _ in range(n_formal - n_wp):
         rows.append(sample_natural_math_tool_sft_v12(rng))
 
     rng.shuffle(rows)

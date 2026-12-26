@@ -42,6 +42,148 @@ def _enable_fast_math() -> None:
         torch.set_float32_matmul_precision("high")
 
 
+def _zeropower_via_newtonschulz5(g: torch.Tensor, steps: int = 5) -> torch.Tensor:
+    """Quintic Newton-Schulz orthogonalization (Keller Jordan / Moonlight Muon)."""
+    assert g.ndim == 2
+    a, b, c = 3.4445, -4.7750, 2.0315
+    use_bf16 = g.is_cuda
+    x = g.bfloat16() if use_bf16 else g.float()
+    transposed = x.size(0) > x.size(1)
+    if transposed:
+        x = x.T
+    x = x / (x.norm() + 1e-7)
+    for _ in range(steps):
+        aa = x @ x.T
+        bb = b * aa + c * (aa @ aa)
+        x = a * x + bb @ x
+    if transposed:
+        x = x.T
+    return x.to(g.dtype)
+
+
+class MuonV12(torch.optim.Optimizer):
+    """Pure-PyTorch Muon optimizer for 2D hidden weight matrices with Moonlight RMS-matched scaling."""
+
+    def __init__(self, params, lr: float = 3e-3, momentum: float = 0.95, nesterov: bool = True, weight_decay: float = 0.05, ns_steps: int = 5):
+        defaults = dict(lr=lr, base_lr=lr, momentum=momentum, nesterov=nesterov, weight_decay=weight_decay, ns_steps=ns_steps)
+        super().__init__(params, defaults)
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = closure() if closure is not None else None
+        for group in self.param_groups:
+            lr = group["lr"]
+            mom = group["momentum"]
+            nesterov = group["nesterov"]
+            wd = group["weight_decay"]
+            ns_steps = group["ns_steps"]
+            for p in group["params"]:
+                if p.grad is None:
+                    continue
+                g = p.grad
+                state = self.state[p]
+                if "momentum_buffer" not in state:
+                    state["momentum_buffer"] = torch.zeros_like(g)
+                buf = state["momentum_buffer"]
+                buf.mul_(mom).add_(g)
+                upd = g.add(buf, alpha=mom) if nesterov else buf
+                ortho = _zeropower_via_newtonschulz5(upd, steps=ns_steps)
+                # Moonlight RMS-matched scaling: keeps update RMS comparable to AdamW across all matrix shapes!
+                rms_scale = 0.2 * math.sqrt(max(p.size(0), p.size(1)))
+                if wd > 0.0:
+                    p.mul_(1.0 - lr * wd)
+                p.add_(ortho, alpha=-lr * rms_scale)
+        return loss
+
+
+class HybridMuonAdamWV12:
+    """Routes 2D hidden matrices to Muon (`~25-35%` faster convergence!) and embeddings/heads/norms to AdamW."""
+
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        lr: float,
+        weight_decay: float,
+        betas: tuple[float, float],
+        use_cuda: bool,
+        use_muon: bool = True,
+        muon_lr_mult: float = 10.0,
+    ):
+        self.use_muon = use_muon
+        muon_params: list[torch.nn.Parameter] = []
+        adam_decay: list[torch.nn.Parameter] = []
+        adam_no_decay: list[torch.nn.Parameter] = []
+
+        for name, p in model.named_parameters():
+            if not p.requires_grad:
+                continue
+            low = name.lower()
+            is_no_decay = (p.ndim < 2 or "norm" in low or "bias" in low or "emb" in low)
+            is_head_or_emb = ("emb" in low or "lm_head" in low or "copy_" in low or "epistemic" in low or "verifier" in low)
+            if use_muon and p.ndim == 2 and (not is_no_decay) and (not is_head_or_emb) and min(p.shape) >= 8:
+                muon_params.append(p)
+            elif is_no_decay:
+                adam_no_decay.append(p)
+            else:
+                adam_decay.append(p)
+
+        self.muon: MuonV12 | None = None
+        if muon_params:
+            self.muon = MuonV12(muon_params, lr=lr * muon_lr_mult, weight_decay=weight_decay)
+
+        adam_groups = []
+        if adam_decay:
+            adam_groups.append({"params": adam_decay, "weight_decay": weight_decay, "base_lr": lr})
+        if adam_no_decay:
+            adam_groups.append({"params": adam_no_decay, "weight_decay": 0.0, "base_lr": lr})
+
+        self.adamw: torch.optim.AdamW | None = None
+        if adam_groups:
+            if use_cuda:
+                try:
+                    self.adamw = torch.optim.AdamW(adam_groups, lr=lr, betas=betas, fused=True)
+                except Exception:
+                    self.adamw = torch.optim.AdamW(adam_groups, lr=lr, betas=betas)
+            else:
+                self.adamw = torch.optim.AdamW(adam_groups, lr=lr, betas=betas)
+
+        self.muon_param_count = sum(p.numel() for p in muon_params)
+        self.adamw_param_count = sum(p.numel() for p in adam_decay) + sum(p.numel() for p in adam_no_decay)
+
+    def zero_grad(self, set_to_none: bool = True) -> None:
+        if self.muon is not None:
+            self.muon.zero_grad(set_to_none=set_to_none)
+        if self.adamw is not None:
+            self.adamw.zero_grad(set_to_none=set_to_none)
+
+    def step(self) -> None:
+        if self.muon is not None:
+            self.muon.step()
+        if self.adamw is not None:
+            self.adamw.step()
+
+    def set_lr_scale(self, scale: float) -> None:
+        if self.muon is not None:
+            for g in self.muon.param_groups:
+                g["lr"] = g["base_lr"] * scale
+        if self.adamw is not None:
+            for g in self.adamw.param_groups:
+                g["lr"] = g["base_lr"] * scale
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "use_muon": self.use_muon,
+            "muon": self.muon.state_dict() if self.muon is not None else None,
+            "adamw": self.adamw.state_dict() if self.adamw is not None else None,
+        }
+
+    def load_state_dict(self, sd: dict[str, Any]) -> None:
+        if self.muon is not None and sd.get("muon") is not None:
+            self.muon.load_state_dict(sd["muon"])
+        if self.adamw is not None and sd.get("adamw") is not None:
+            self.adamw.load_state_dict(sd["adamw"])
+
+
 def _build_adamw(model: torch.nn.Module, lr: float, weight_decay: float, betas: tuple[float, float], use_cuda: bool) -> torch.optim.AdamW:
     decay, no_decay = [], []
     for name, p in model.named_parameters():
@@ -94,8 +236,11 @@ def train_brain_pretrain_v12(
     lr: float = 4.0e-4,
     preset: str = "frontier480m",
     split_prob: float = 0.50,
+    optimizer_name: str = "muon",
+    eval_every: int = 500,
     use_checkpoint: bool = True,
     resume: Path | None = None,
+    cfg_override: BrainConfigV12 | None = None,
     seed: int = 12,
     device: str | None = None,
 ) -> dict[str, Any]:
@@ -110,54 +255,160 @@ def train_brain_pretrain_v12(
     train_mm = np.memmap(data_dir / "pretrain_train.bin", dtype=np.uint16, mode="r")
     anneal_p = data_dir / "pretrain_hq_anneal.bin"
     anneal_mm = np.memmap(anneal_p, dtype=np.uint16, mode="r") if anneal_p.exists() and anneal_p.stat().st_size > seq_len * 4 else None
+    val_p = data_dir / "pretrain_val.bin"
+    val_mm = np.memmap(val_p, dtype=np.uint16, mode="r") if val_p.exists() and val_p.stat().st_size > seq_len * 4 else None
 
-    kw = BRAIN_PRESETS_V12.get(preset, BRAIN_PRESETS_V12["local45m"])
-    cfg = BrainConfigV12(vocab_size=tok.vocab_size, max_seq_len=max(seq_len + 64, 512), use_checkpoint=(use_cuda and use_checkpoint), **kw)
+    if cfg_override is not None:
+        cfg = cfg_override
+    else:
+        kw = BRAIN_PRESETS_V12.get(preset, BRAIN_PRESETS_V12["local45m"])
+        cfg = BrainConfigV12(vocab_size=tok.vocab_size, max_seq_len=max(seq_len + 64, 512), use_checkpoint=(use_cuda and use_checkpoint), **kw)
     model = RelationalBrainV12(cfg).to(dev)
     ema = model.make_ema_encoder().to(dev)
-    opt = _build_adamw(model, lr=lr, weight_decay=0.10, betas=(0.9, 0.95), use_cuda=use_cuda)
+    opt = HybridMuonAdamWV12(model, lr=lr, weight_decay=0.10, betas=(0.9, 0.95), use_cuda=use_cuda, use_muon=(optimizer_name == "muon"))
+
+    start_step = 1
+    curve: list[dict[str, float]] = []
+    best_val_ppl = float("inf")
     if resume and resume.exists():
         ck = torch.load(resume, map_location="cpu", weights_only=False)
         model.load_state_dict(ck["model"])
         if "ema_enc" in ck:
             ema.load_state_dict(ck["ema_enc"])
+        if "opt" in ck and isinstance(ck["opt"], dict) and ck["opt"].get("use_muon") == opt.use_muon:
+            try:
+                opt.load_state_dict(ck["opt"])
+            except Exception as e:
+                print(f"  [WARN] Could not restore optimizer state on resume: {e}", flush=True)
+        if ck.get("stage") == "pretrain_v12_dual" and int(ck.get("step", 0)) < steps:
+            start_step = int(ck["step"]) + 1
+            curve = list(ck.get("curve", []))
+            best_val_ppl = float(ck.get("best_val_ppl", float("inf")))
+            print(f"[Pretrain v12] Resuming from step {start_step}/{steps} (best_val_ppl={best_val_ppl:.2f})", flush=True)
 
-    def _sample_batch(mm: np.memmap) -> torch.Tensor:
+    def _sample_batch(mm: np.memmap, batch_rng: random.Random | None = None) -> torch.Tensor:
+        r = batch_rng or rng
         hi = len(mm) - (seq_len + 2)
-        starts = [rng.randint(0, max(0, hi)) for _ in range(micro_batch)]
+        starts = [r.randint(0, max(0, hi)) for _ in range(micro_batch)]
         batch = np.stack([mm[s : s + seq_len + 1].astype(np.int64) for s in starts], axis=0)
-        return torch.from_numpy(batch).to(dev, non_blocking=True)
+        try:
+            t = torch.from_numpy(batch)
+        except RuntimeError:
+            t = torch.tensor(batch.tolist(), dtype=torch.long)
+        return t.to(dev, non_blocking=True)
+
+    @torch.no_grad()
+    def _eval_val() -> float | None:
+        if val_mm is None:
+            return None
+        model.eval()
+        vrng = random.Random(99912)
+        n_batches = min(8, max(2, len(val_mm) // max(1, micro_batch * seq_len)))
+        tot_lm = 0.0
+        for _ in range(n_batches):
+            xb = _sample_batch(val_mm, batch_rng=vrng)
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_cuda):
+                _, mv = model.forward_pretrain(xb, ema_enc=ema, split_mode=False, compute_erank=False)
+            tot_lm += float(mv["lm"])
+        model.train()
+        return math.exp(min(20.0, tot_lm / max(1, n_batches)))
 
     t0 = time.perf_counter()
-    curve: list[dict[str, float]] = []
     decay_start = int(steps * 0.80)
+    log_every = max(1, min(100, steps))
+    ckpt_every = max(1, min(500, steps))
+    val_cadence = max(1, min(eval_every, steps))
+    toks_per_step = micro_batch * grad_accum * seq_len
     model.train()
-    for step in range(1, steps + 1):
-        cur_lr = _wsd_lr(step, steps, lr)
-        for g in opt.param_groups:
-            g["lr"] = cur_lr
+
+    for step in range(start_step, steps + 1):
+        lr_scale = _wsd_lr(step, steps, 1.0)
+        opt.set_lr_scale(lr_scale)
         in_anneal = (step > decay_start) and (anneal_mm is not None)
         src_mm = anneal_mm if in_anneal else train_mm
         opt.zero_grad(set_to_none=True)
-        lm_acc = 0.0
+        lm_acc, jepa_acc, erank_last = 0.0, 0.0, 0.0
+        want_erank = (step % log_every == 0 or step == steps)
         for ga in range(grad_accum):
             xb = _sample_batch(src_mm)
             use_split = (rng.random() < split_prob)
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_cuda):
-                loss, m = model.forward_pretrain(xb, ema_enc=ema, split_mode=use_split, compute_erank=(ga == 0 and step % 100 == 0))
+                loss, m = model.forward_pretrain(xb, ema_enc=ema, split_mode=use_split, compute_erank=(ga == 0 and want_erank))
                 loss = loss / grad_accum
             loss.backward()
             lm_acc += m["lm"] / grad_accum
+            jepa_acc += m.get("jepa", 0.0) / grad_accum
+            if ga == 0 and "concept_erank" in m:
+                erank_last = float(m["concept_erank"])
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
         RelationalBrainV12.update_ema_encoder(ema, model.encoder, decay=0.996)
 
-        if step % max(1, min(100, steps)) == 0 or step == steps:
-            curve.append(dict(step=step, lm=round(lm_acc, 4), ppl=round(math.exp(min(20.0, lm_acc)), 2), sec=round(time.perf_counter() - t0, 1)))
-        if step % max(1, min(500, steps)) == 0 or step == steps:
-            torch.save(dict(cfg=cfg.to_dict(), model=model.state_dict(), ema_enc=ema.state_dict(), step=step), out_dir / "brain_v12_pretrain.pt")
+        val_ppl: float | None = None
+        if step % val_cadence == 0 or step == steps:
+            val_ppl = _eval_val()
+            if val_ppl is not None and val_ppl < best_val_ppl:
+                best_val_ppl = val_ppl
+                torch.save(
+                    dict(
+                        stage="pretrain_v12_dual",
+                        cfg=cfg.to_dict(),
+                        model=model.state_dict(),
+                        ema_enc=ema.state_dict(),
+                        step=step,
+                        best_val_ppl=round(best_val_ppl, 3),
+                    ),
+                    out_dir / "brain_v12_pretrain_best.pt",
+                )
 
-    rep = dict(stage="pretrain_v12_dual", params=sum(p.numel() for p in model.parameters()), steps=steps, curve=curve)
+        if step % log_every == 0 or step == steps:
+            elapsed = max(0.1, time.perf_counter() - t0)
+            tok_s = ((step - start_step + 1) * toks_per_step) / elapsed
+            rec: dict[str, float] = dict(
+                step=step,
+                lm=round(lm_acc, 4),
+                ppl=round(math.exp(min(20.0, lm_acc)), 2),
+                jepa=round(jepa_acc, 4),
+                erank=round(erank_last, 2),
+                tok_s=round(tok_s, 0),
+                sec=round(elapsed, 1),
+            )
+            if val_ppl is not None:
+                rec["val_ppl"] = round(val_ppl, 2)
+            curve.append(rec)
+            vp_str = f" val_ppl={val_ppl:.2f}" if val_ppl is not None else ""
+            print(
+                f"  [Pretrain v12] step {step}/{steps} ({'ANNEAL' if in_anneal else 'MAIN'}) "
+                f"lm={lm_acc:.4f} ppl={rec['ppl']:.2f}{vp_str} jepa={jepa_acc:.3f} erank={erank_last:.1f} tok/s={tok_s:,.0f}",
+                flush=True,
+            )
+
+        if step % ckpt_every == 0 or step == steps:
+            torch.save(
+                dict(
+                    stage="pretrain_v12_dual",
+                    cfg=cfg.to_dict(),
+                    model=model.state_dict(),
+                    ema_enc=ema.state_dict(),
+                    opt=opt.state_dict(),
+                    step=step,
+                    best_val_ppl=(round(best_val_ppl, 3) if best_val_ppl < float("inf") else None),
+                    curve=curve[-100:],
+                ),
+                out_dir / "brain_v12_pretrain.pt",
+            )
+
+    rep = dict(
+        stage="pretrain_v12_dual",
+        optimizer=optimizer_name,
+        muon_params=opt.muon_param_count,
+        adamw_params=opt.adamw_param_count,
+        params=sum(p.numel() for p in model.parameters()),
+        steps=steps,
+        resumed_from=(start_step - 1 if start_step > 1 else 0),
+        best_val_ppl=(round(best_val_ppl, 3) if best_val_ppl < float("inf") else None),
+        curve=curve,
+    )
     (out_dir / "pretrain_v12_report.json").write_text(json.dumps(rep, indent=2), encoding="utf-8")
     return rep
 
@@ -172,6 +423,8 @@ def train_mathnet_v12(
     batch_size: int = 24,
     lr: float = 3.0e-4,
     math_preset: str = "pro110m",
+    optimizer_name: str = "muon",
+    resume: Path | None = None,
     max_digits: int = 10,
     seed: int = 12,
     device: str | None = None,
@@ -185,15 +438,27 @@ def train_mathnet_v12(
 
     cfg = MathNetV12Config(**MATHNET_PRESETS_V12.get(math_preset, MATHNET_PRESETS_V12["local20m"]))
     model = MathNetV12(cfg).to(dev)
-    opt = _build_adamw(model, lr=lr, weight_decay=0.05, betas=(0.9, 0.98), use_cuda=use_cuda)
-    t0 = time.perf_counter()
+    opt = HybridMuonAdamWV12(model, lr=lr, weight_decay=0.05, betas=(0.9, 0.98), use_cuda=use_cuda, use_muon=(optimizer_name == "muon"))
+
+    start_step = 1
     curve: list[dict[str, float]] = []
+    if resume and resume.exists():
+        ck = torch.load(resume, map_location="cpu", weights_only=False)
+        model.load_state_dict(ck["model"])
+        if "opt" in ck and isinstance(ck["opt"], dict) and ck["opt"].get("use_muon") == opt.use_muon:
+            try:
+                opt.load_state_dict(ck["opt"])
+            except Exception as e:
+                print(f"  [WARN] Could not restore MathNet optimizer state: {e}", flush=True)
+        if ck.get("stage") == "mathnet_v12_sft" and int(ck.get("step", 0)) < steps:
+            start_step = int(ck["step"]) + 1
+            curve = list(ck.get("curve", []))
+
+    t0 = time.perf_counter()
     model.train()
 
-    for step in range(1, steps + 1):
-        cur_lr = _wsd_lr(step, steps, lr)
-        for g in opt.param_groups:
-            g["lr"] = cur_lr
+    for step in range(start_step, steps + 1):
+        opt.set_lr_scale(_wsd_lr(step, steps, 1.0))
         exs = [sample_v12_math_item(rng, max_digits=max_digits) for _ in range(batch_size)]
         x = _pad_seqs([e["seq_ids"] for e in exs], MATH_PAD, dev)
         pfx = torch.tensor([e["pfx_len"] for e in exs], dtype=torch.long, device=dev)
@@ -228,9 +493,9 @@ def train_mathnet_v12(
         if step % max(1, min(100, steps)) == 0 or step == steps:
             curve.append(dict(step=step, ce=round(float(ce.item()), 4), jepa=round(jepa_cos, 3), sec=round(time.perf_counter() - t0, 1)))
         if step % max(1, min(500, steps)) == 0 or step == steps:
-            torch.save(dict(cfg=cfg.to_dict(), model=model.state_dict(), step=step), out_dir / "mathnet_v12.pt")
+            torch.save(dict(stage="mathnet_v12_sft", cfg=cfg.to_dict(), model=model.state_dict(), opt=opt.state_dict(), step=step, curve=curve[-100:]), out_dir / "mathnet_v12.pt")
 
-    rep = dict(stage="mathnet_v12_sft", params=sum(p.numel() for p in model.parameters()), steps=steps, curve=curve)
+    rep = dict(stage="mathnet_v12_sft", optimizer=optimizer_name, params=sum(p.numel() for p in model.parameters()), steps=steps, curve=curve)
     (out_dir / "mathnet_v12_report.json").write_text(json.dumps(rep, indent=2), encoding="utf-8")
     return rep
 
@@ -493,14 +758,16 @@ def main() -> None:
     ap.add_argument("--micro-batch", type=int, default=8)
     ap.add_argument("--grad-accum", type=int, default=4)
     ap.add_argument("--lr", type=float, default=3.0e-4)
+    ap.add_argument("--optimizer", choices=("muon", "adamw"), default="muon")
+    ap.add_argument("--eval-every", type=int, default=500)
     ap.add_argument("--no-checkpoint", action="store_true")
     ap.add_argument("--device", type=str, default=None)
     args = ap.parse_args()
 
     if args.stage == "pretrain":
-        train_brain_pretrain_v12(args.data, args.out, steps=args.steps, seq_len=args.seq_len, micro_batch=args.micro_batch, grad_accum=args.grad_accum, lr=args.lr, preset=args.preset, use_checkpoint=not args.no_checkpoint, resume=args.resume, device=args.device)
+        train_brain_pretrain_v12(args.data, args.out, steps=args.steps, seq_len=args.seq_len, micro_batch=args.micro_batch, grad_accum=args.grad_accum, lr=args.lr, preset=args.preset, optimizer_name=args.optimizer, eval_every=args.eval_every, use_checkpoint=not args.no_checkpoint, resume=args.resume, device=args.device)
     elif args.stage == "math":
-        train_mathnet_v12(args.out, steps=args.steps, batch_size=args.micro_batch, lr=args.lr, math_preset=args.math_preset, device=args.device)
+        train_mathnet_v12(args.out, steps=args.steps, batch_size=args.micro_batch, lr=args.lr, math_preset=args.math_preset, optimizer_name=args.optimizer, resume=args.resume, device=args.device)
     elif args.stage == "sft":
         train_brain_sft_v12(args.data, args.resume or (args.out / "brain_v12_pretrain.pt"), args.out, steps=args.steps, micro_batch=args.micro_batch, grad_accum=args.grad_accum, lr=args.lr, use_checkpoint=not args.no_checkpoint, device=args.device)
     elif args.stage == "joint-callosum":

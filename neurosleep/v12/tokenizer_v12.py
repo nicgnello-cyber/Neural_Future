@@ -35,6 +35,7 @@ PARSE_ID = 16
 END_PARSE_ID = 17
 TURN_ID = 18
 CALLOSUM_ID = 19
+END_THINK_ID = 20
 
 SPECIAL_TOKENS_V12: tuple[str, ...] = (
     "<PAD>",
@@ -57,6 +58,7 @@ SPECIAL_TOKENS_V12: tuple[str, ...] = (
     "</PARSE>",
     "<TURN>",
     "<CALLOSUM>",
+    "</THINK>",
 )
 
 _SPECIAL_TO_ID: dict[str, int] = {tok: i for i, tok in enumerate(SPECIAL_TOKENS_V12)}
