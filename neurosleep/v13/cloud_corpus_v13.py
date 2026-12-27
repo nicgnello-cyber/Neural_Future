@@ -37,7 +37,6 @@ from neurosleep.v12.linguistic_parser_v12 import (
     passes_italian_style_quality_v12,
 )
 from neurosleep.v12.python_code_v12 import (
-    analyze_python_ast_v12,
     passes_python_code_quality_v12,
     strip_license_header_v12,
 )
@@ -46,6 +45,11 @@ from neurosleep.v13.corpus_v13 import (
     build_dpo_pairs_v13,
     build_stratified_sft_v13,
     save_jsonl_v13,
+)
+from neurosleep.v13.structural_parse_v13 import (
+    analyze_knowledge_doc_v13,
+    analyze_math_doc_v13,
+    analyze_python_deep_v13,
 )
 from neurosleep.v13.tokenizer_v13 import END_ID, TokenizerV13
 
@@ -270,24 +274,42 @@ def format_v13_pretrain_batch(
     seed: int = 13,
 ) -> tuple[list[str], list[dict[str, Any]]]:
     """Keep 90-95% of pretraining documents as CLEAN natural Italian/Python prose (NO forced `[Cultura]` prefix!),
-    and attach `<REL> <PARSE>...</PARSE>` on the targeted `parse_ratio` (`5%` train / `10%` Anneal)."""
+    and attach domain-appropriate deterministic `<REL> <PARSE>...</PARSE>` on the targeted `parse_ratio` (`5%`/`10%`):
+      - `Codice`: Python AST v2 (I/O flow + exceptions + structural loop complexity)
+      - `Matematica`: Mathematical structural parse (topics, key formulas, required C.E., logical structure)
+      - `Storia`/`Geografia`/`Fisica`/`Chimica`/`Biologia`/`Filosofia`: 50% Knowledge Entity/Timeline/Quantity Card + 50% Italian grammatical/logical/period analysis
+      - `Grammatica`/`Cultura`: Italian grammatical/logical/period analysis!
+    """
     rng = random.Random(seed)
     out_docs: list[str] = []
     mined_sft: list[dict[str, Any]] = []
+    spacy_nlp = getattr(analyzer, "_nlp", None)
 
     for dom, text in docs_with_domains:
         clean = text.strip()
         if rng.random() < parse_ratio:
             if dom == "Codice":
-                an = analyze_python_ast_v12(clean)
+                an = analyze_python_deep_v13(clean)
                 out_docs.append(f"{clean}\n<REL> <PARSE> {an['riepilogo']} </PARSE>")
                 if rng.random() < 0.12 and len(clean) <= 900:
                     mined_sft.append({
-                        "prompt": f"Analizza la struttura di questo codice Python:\n```python\n{clean}\n```",
+                        "prompt": f"Analizza struttura, flusso input/output e complessità di questo codice Python:\n```python\n{clean}\n```",
                         "response": an["riepilogo"] + ".",
                         "answerable": True,
                         "source": "python_ast_qa",
                     })
+            elif dom == "Matematica":
+                man = analyze_math_doc_v13(clean)
+                if man is not None:
+                    out_docs.append(f"{clean}\n<REL> <PARSE> {man['riepilogo']} </PARSE>")
+                else:
+                    out_docs.append(analyzer.build_paired_parse_document(clean, domain_tag=None))
+            elif dom in ("Storia", "Geografia", "Fisica", "Chimica", "Biologia", "Filosofia") and rng.random() < 0.50:
+                kan = analyze_knowledge_doc_v13(clean, domain=dom, spacy_nlp=spacy_nlp)
+                if kan is not None:
+                    out_docs.append(f"{clean}\n<REL> <PARSE> {kan['riepilogo']} </PARSE>")
+                else:
+                    out_docs.append(analyzer.build_paired_parse_document(clean, domain_tag=None))
             else:
                 paired = analyzer.build_paired_parse_document(clean, domain_tag=None)
                 out_docs.append(paired)

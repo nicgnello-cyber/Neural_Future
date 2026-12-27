@@ -21,6 +21,11 @@ from neurosleep.v13.math_logic_pack_v13 import (
     sample_advanced_tir_math_v13,
 )
 from neurosleep.v13.python_sandbox_v13 import run_python_sandbox_v13, validate_sandbox_ast_v13
+from neurosleep.v13.structural_parse_v13 import (
+    analyze_knowledge_doc_v13,
+    analyze_math_doc_v13,
+    analyze_python_deep_v13,
+)
 from neurosleep.v13.tir_math_v13 import (
     _sample_tir_ce_equations_ineq_sft,
     _sample_tir_multistep_sft,
@@ -295,3 +300,58 @@ def test_math_logic_expansion_pack_v13() -> None:
     joined_resp = " ".join(r["response"] for r in logic_texts)
     for marker in ("Modus Tollens", "De Morgan", "Furfante", "disuguaglianza triangolare", "induzione", "irrazionale"):
         assert marker.lower() in joined_resp.lower(), f"Missing logic/proof coverage marker: {marker}"
+
+
+def test_domain_specific_structural_parse_v13() -> None:
+    """Verify deterministic `<PARSE>` equivalents across Python AST v2, Mathematics & History/Geo/Science/Philosophy!"""
+    # 1. Python AST v2: nested loops -> O(n^2) + I/O flow + raised exception!
+    py_nested = (
+        "def coppie_somma(xs, target):\n"
+        "    if not xs:\n"
+        "        raise ValueError('vuota')\n"
+        "    res = []\n"
+        "    for i in range(len(xs)):\n"
+        "        for j in range(i + 1, len(xs)):\n"
+        "            if xs[i] + xs[j] == target:\n"
+        "                res.append((xs[i], xs[j]))\n"
+        "    return res\n"
+    )
+    py_an = analyze_python_deep_v13(py_nested)
+    assert "O(n^2)" in py_an["complessita"]
+    assert "ValueError" in py_an["flusso"] and "return" in py_an["flusso"]
+
+    # 2. Math Structural `<PARSE>`: detects equation + C.E. (denominator & sqrt & log) + Hypothesis->Conclusion!
+    math_doc = (
+        "Supponiamo di dover risolvere l'equazione fratta con logaritmo ln(x - 2) / (x - 5) = sqrt(x + 1). "
+        "Imponiamo prima le condizioni di esistenza e quindi troviamo la soluzione reale."
+    )
+    m_an = analyze_math_doc_v13(math_doc)
+    assert m_an is not None
+    assert "equazione" in m_an["tipo"] and "logaritmo" in m_an["tipo"]
+    assert "denominatore != 0" in m_an["ce"] and "radicando >= 0" in m_an["ce"] and "argomento log > 0" in m_an["ce"]
+    assert "Ipotesi" in m_an["struttura"]
+
+    # 3. Knowledge Structural `<PARSE>`: History timeline, Geography spatial links, Chemistry units & Philosophy!
+    h_an = analyze_knowledge_doc_v13(
+        "Dopo la Rivoluzione Francese del 1789, il Risorgimento portò all'Unità d'Italia nel 1861 con Camillo Cavour e Giuseppe Garibaldi, perché il Regno di Sardegna guidò il processo.",
+        domain="Storia",
+    )
+    assert h_an is not None and "1789 -> 1861" in h_an["riepilogo"]
+
+    g_an = analyze_knowledge_doc_v13(
+        "L'Italia si trova a sud dell'Austria e a nord della Libia, confina con Francia e Svizzera e la sua capitale è Roma.",
+        domain="Geografia",
+    )
+    assert g_an is not None and "Relazioni spaziali:" in g_an["riepilogo"]
+
+    c_an = analyze_knowledge_doc_v13(
+        "La combustione del metano CH4 con ossigeno O2 produce CO2 e H2O liberando energia in joule e variando il pH della soluzione in mol.",
+        domain="Chimica",
+    )
+    assert c_an is not None and "CH4" in c_an["riepilogo"] and "pH" in c_an["riepilogo"]
+
+    p_an = analyze_knowledge_doc_v13(
+        "Immanuel Kant supera razionalismo ed empirismo sviluppando l'etica fondata sull'imperativo categorico e la sua epistemologia critica.",
+        domain="Filosofia",
+    )
+    assert p_an is not None and "etica" in p_an["riepilogo"] and "epistemologia" in p_an["riepilogo"]
