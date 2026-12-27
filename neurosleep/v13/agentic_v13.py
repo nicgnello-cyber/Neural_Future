@@ -49,6 +49,8 @@ class SolveResultV13:
     abstained: bool
     tool_calls: list[PythonToolTraceV13] = field(default_factory=list)
     thought: str = ""
+    uncertain: bool = False
+    self_checked: bool = False
 
 
 def strip_think_spans_v13(raw_text: str) -> tuple[str, str]:
@@ -83,6 +85,9 @@ class AgenticSolverV13:
         temperature: float = 0.0,
         repetition_penalty: float = 1.08,
         epistemic_abstain_threshold: float = 0.35,
+        self_doubt_threshold: float = 0.58,
+        enable_self_doubt_recheck: bool = False,
+        _in_recheck: bool = False,
     ) -> SolveResultV13:
         clean_user = user_text.strip()
         if not clean_user:
@@ -150,7 +155,31 @@ class AgenticSolverV13:
             thought_txt, _ = strip_think_spans_v13(all_raw)
             _, stripped_turn = strip_think_spans_v13(decoded_full)
             clean_ans = self.tok.decode(self.tok.encode(stripped_turn, add_bos=False, add_end=False), skip_special=True).strip()
-            return SolveResultV13(clean_ans, all_raw, last_ep, abstained, tool_traces, thought=thought_txt)
+            has_verified_py = any(tc.ok for tc in tool_traces)
+            is_uncertain = (not has_verified_py) and (epistemic_abstain_threshold <= last_ep < self_doubt_threshold)
+            if is_uncertain and enable_self_doubt_recheck and (not _in_recheck) and clean_ans:
+                # Active inference-time Self-Doubt pass: challenge our own draft before showing it!
+                recheck_hist = list(history or []) + [(clean_user, clean_ans)]
+                recheck_q = (
+                    "Ricontrolla criticamente la tua risposta precedente: ci sono errori, C.E. mancanti o dati incerti? "
+                    "Se era corretta confermala brevemente; se c'è un errore o non sei sicuro correggi o dillo onestamente."
+                )
+                rev = self.solve(
+                    recheck_q,
+                    history=recheck_hist,
+                    max_tool_calls=max(1, max_tool_calls - len(tool_traces)),
+                    max_new_per_turn=max_new_per_turn,
+                    temperature=temperature,
+                    repetition_penalty=repetition_penalty,
+                    epistemic_abstain_threshold=epistemic_abstain_threshold,
+                    self_doubt_threshold=self_doubt_threshold,
+                    enable_self_doubt_recheck=False,
+                    _in_recheck=True,
+                )
+                rev.self_checked = True
+                rev.uncertain = is_uncertain and (not any(tc.ok for tc in rev.tool_calls))
+                return rev
+            return SolveResultV13(clean_ans, all_raw, last_ep, abstained, tool_traces, thought=thought_txt, uncertain=is_uncertain, self_checked=_in_recheck)
 
         all_raw = " ".join(raw_parts)
         thought_txt, stripped_all = strip_think_spans_v13(all_raw)

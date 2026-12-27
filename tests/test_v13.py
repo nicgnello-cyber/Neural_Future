@@ -14,11 +14,14 @@ from neurosleep.v13.corpus_v13 import (
     build_stratified_sft_v13,
     save_jsonl_v13,
 )
+from neurosleep.v13.eval_v13 import run_eval_v13
 from neurosleep.v13.llm_v13 import LLM_PRESETS_V13, LLMConfigV13, NeuroSleepLLMv13
 from neurosleep.v13.math_logic_pack_v13 import (
     build_curated_advanced_math_logic_docs_v13,
     sample_advanced_logic_and_proofs_v13,
     sample_advanced_tir_math_v13,
+    sample_multiturn_math_python_sft_v13,
+    sample_self_doubt_sft_v13,
 )
 from neurosleep.v13.python_sandbox_v13 import run_python_sandbox_v13, validate_sandbox_ast_v13
 from neurosleep.v13.structural_parse_v13 import (
@@ -217,35 +220,40 @@ def test_full_3_stage_v13_pipeline_muon_resume_and_offline_corpus(tmp_path) -> N
     tok = TokenizerV13.load(data_dir / "tokenizer_v13.json")
     tiny_cfg = LLMConfigV13(vocab_size=tok.vocab_size, width=64, n_layers=2, n_heads=4, n_kv_heads=2, ffn_dim=128, max_seq_len=256)
 
-    # Stage 1: Muon Pretrain (steps 1..2 -> resume -> steps 3..4 + val_ppl + best.pt!)
+    # Stage 1: Muon Pretrain with fast_causal (steps 1..2 -> resume -> steps 3..4 + val_ppl + best.pt!)
     r1 = train_pretrain_v13(
         data_dir, out_dir, steps=2, seq_len=32, micro_batch=2, grad_accum=1,
-        lr=3e-4, optimizer_name="muon", eval_every=2, cfg_override=tiny_cfg, device="cpu",
+        lr=3e-4, optimizer_name="muon", eval_every=2, fast_causal=True, cfg_override=tiny_cfg, device="cpu",
     )
-    assert r1["optimizer"] == "muon" and r1["muon_params"] > 0 and r1["best_val_ppl"] is not None
+    assert r1["optimizer"] == "muon" and r1["fast_causal"] is True and r1["muon_params"] > 0 and r1["best_val_ppl"] is not None
     assert (out_dir / "llm_v13_pretrain_best.pt").exists()
     r2 = train_pretrain_v13(
         data_dir, out_dir, steps=4, seq_len=32, micro_batch=2, grad_accum=1,
-        lr=3e-4, optimizer_name="muon", eval_every=2, cfg_override=tiny_cfg,
+        lr=3e-4, optimizer_name="muon", eval_every=2, fast_causal=True, cfg_override=tiny_cfg,
         resume=out_dir / "llm_v13_pretrain.pt", device="cpu",
     )
     assert r2["resumed_from"] == 2 and r2["steps"] == 4
 
-    # Stage 2: SFT (with Coconut latent step n_latent=1!)
-    rs = train_sft_v13(data_dir, out_dir / "llm_v13_pretrain.pt", out_dir, steps=2, micro_batch=2, grad_accum=1, lr=3e-4, n_latent=1, device="cpu")
-    assert rs["steps"] == 2 and (out_dir / "llm_v13_sft.pt").exists()
+    # Stage 2: SFT (with Coconut latent step n_latent=1 + val_lm + sft_best.pt + true SFT resume!)
+    rs1 = train_sft_v13(data_dir, out_dir / "llm_v13_pretrain.pt", out_dir, steps=2, micro_batch=2, grad_accum=1, lr=3e-4, n_latent=1, eval_every=2, device="cpu")
+    assert rs1["steps"] == 2 and rs1["best_val_lm"] is not None and (out_dir / "llm_v13_sft_best.pt").exists()
+    rs2 = train_sft_v13(data_dir, out_dir / "llm_v13_sft.pt", out_dir, steps=3, micro_batch=2, grad_accum=1, lr=3e-4, n_latent=1, eval_every=2, device="cpu")
+    assert rs2["resumed_from"] == 2 and rs2["steps"] == 3
 
     # Stage 3: Short DPO
-    rd = train_dpo_v13(data_dir, out_dir / "llm_v13_sft.pt", out_dir, steps=2, micro_batch=2, grad_accum=1, lr=5e-5, device="cpu")
+    rd = train_dpo_v13(data_dir, out_dir / "llm_v13_sft_best.pt", out_dir, steps=2, micro_batch=2, grad_accum=1, lr=5e-5, device="cpu")
     assert rd["steps"] == 2 and (out_dir / "llm_v13_dpo.pt").exists()
 
-    # Live AgenticSolverV13 smoke
+    # Stage 4: Permanent Eval Gate (`eval_v13.py`) + Active Self-Doubt Recheck smoke!
+    ev = run_eval_v13(data_dir, out_dir / "llm_v13_dpo.pt", out_path=out_dir / "eval_v13.json", max_new=8, device="cpu")
+    assert (out_dir / "eval_v13.json").exists() and 0.0 <= ev["epistemic_auroc"] <= 1.0
+
     ck = torch.load(out_dir / "llm_v13_dpo.pt", map_location="cpu", weights_only=False)
     model = NeuroSleepLLMv13(LLMConfigV13(**ck["cfg"])).eval()
     model.load_state_dict(ck["model"])
     solver = AgenticSolverV13(model, tok, device="cpu", n_latent=1)
-    res = solver.solve("Quanto fa 774*978?", max_new_per_turn=10)
-    assert isinstance(res.answer, str)
+    res = solver.solve("Quanto fa 774*978?", max_new_per_turn=10, enable_self_doubt_recheck=True)
+    assert isinstance(res.answer, str) and isinstance(res.uncertain, bool)
 
 
 def test_frontier720m_v13_fits_rtx3050_4gb_bf16() -> None:
@@ -355,3 +363,24 @@ def test_domain_specific_structural_parse_v13() -> None:
         domain="Filosofia",
     )
     assert p_an is not None and "etica" in p_an["riepilogo"] and "epistemologia" in p_an["riepilogo"]
+
+
+def test_self_doubting_and_multiturn_math_python_v13() -> None:
+    """Verify calibrated Self-Doubting (internal traps, honest uncertainty, balanced pushback) & 2-turn Math/Python follow-ups!"""
+    rng = random.Random(77)
+    doubt_rows = [sample_self_doubt_sft_v13(rng) for _ in range(50)]
+    assert all(r["source"] == "self_doubt" and "<THINK>" in r["response"] for r in doubt_rows)
+    assert any(not r["answerable"] and "<ABSTAIN>" in r["response"] for r in doubt_rows), "Missing calibrated uncertainty!"
+    assert any("<TURN>" in r["prompt"] and "Hai ragione" in r["response"] for r in doubt_rows), "Missing pushback self-correction!"
+    assert any("<TURN>" in r["prompt"] and "confermo" in r["response"] for r in doubt_rows), "Missing anti-sycophancy confirmation!"
+    for r in doubt_rows:
+        m_py = re.search(r"<PYTHON>\s*(.*?)\s*</PYTHON>", r["response"], re.S)
+        m_obs = re.search(r"<OBS>\s*(.*?)\s*</OBS>", r["response"], re.S)
+        if m_py and m_obs:
+            sb = run_python_sandbox_v13(m_py.group(1))
+            assert sb.ok and sb.output == m_obs.group(1).strip()
+
+    mt_rows = [sample_multiturn_math_python_sft_v13(rng) for _ in range(30)]
+    assert all(r["source"] == "multiturn_math_py" and "<TURN>" in r["prompt"] for r in mt_rows)
+    assert any("def " in r["response"] and "if not xs" in r["response"] for r in mt_rows)
+    assert any("<PYTHON>" in r["response"] for r in mt_rows)

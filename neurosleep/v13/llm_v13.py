@@ -247,11 +247,11 @@ class NeuroSleepLLMv13(nn.Module):
         w_dtype = self.epistemic_head[0].weight.dtype
         return self.epistemic_head(h_last.to(w_dtype)).squeeze(-1).float()
 
-    def forward_pretrain(self, x_seq: torch.Tensor) -> tuple[torch.Tensor, dict[str, float]]:
-        """Packed causal LM pretraining with strict `<END>` document-boundary isolation."""
+    def forward_pretrain(self, x_seq: torch.Tensor, fast_causal: bool = False) -> tuple[torch.Tensor, dict[str, float]]:
+        """Packed causal LM pretraining (`fast_causal=True` hits pure FlashAttention-2 `is_causal=True` kernel!)."""
         inp = x_seq[:, :-1]
         tgt = x_seq[:, 1:]
-        mask = self._build_doc_causal_mask(inp)
+        mask = None if fast_causal else self._build_doc_causal_mask(inp)
         h, _ = self.forward_hidden(input_ids=inp, attn_mask=mask)
         logits = self.lm_head(h)
         loss = F.cross_entropy(logits.float().reshape(-1, logits.size(-1)), tgt.reshape(-1), ignore_index=PAD_ID)

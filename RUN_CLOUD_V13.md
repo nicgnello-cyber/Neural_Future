@@ -41,27 +41,30 @@ PIP_BREAK_SYSTEM_PACKAGES=1 pip install -q tokenizers==0.21.4 sympy
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export TOKENIZERS_PARALLELISM=true
 
-# 1. Pretrain Causal LLM (~730M, seq-len 2048, 262.144 tok/step, Muon+AdamW, val_ppl ogni 500 step, vero --resume!)
-#    --steps 50000 = 13,11B token (epoca piena 9 pilastri!) | --steps 27000 = ~7,1B token (budget ~$40-55!)
+# 1. Pretrain Causal LLM (~732,9M, seq-len 2048, 262.144 tok/step, Muon+AdamW, --compile + --fast-causal FlashAttention-2!)
+#    --steps 50000 = 13,11B token (epoca piena 9 pilastri!) | --steps 27000 = ~7,1B token (budget ~$35-50 con --compile!)
 python3 -u -m neurosleep.v13.train_v13 \
-  --stage pretrain --preset frontier720m --optimizer muon --eval-every 500 \
+  --stage pretrain --preset frontier720m --optimizer muon --eval-every 500 --fast-causal --compile \
   --data /workspace/data_v13 --out /workspace/runs/v13 \
   --steps 50000 --seq-len 2048 --micro-batch 16 --grad-accum 8 --lr 3.0e-4 --no-checkpoint
 
-# 2. Stratified SFT (400k: 22% TIR Python/SymPy + 10% Prove Concettuali + 13% Coding Python + 55% Italiano/Logica/RAG!)
-#    (Opzionale: aggiungi --n-latent 2 per attivare i passi latenti continui stile Coconut di Meta!)
+# 2. Stratified SFT (400k: TIR + C.E. + Self-Doubt + Multi-Turn Math/Python + Prove + Logica + RAG + val_loss + sft_best.pt!)
 python3 -u -m neurosleep.v13.train_v13 \
-  --stage sft --preset frontier720m \
+  --stage sft --preset frontier720m --eval-every 500 --compile \
   --data /workspace/data_v13 --out /workspace/runs/v13 \
   --resume /workspace/runs/v13/llm_v13_pretrain.pt \
   --steps 8000 --micro-batch 8 --grad-accum 4 --lr 1.0e-4 --no-checkpoint
 
-# 3. Short Python-Tool Protected DPO (300 step, >= 50% coppie <PYTHON>!)
+# 3. Short Python-Tool & Self-Doubt Protected DPO (300 step, >= 50% coppie <PYTHON>!)
 python3 -u -m neurosleep.v13.train_v13 \
   --stage dpo --preset frontier720m \
   --data /workspace/data_v13 --out /workspace/runs/v13 \
-  --resume /workspace/runs/v13/llm_v13_sft.pt \
+  --resume /workspace/runs/v13/llm_v13_sft_best.pt \
   --steps 300 --micro-batch 4 --grad-accum 4 --lr 3.0e-5
+
+# 4. Confronto Permanente SFT vs DPO (scegli sempre il checkpoint migliore!)
+python3 -u -m neurosleep.v13.eval_v13 --data /workspace/data_v13 --ckpt /workspace/runs/v13/llm_v13_sft_best.pt --out /workspace/runs/v13/eval_sft.json
+python3 -u -m neurosleep.v13.eval_v13 --data /workspace/data_v13 --ckpt /workspace/runs/v13/llm_v13_dpo.pt --out /workspace/runs/v13/eval_dpo.json
 ```
 
 ---

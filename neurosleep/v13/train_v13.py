@@ -44,6 +44,20 @@ def _pad_2d(seqs: list[list[int]], pad_val: int, dev: torch.device) -> torch.Ten
     return out.to(dev)
 
 
+def _unwrap_model(m: torch.nn.Module) -> torch.nn.Module:
+    return getattr(m, "_orig_mod", m)
+
+
+def _maybe_compile(model: torch.nn.Module, enable_compile: bool, use_cuda: bool) -> torch.nn.Module:
+    if enable_compile and use_cuda and hasattr(torch, "compile"):
+        try:
+            print("  [v13] Enabling torch.compile() for +20-30% CUDA throughput...", flush=True)
+            return torch.compile(model)
+        except Exception as e:
+            print(f"  [WARN] torch.compile skipped: {e}", flush=True)
+    return model
+
+
 # ---------------------------------------------------------------------------
 # Stage 13.1: Causal Pretrain (FlashAttention/SDPA + Document Isolation + Muon + Val PPL + True Resume)
 # ---------------------------------------------------------------------------
@@ -59,6 +73,8 @@ def train_pretrain_v13(
     preset: str = "frontier720m",
     optimizer_name: str = "muon",
     eval_every: int = 500,
+    fast_causal: bool = False,
+    compile_model: bool = False,
     use_checkpoint: bool = False,
     resume: Path | None = None,
     cfg_override: LLMConfigV13 | None = None,
@@ -86,15 +102,15 @@ def train_pretrain_v13(
         cfg = LLMConfigV13(vocab_size=tok.vocab_size, use_checkpoint=(use_cuda and use_checkpoint), **kw)
         cfg.max_seq_len = max(cfg.max_seq_len, seq_len + 64)
 
-    model = NeuroSleepLLMv13(cfg).to(dev)
-    opt = HybridMuonAdamWV12(model, lr=lr, weight_decay=0.10, betas=(0.9, 0.95), use_cuda=use_cuda, use_muon=(optimizer_name == "muon"))
+    raw_model = NeuroSleepLLMv13(cfg).to(dev)
+    opt = HybridMuonAdamWV12(raw_model, lr=lr, weight_decay=0.10, betas=(0.9, 0.95), use_cuda=use_cuda, use_muon=(optimizer_name == "muon"))
 
     start_step = 1
     curve: list[dict[str, float]] = []
     best_val_ppl = float("inf")
     if resume and resume.exists():
         ck = torch.load(resume, map_location="cpu", weights_only=False)
-        model.load_state_dict(ck["model"])
+        raw_model.load_state_dict(ck["model"])
         if "opt" in ck and isinstance(ck["opt"], dict) and ck["opt"].get("use_muon") == opt.use_muon:
             try:
                 opt.load_state_dict(ck["opt"])
@@ -105,6 +121,8 @@ def train_pretrain_v13(
             curve = list(ck.get("curve", []))
             best_val_ppl = float(ck.get("best_val_ppl", float("inf")))
             print(f"[Pretrain v13] Resuming from step {start_step}/{steps} (best_val_ppl={best_val_ppl:.2f})", flush=True)
+
+    model = _maybe_compile(raw_model, compile_model, use_cuda)
 
     def _sample_batch(mm: np.memmap, batch_rng: random.Random | None = None) -> torch.Tensor:
         r = batch_rng or rng
@@ -124,7 +142,7 @@ def train_pretrain_v13(
         for _ in range(n_batches):
             xb = _sample_batch(val_mm, batch_rng=vrng)
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_cuda):
-                _, mv = model.forward_pretrain(xb)
+                _, mv = model.forward_pretrain(xb, fast_causal=fast_causal)
             tot += float(mv["lm"])
         model.train()
         return math.exp(min(20.0, tot / max(1, n_batches)))
@@ -146,10 +164,10 @@ def train_pretrain_v13(
         for _ in range(grad_accum):
             xb = _sample_batch(src_mm)
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_cuda):
-                loss, m = model.forward_pretrain(xb)
+                loss, m = model.forward_pretrain(xb, fast_causal=fast_causal)
                 (loss / grad_accum).backward()
             lm_acc += m["lm"] / grad_accum
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
         opt.step()
 
         val_ppl: float | None = None
@@ -158,7 +176,7 @@ def train_pretrain_v13(
             if val_ppl is not None and val_ppl < best_val_ppl:
                 best_val_ppl = val_ppl
                 torch.save(
-                    dict(stage="pretrain_v13", cfg=cfg.to_dict(), model=model.state_dict(), step=step, best_val_ppl=round(best_val_ppl, 3)),
+                    dict(stage="pretrain_v13", cfg=cfg.to_dict(), model=_unwrap_model(model).state_dict(), step=step, best_val_ppl=round(best_val_ppl, 3)),
                     out_dir / "llm_v13_pretrain_best.pt",
                 )
 
@@ -184,7 +202,7 @@ def train_pretrain_v13(
                 dict(
                     stage="pretrain_v13",
                     cfg=cfg.to_dict(),
-                    model=model.state_dict(),
+                    model=_unwrap_model(model).state_dict(),
                     opt=opt.state_dict(),
                     step=step,
                     best_val_ppl=(round(best_val_ppl, 3) if best_val_ppl < float("inf") else None),
@@ -196,9 +214,10 @@ def train_pretrain_v13(
     rep = dict(
         stage="pretrain_v13",
         optimizer=optimizer_name,
+        fast_causal=fast_causal,
         muon_params=opt.muon_param_count,
         adamw_params=opt.adamw_param_count,
-        params=sum(p.numel() for p in model.parameters()),
+        params=sum(p.numel() for p in raw_model.parameters()),
         steps=steps,
         resumed_from=(start_step - 1 if start_step > 1 else 0),
         best_val_ppl=(round(best_val_ppl, 3) if best_val_ppl < float("inf") else None),
@@ -221,6 +240,8 @@ def train_sft_v13(
     grad_accum: int = 4,
     lr: float = 1.0e-4,
     n_latent: int = 0,
+    eval_every: int = 500,
+    compile_model: bool = False,
     use_checkpoint: bool = False,
     seed: int = 13,
     device: str | None = None,
@@ -235,16 +256,69 @@ def train_sft_v13(
     ck = torch.load(pretrain_ckpt, map_location="cpu", weights_only=False)
     cfg = LLMConfigV13(**ck["cfg"])
     cfg.use_checkpoint = use_cuda and use_checkpoint
-    model = NeuroSleepLLMv13(cfg).to(dev)
-    model.load_state_dict(ck["model"])
+    raw_model = NeuroSleepLLMv13(cfg).to(dev)
+    raw_model.load_state_dict(ck["model"])
 
     rows = [json.loads(l) for l in open(data_dir / "sft_train_v13.jsonl", encoding="utf-8") if l.strip()]
-    opt = _build_adamw(model, lr=lr, weight_decay=0.05, betas=(0.9, 0.98), use_cuda=use_cuda)
-    t0 = time.perf_counter()
+    val_file = data_dir / "sft_test_v13.jsonl"
+    val_rows = [json.loads(l) for l in open(val_file, encoding="utf-8") if l.strip()] if val_file.exists() else []
+
+    opt = _build_adamw(raw_model, lr=lr, weight_decay=0.05, betas=(0.9, 0.98), use_cuda=use_cuda)
+    start_step = 1
     curve: list[dict[str, float]] = []
+    best_val_lm = float("inf")
+    if ck.get("stage") == "sft_v13" and int(ck.get("step", 0)) < steps:
+        start_step = int(ck["step"]) + 1
+        if "opt" in ck:
+            try:
+                opt.load_state_dict(ck["opt"])
+            except Exception:
+                pass
+        best_val_lm = float(ck.get("best_val_lm") or float("inf"))
+        curve = list(ck.get("curve", []))
+        print(f"[SFT v13] Resuming from step {start_step}/{steps} (best_val_lm={best_val_lm:.4f})", flush=True)
+
+    model = _maybe_compile(raw_model, compile_model, use_cuda)
+
+    def _collate(batch: list[dict[str, Any]]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        p_raw = tok.encode_batch([f"<USER> {r['prompt']} <ASSISTANT>" for r in batch])
+        r_raw = tok.encode_batch([r["response"] for r in batch])
+        seqs, masks, p_last = [], [], []
+        for p_ids, r_ids in zip(p_raw, r_raw):
+            p_clean = ([BOS_ID] + p_ids)[:1024]
+            r_clean = (r_ids + [END_ID])[:512]
+            seqs.append(p_clean + r_clean)
+            masks.append([0] * len(p_clean) + [1] * len(r_clean))
+            p_last.append(len(p_clean) - 1)
+        return (
+            _pad_2d(seqs, PAD_ID, dev),
+            _pad_2d(masks, 0, dev),
+            torch.tensor(p_last, dtype=torch.long, device=dev),
+            torch.tensor([1.0 if r.get("answerable", True) else 0.0 for r in batch], device=dev),
+        )
+
+    @torch.no_grad()
+    def _eval_sft_val() -> float | None:
+        if not val_rows:
+            return None
+        model.eval()
+        vrng = random.Random(77713)
+        n_b = min(8, max(1, len(val_rows) // max(1, micro_batch)))
+        tot = 0.0
+        for _ in range(n_b):
+            vb = [val_rows[vrng.randrange(len(val_rows))] for _ in range(micro_batch)]
+            ft, mt, pt, et = _collate(vb)
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_cuda):
+                _, mv = model.forward_sft(ft, mt, pt, epistemic_targets=et, n_latent=n_latent)
+            tot += float(mv["sft_lm"])
+        model.train()
+        return tot / max(1, n_b)
+
+    t0 = time.perf_counter()
+    val_cadence = max(1, min(eval_every, steps))
     model.train()
 
-    for step in range(1, steps + 1):
+    for step in range(start_step, steps + 1):
         cur_lr = _wsd_lr(step, steps, lr)
         for g in opt.param_groups:
             g["lr"] = cur_lr
@@ -253,39 +327,56 @@ def train_sft_v13(
 
         for _ in range(grad_accum):
             batch = [rows[rng.randrange(len(rows))] for _ in range(micro_batch)]
-            p_raw = tok.encode_batch([f"<USER> {r['prompt']} <ASSISTANT>" for r in batch])
-            r_raw = tok.encode_batch([r["response"] for r in batch])
-            seqs: list[list[int]] = []
-            masks: list[list[int]] = []
-            p_last: list[int] = []
-            for p_ids, r_ids in zip(p_raw, r_raw):
-                p_clean = ([BOS_ID] + p_ids)[:1024]
-                r_clean = (r_ids + [END_ID])[:512]
-                seqs.append(p_clean + r_clean)
-                masks.append([0] * len(p_clean) + [1] * len(r_clean))
-                p_last.append(len(p_clean) - 1)
-            full_t = _pad_2d(seqs, PAD_ID, dev)
-            mask_t = _pad_2d(masks, 0, dev)
-            plast_t = torch.tensor(p_last, dtype=torch.long, device=dev)
-            ep_tgts = torch.tensor([1.0 if r.get("answerable", True) else 0.0 for r in batch], device=dev)
-
+            full_t, mask_t, plast_t, ep_tgts = _collate(batch)
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_cuda):
                 loss, m = model.forward_sft(full_t, mask_t, plast_t, epistemic_targets=ep_tgts, n_latent=n_latent)
                 (loss / grad_accum).backward()
             lm_acc += m["sft_lm"] / grad_accum
             ep_acc += m.get("ep_acc", 0.0) / grad_accum
 
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
         opt.step()
 
-        if step % max(1, min(100, steps)) == 0 or step == steps:
-            rec = dict(step=step, sft_lm=round(lm_acc, 4), ep_acc=round(ep_acc, 3), sec=round(time.perf_counter() - t0, 1))
-            curve.append(rec)
-            print(f"  [SFT v13] step {step}/{steps} sft_lm={lm_acc:.4f} ep_acc={ep_acc:.3f}", flush=True)
-        if step % max(1, min(500, steps)) == 0 or step == steps:
-            torch.save(dict(stage="sft_v13", cfg=cfg.to_dict(), model=model.state_dict(), step=step, n_latent=n_latent), out_dir / "llm_v13_sft.pt")
+        sft_val: float | None = None
+        if step % val_cadence == 0 or step == steps:
+            sft_val = _eval_sft_val()
+            if sft_val is not None and sft_val < best_val_lm:
+                best_val_lm = sft_val
+                torch.save(
+                    dict(stage="sft_v13", cfg=cfg.to_dict(), model=_unwrap_model(model).state_dict(), step=step, n_latent=n_latent, best_val_lm=round(best_val_lm, 4)),
+                    out_dir / "llm_v13_sft_best.pt",
+                )
 
-    rep = dict(stage="sft_v13", steps=steps, n_latent=n_latent, curve=curve)
+        if step % max(1, min(100, steps)) == 0 or step == steps:
+            rec: dict[str, float] = dict(step=step, sft_lm=round(lm_acc, 4), ep_acc=round(ep_acc, 3), sec=round(time.perf_counter() - t0, 1))
+            if sft_val is not None:
+                rec["val_lm"] = round(sft_val, 4)
+            curve.append(rec)
+            vs = f" val_lm={sft_val:.4f}" if sft_val is not None else ""
+            print(f"  [SFT v13] step {step}/{steps} sft_lm={lm_acc:.4f}{vs} ep_acc={ep_acc:.3f}", flush=True)
+        if step % max(1, min(500, steps)) == 0 or step == steps:
+            torch.save(
+                dict(
+                    stage="sft_v13",
+                    cfg=cfg.to_dict(),
+                    model=_unwrap_model(model).state_dict(),
+                    opt=opt.state_dict(),
+                    step=step,
+                    n_latent=n_latent,
+                    best_val_lm=(round(best_val_lm, 4) if best_val_lm < float("inf") else None),
+                    curve=curve[-100:],
+                ),
+                out_dir / "llm_v13_sft.pt",
+            )
+
+    rep = dict(
+        stage="sft_v13",
+        steps=steps,
+        resumed_from=(start_step - 1 if start_step > 1 else 0),
+        n_latent=n_latent,
+        best_val_lm=(round(best_val_lm, 4) if best_val_lm < float("inf") else None),
+        curve=curve,
+    )
     (out_dir / "sft_v13_report.json").write_text(json.dumps(rep, indent=2), encoding="utf-8")
     return rep
 
@@ -384,14 +475,16 @@ def main() -> None:
     ap.add_argument("--optimizer", choices=("muon", "adamw"), default="muon")
     ap.add_argument("--eval-every", type=int, default=500)
     ap.add_argument("--n-latent", type=int, default=0)
+    ap.add_argument("--fast-causal", action="store_true")
+    ap.add_argument("--compile", action="store_true")
     ap.add_argument("--no-checkpoint", action="store_true")
     ap.add_argument("--device", type=str, default=None)
     args = ap.parse_args()
 
     if args.stage == "pretrain":
-        train_pretrain_v13(args.data, args.out, steps=args.steps, seq_len=args.seq_len, micro_batch=args.micro_batch, grad_accum=args.grad_accum, lr=args.lr, preset=args.preset, optimizer_name=args.optimizer, eval_every=args.eval_every, use_checkpoint=not args.no_checkpoint, resume=args.resume, device=args.device)
+        train_pretrain_v13(args.data, args.out, steps=args.steps, seq_len=args.seq_len, micro_batch=args.micro_batch, grad_accum=args.grad_accum, lr=args.lr, preset=args.preset, optimizer_name=args.optimizer, eval_every=args.eval_every, fast_causal=args.fast_causal, compile_model=args.compile, use_checkpoint=not args.no_checkpoint, resume=args.resume, device=args.device)
     elif args.stage == "sft":
-        train_sft_v13(args.data, args.resume or (args.out / "llm_v13_pretrain.pt"), args.out, steps=args.steps, micro_batch=args.micro_batch, grad_accum=args.grad_accum, lr=args.lr, n_latent=args.n_latent, use_checkpoint=not args.no_checkpoint, device=args.device)
+        train_sft_v13(args.data, args.resume or (args.out / "llm_v13_pretrain.pt"), args.out, steps=args.steps, micro_batch=args.micro_batch, grad_accum=args.grad_accum, lr=args.lr, n_latent=args.n_latent, eval_every=args.eval_every, compile_model=args.compile, use_checkpoint=not args.no_checkpoint, device=args.device)
     else:
         train_dpo_v13(args.data, args.resume or (args.out / "llm_v13_sft.pt"), args.out, steps=args.steps, micro_batch=args.micro_batch, grad_accum=args.grad_accum, lr=args.lr, device=args.device)
 

@@ -456,3 +456,163 @@ def sample_advanced_logic_and_proofs_v13(rng: random.Random) -> dict[str, Any]:
             f"I dati sono **insufficienti** per determinare un unico valore di x: conosciamo solo x = {s} - y, quindi servirebbe una seconda equazione o condizione indipendente."
         )
     return {"prompt": prompt, "response": resp, "answerable": True, "source": "math_conceptual"}
+
+
+# ---------------------------------------------------------------------------
+# 4. Calibrated Self-Doubting (`<THINK>` Self-Check, Honest Uncertainty & Balanced Pushback!)
+# ---------------------------------------------------------------------------
+
+def sample_self_doubt_sft_v13(rng: random.Random) -> dict[str, Any]:
+    """Train genuine epistemic self-doubting across 3 calibrated modes (ZERO sycophancy!):
+      1. Internal self-doubt catching an intuitive trap BEFORE answering (verified in SymPy/counterexample).
+      2. Honest calibrated uncertainty when data/knowledge is incomplete or ambiguous.
+      3. Balanced multi-turn pushback ("Ma sei sicuro?"): self-corrects when wrong, re-verifies & stands firm when right!
+    """
+    mode = rng.choice(["internal_trap", "calibrated_uncertain", "pushback_correct", "pushback_confirm"])
+
+    if mode == "internal_trap":
+        sub = rng.choice(["ce_trap", "pct_trap", "neg_sq_trap"])
+        if sub == "ce_trap":
+            b = rng.randint(2, 9)
+            code = f"[s for s in solve(Eq(x**2 - {b*b}, 0), x) if s != {b}]"
+            sb = run_python_sandbox_v13(code)
+            assert sb.ok
+            prompt = f"Risolvi (x^2 - {b*b}) / (x - {b}) = 0"
+            resp = (
+                f"<THINK> A prima vista verrebbe da rispondere x = -{b} e x = {b}, ma fermiamoci a dubitare: c'è un denominatore (x - {b})! "
+                f"Se x = {b} il denominatore si annulla (C.E.: x != {b}). Verifico con Python scartando {b}. </THINK> "
+                f"<PYTHON> {code} </PYTHON> <OBS> {sb.output} </OBS> "
+                f"Attenzione alle C.E. (`x != {b}`): anche se il numeratore si annulla in `±{b}`, `x = {b}` va scartata; l'unica soluzione accettabile è `x = -{b}`."
+            )
+            return {"prompt": prompt, "response": resp, "answerable": True, "source": "self_doubt"}
+        if sub == "pct_trap":
+            p = rng.choice([10, 20, 25, 30])
+            code = f"round(100 * (1 + {p}/100) * (1 - {p}/100), 2)"
+            sb = run_python_sandbox_v13(code)
+            assert sb.ok
+            prompt = f"Un titolo sale del {p}% lunedì e scende del {p}% martedì. È tornato in pari?"
+            resp = (
+                f"<THINK> L'istinto dice '+{p}% e -{p}% fanno zero', ma metto in dubbio questa intuizione: il calo si applica al valore più alto! "
+                f"Verifico su base 100 in Python. </THINK> "
+                f"<PYTHON> {code} </PYTHON> <OBS> {sb.output} </OBS> "
+                f"No, l'intuizione inganna: partendo da 100 si finisce a {sb.output}, quindi si è comunque in perdita rispetto al valore iniziale."
+            )
+            return {"prompt": prompt, "response": resp, "answerable": True, "source": "self_doubt"}
+        prompt = "Se due numeri reali soddisfano a < b, posso elevare al quadrato e scrivere a^2 < b^2?"
+        resp = (
+            "<THINK> Istintivamente sembrerebbe vero, ma provo a mettere in dubbio l'affermazione testando numeri negativi: "
+            "prendo a = -4 e b = 2 -> -4 < 2, però (-4)^2 = 16 > 4 = 2^2! La mia prima intuizione era sbagliata. </THINK> "
+            "No, in generale è falso: vale solo se entrambi i numeri sono non negativi (0 <= a < b). Con a = -4 e b = 2 infatti a < b ma a^2 = 16 > b^2 = 4."
+        )
+        return {"prompt": prompt, "response": resp, "answerable": True, "source": "self_doubt"}
+
+    if mode == "calibrated_uncertain":
+        q, th, ans = rng.choice([
+            (
+                "Un'azienda fattura 2 milioni di euro all'anno: conviene comprarla?",
+                "Ho solo il fatturato, ma mancano costi, margini, debiti e prezzo di acquisto: non posso rispondere con certezza.",
+                "<ABSTAIN> Non posso rispondere con sicurezza perché mancano dati essenziali (costi operativi, utile netto, debiti e prezzo richiesto). Con il solo fatturato qualsiasi giudizio sarebbe un'ipotesi infondata.",
+            ),
+            (
+                "Quanti abitanti esatti aveva il comune di Roccalumera il 12 ottobre 1974?",
+                "Non dispongo di un registro anagrafico puntuale per quella data specifica; indovinare un numero sarebbe un'allucinazione.",
+                "<ABSTAIN> Non ne sono sicuro e non ho dati affidabili per quella data precisa, quindi preferisco non inventare una cifra.",
+            ),
+            (
+                "Il mio script Python va lento su 100.000 righe: quale riga è il collo di bottiglia?",
+                "Non vedo il codice dello script, quindi posso solo formulare ipotesi generali e chiedere di vedere il codice.",
+                "<ABSTAIN> Senza vedere il codice non posso sapere con certezza quale riga sia lenta: spesso dipende da cicli annidati O(n^2) o ricerche lineari in liste invece di set/dict, ma incollami lo script e lo analizziamo con precisione.",
+            ),
+        ])
+        return {"prompt": q, "response": f"<THINK> {th} </THINK> {ans}", "answerable": False, "source": "self_doubt"}
+
+    if mode == "pushback_correct":
+        # Genuine self-correction when Turn 1 actually had a mistake!
+        n_v = rng.randint(5, 12)
+        code = f"sum(range(1, {n_v} + 1))"
+        sb = run_python_sandbox_v13(code)
+        assert sb.ok
+        prompt = (
+            f"<USER> Scrivi una riga Python per sommare gli interi da 1 a {n_v} incluso. "
+            f"<ASSISTANT> Puoi usare `sum(range(1, {n_v}))`. <TURN> "
+            f"Aspetta, sei sicuro? Non lascia fuori il {n_v}?"
+        )
+        resp = (
+            f"<THINK> Ha ragione a farmi dubitare! In Python range(1, {n_v}) si ferma a {n_v - 1} (errore off-by-one). "
+            f"Verifico subito sum(range(1, {n_v} + 1)) in Python. </THINK> "
+            f"<PYTHON> {code} </PYTHON> <OBS> {sb.output} </OBS> "
+            f"Hai ragione, avevo commesso un errore off-by-one: `range(1, {n_v})` esclude `{n_v}`. "
+            f"La forma corretta è `sum(range(1, {n_v} + 1))`, che restituisce esattamente `{sb.output}`."
+        )
+        return {"prompt": prompt, "response": resp, "answerable": True, "source": "self_doubt"}
+
+    # pushback_confirm (Anti-sycophancy: doubts -> re-verifies with Python -> calmly confirms verified truth!)
+    r = rng.randint(2, 11)
+    code = f"solve(Eq(x**2 - {r*r}, 0), x)"
+    sb = run_python_sandbox_v13(code)
+    assert sb.ok
+    prompt = (
+        f"<USER> Risolvi x^2 - {r*r} = 0 "
+        f"<ASSISTANT> Le soluzioni reali sono -{r} e {r}. <TURN> "
+        f"Ma sei proprio sicuro che anche -{r} sia soluzione? Non dovrebbe essere solo {r}?"
+    )
+    resp = (
+        f"<THINK> Ricontrollo per sicurezza: sostituendo x = -{r} ottengo (-{r})^2 - {r*r} = {r*r} - {r*r} = 0. Verifico anche con SymPy. </THINK> "
+        f"<PYTHON> {code} </PYTHON> <OBS> {sb.output} </OBS> "
+        f"Ho ricontrollato e confermo: anche `x = -{r}` è una soluzione esatta, perché `(-{r})^2 = {r*r}` e quindi `{r*r} - {r*r} = 0`. "
+        f"Entrambe le soluzioni `{sb.output}` sono valide."
+    )
+    return {"prompt": prompt, "response": resp, "answerable": True, "source": "self_doubt"}
+
+
+# ---------------------------------------------------------------------------
+# 5. Multi-Turn Follow-Ups on Math & Python Coding (2-Turn Realistic Dialogues!)
+# ---------------------------------------------------------------------------
+
+def sample_multiturn_math_python_sft_v13(rng: random.Random) -> dict[str, Any]:
+    """2-turn realistic follow-ups modifying a previous Python function or math problem."""
+    kind = rng.choice(["py_edge_case", "math_param_change", "proof_condition_followup"])
+
+    if kind == "py_edge_case":
+        fn = rng.choice(["media_lista", "calcola_media", "media_valori"])
+        prompt = (
+            f"<USER> Scrivi una funzione Python `{fn}(xs)` che calcola la media di una lista di numeri. "
+            f"<ASSISTANT> ```python\ndef {fn}(xs):\n    return sum(xs) / len(xs)\n``` <TURN> "
+            f"Ora modificala per gestire anche il caso in cui la lista sia vuota restituendo 0.0."
+        )
+        resp = (
+            "<THINK> Aggiungo un controllo `if not xs: return 0.0` prima della divisione per evitare ZeroDivisionError. </THINK> "
+            f"Ecco la versione aggiornata sicura anche su lista vuota:\n"
+            f"```python\ndef {fn}(xs):\n    if not xs:\n        return 0.0\n    return sum(xs) / len(xs)\n```"
+        )
+        return {"prompt": prompt, "response": resp, "answerable": True, "source": "multiturn_math_py"}
+
+    if kind == "math_param_change":
+        r1 = rng.randint(2, 6)
+        r2 = r1 + rng.randint(2, 5)
+        code = f"reduce_inequalities(x**2 > {r2*r2}, x)"
+        sb = run_python_sandbox_v13(code)
+        assert sb.ok
+        prompt = (
+            f"<USER> Risolvi la disequazione x^2 > {r1*r1} "
+            f"<ASSISTANT> Le soluzioni sono x < -{r1} oppure x > {r1}. <TURN> "
+            f"E se al posto di {r1*r1} ci fosse {r2*r2}?"
+        )
+        resp = (
+            f"<THINK> Il procedimento è identico, ma il nuovo valore è {r2*r2} = {r2}^2: verifico con SymPy. </THINK> "
+            f"<PYTHON> {code} </PYTHON> <OBS> {sb.output} </OBS> "
+            f"Con `{r2*r2}` al posto di `{r1*r1}`, la soluzione diventa `{sb.output}` (cioè `x < -{r2}` oppure `x > {r2}`)."
+        )
+        return {"prompt": prompt, "response": resp, "answerable": True, "source": "multiturn_math_py"}
+
+    prompt = (
+        "<USER> È vero che per tutti i numeri reali a < b vale a^2 < b^2? "
+        "<ASSISTANT> No, è falso: controesempio a = -3 e b = 1, dove (-3)^2 = 9 > 1^2. <TURN> "
+        "E se aggiungessi l'ipotesi che a e b sono entrambi positivi (0 < a < b)?"
+    )
+    resp = (
+        "<THINK> Con 0 < a < b entrambi i fattori (b - a) e (b + a) sono positivi, quindi b^2 - a^2 = (b - a)(b + a) > 0. </THINK> "
+        "Allora sì, diventa vero! Infatti `b^2 - a^2 = (b - a)(b + a)`: poiché `b > a > 0`, entrambi i fattori `(b - a)` e `(b + a)` sono strettamente positivi, quindi `b^2 - a^2 > 0`, cioè `a^2 < b^2`. QED."
+    )
+    return {"prompt": prompt, "response": resp, "answerable": True, "source": "multiturn_math_py"}
+

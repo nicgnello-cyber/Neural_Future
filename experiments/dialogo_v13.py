@@ -74,6 +74,7 @@ def run_gui(solver: AgenticSolverV13) -> None:
     ent.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
     history: list[tuple[str, str]] = []
     use_mem_var = tk.BooleanVar(value=True)
+    self_doubt_var = tk.BooleanVar(value=True)
 
     def _append(txt: str, tag: str) -> None:
         chat.config(state=tk.NORMAL)
@@ -92,17 +93,24 @@ def run_gui(solver: AgenticSolverV13) -> None:
         ent.delete(0, tk.END)
         _append(f"Tu: {q}\n", "user")
         use_mem = bool(use_mem_var.get())
-        r = solver.solve(q, history=history if use_mem else None)
+        r = solver.solve(
+            q,
+            history=history if use_mem else None,
+            enable_self_doubt_recheck=bool(self_doubt_var.get()),
+        )
         if use_mem:
             history.append((q, r.answer))
         _append(f"Risposta: {r.answer}\n", "bot")
         if r.thought:
             _append(f"  [Pensiero] {r.thought}\n", "meta")
-        _append(f"  [LLM v13-TIR] ep={r.epistemic_prob:.3f} abstained={r.abstained} turns={len(history)}\n", "meta")
+        doubt_tag = " [Incerto: verifica consigliata]" if r.uncertain else ""
+        chk_tag = " [Auto-verificato]" if r.self_checked else ""
+        _append(f"  [LLM v13-TIR] ep={r.epistemic_prob:.3f} abstained={r.abstained}{doubt_tag}{chk_tag} turns={len(history)}\n", "meta")
         for tc in r.tool_calls:
             _append(f"  [Python/SymPy] {tc.code} -> {tc.output if tc.ok else 'ERR: ' + tc.error}\n", "meta")
         _append("\n", "meta")
 
+    tk.Checkbutton(frm, text="Auto-verifica", variable=self_doubt_var).pack(side=tk.RIGHT, padx=(6, 0))
     tk.Checkbutton(frm, text="Memoria multi-turno", variable=use_mem_var).pack(side=tk.RIGHT, padx=(6, 0))
     tk.Button(frm, text="Nuova Chat", command=_reset, width=11).pack(side=tk.RIGHT, padx=(6, 0))
     tk.Button(frm, text="Invia", command=_send, width=10).pack(side=tk.RIGHT)
