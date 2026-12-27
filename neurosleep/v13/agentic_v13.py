@@ -1,0 +1,158 @@
+"""NeuroSleep v13-TIR — Agentic Solver with Hardened Python/SymPy Sandbox Execution & Compact `<THINK>` Parsing.
+
+Runtime loop:
+  1. LLM receives multi-turn prompt (`<USER> ... <ASSISTANT>`) and generates up to `</PYTHON>` or `<END>`.
+  2. If `<PYTHON> code </PYTHON>` is emitted (and user did NOT forbid calculation):
+       - Executes `code` inside `run_python_sandbox_v13` (AST-whitelisted, SymPy/math preloaded, timeout-guarded).
+       - Injects `<OBS> output </OBS>` directly into the prompt and continues generation seamlessly!
+  3. Extracts `<THINK>...</THINK>` into `SolveResultV13.thought` and returns crisp Italian `answer`!
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import re
+
+import torch
+
+from neurosleep.v13.llm_v13 import NeuroSleepLLMv13
+from neurosleep.v13.python_sandbox_v13 import run_python_sandbox_v13
+from neurosleep.v13.tokenizer_v13 import (
+    ABSTAIN_ID,
+    END_ID,
+    END_PYTHON_ID,
+    PYTHON_ID,
+    TokenizerV13,
+)
+
+_PY_SPAN_RE = re.compile(r"<PYTHON>\s*(.*?)\s*</PYTHON>", re.S)
+_THINK_SPAN_RE = re.compile(r"<THINK>\s*(.*?)\s*</THINK>", re.S)
+_NON_CALC_INTENT_RE = re.compile(
+    r"\b(?:dimmi un numero|scegli un numero|numero a caso|numero qualsiasi|non risolvere|non calcolare)\b",
+    re.I,
+)
+
+
+@dataclass
+class PythonToolTraceV13:
+    step: int
+    code: str
+    ok: bool
+    output: str
+    error: str = ""
+
+
+@dataclass
+class SolveResultV13:
+    answer: str
+    raw_trace: str
+    epistemic_prob: float
+    abstained: bool
+    tool_calls: list[PythonToolTraceV13] = field(default_factory=list)
+    thought: str = ""
+
+
+def strip_think_spans_v13(raw_text: str) -> tuple[str, str]:
+    thoughts = [m.group(1).strip() for m in _THINK_SPAN_RE.finditer(raw_text) if m.group(1).strip()]
+    cleaned = _THINK_SPAN_RE.sub(" ", raw_text)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return " | ".join(thoughts), cleaned
+
+
+class AgenticSolverV13:
+    """Unified NeuroSleep v13-TIR Inference Engine (LLM + Hardened Python/SymPy Sandbox)."""
+
+    def __init__(
+        self,
+        model: NeuroSleepLLMv13,
+        tok: TokenizerV13,
+        device: str | torch.device = "cpu",
+        n_latent: int = 0,
+    ):
+        self.model = model
+        self.tok = tok
+        self.device = torch.device(device)
+        self.n_latent = n_latent
+
+    @torch.no_grad()
+    def solve(
+        self,
+        user_text: str,
+        history: list[tuple[str, str]] | None = None,
+        max_tool_calls: int = 3,
+        max_new_per_turn: int = 192,
+        temperature: float = 0.0,
+        repetition_penalty: float = 1.08,
+        epistemic_abstain_threshold: float = 0.35,
+    ) -> SolveResultV13:
+        clean_user = user_text.strip()
+        if not clean_user:
+            return SolveResultV13("", "", 0.0, True)
+
+        hist_parts: list[str] = []
+        if history:
+            for prev_u, prev_a in history[-6:]:
+                pu, pa = prev_u.strip(), prev_a.strip()
+                if pu and pa:
+                    hist_parts.append(f"<USER> {pu} <ASSISTANT> {pa} <TURN>")
+        prefix_hist = (" ".join(hist_parts) + " ") if hist_parts else ""
+        running_prompt = f"{prefix_hist}<USER> {clean_user} <ASSISTANT>"
+
+        max_prompt_toks = max(512, int(self.model.cfg.max_seq_len) - max_new_per_turn - 64)
+        p_ids = self.tok.encode(running_prompt, add_bos=True, add_end=False)
+        if len(p_ids) > max_prompt_toks:
+            p_ids = [p_ids[0]] + p_ids[-(max_prompt_toks - 1) :]
+
+        tool_traces: list[PythonToolTraceV13] = []
+        raw_parts: list[str] = []
+        last_ep = 1.0
+        abstained = False
+        cur_ids = list(p_ids)
+
+        for turn in range(max_tool_calls + 1):
+            gen = self.model.generate(
+                cur_ids,
+                max_new=max_new_per_turn,
+                temperature=temperature,
+                repetition_penalty=repetition_penalty,
+                stop_tokens=(END_ID, END_PYTHON_ID),
+                n_latent=(self.n_latent if turn == 0 else 0),
+                device=self.device,
+            )
+            if turn == 0:
+                last_ep = float(gen["epistemic_prob"])
+            tok_ids = gen["token_ids"]
+            decoded_full = self.tok.decode(tok_ids, skip_special=False).strip()
+            raw_parts.append(decoded_full)
+
+            if ABSTAIN_ID in tok_ids or (turn == 0 and last_ep < epistemic_abstain_threshold and PYTHON_ID not in tok_ids):
+                abstained = True
+                thought_txt, stripped_raw = strip_think_spans_v13(decoded_full)
+                clean_ans = self.tok.decode(self.tok.encode(stripped_raw, add_bos=False, add_end=False), skip_special=True).strip()
+                if not clean_ans:
+                    clean_ans = "Non ho informazioni affidabili per rispondere con sicurezza e preferisco non inventare."
+                return SolveResultV13(clean_ans, " ".join(raw_parts), last_ep, True, tool_traces, thought=thought_txt)
+
+            m_py = _PY_SPAN_RE.search(decoded_full)
+            if m_py and len(tool_traces) < max_tool_calls and not _NON_CALC_INTENT_RE.search(clean_user):
+                code = m_py.group(1).strip()
+                sb = run_python_sandbox_v13(code)
+                tr = PythonToolTraceV13(step=len(tool_traces) + 1, code=code, ok=sb.ok, output=sb.output, error=sb.error)
+                tool_traces.append(tr)
+                obs_text = sb.output if sb.ok else f"ERRORE: {sb.error}"
+                obs_span = f" <OBS> {obs_text} </OBS>"
+                raw_parts.append(obs_span.strip())
+                cur_ids = cur_ids + tok_ids + self.tok.encode(obs_span, add_bos=False, add_end=False)
+                if len(cur_ids) > max_prompt_toks:
+                    cur_ids = [cur_ids[0]] + cur_ids[-(max_prompt_toks - 1) :]
+                continue
+
+            all_raw = " ".join(raw_parts)
+            thought_txt, _ = strip_think_spans_v13(all_raw)
+            _, stripped_turn = strip_think_spans_v13(decoded_full)
+            clean_ans = self.tok.decode(self.tok.encode(stripped_turn, add_bos=False, add_end=False), skip_special=True).strip()
+            return SolveResultV13(clean_ans, all_raw, last_ep, abstained, tool_traces, thought=thought_txt)
+
+        all_raw = " ".join(raw_parts)
+        thought_txt, stripped_all = strip_think_spans_v13(all_raw)
+        final_txt = self.tok.decode(self.tok.encode(stripped_all, add_bos=False, add_end=False), skip_special=True).strip()
+        return SolveResultV13(final_txt, all_raw, last_ep, abstained, tool_traces, thought=thought_txt)

@@ -1,0 +1,400 @@
+"""NeuroSleep v13-TIR — Clean 3-Stage Unified LLM Trainer (`pretrain` -> `sft` -> `dpo`).
+
+Zero dual-model orchestration needed:
+  1. `--stage pretrain`: Packed Causal Pretraining with `<END>` document isolation + WSD Anneal +
+     Hybrid `Muon + AdamW` optimizer + true resumable checkpointing (`opt` + `step` + `curve`) + periodic `val_ppl` & `best.pt`!
+  2. `--stage sft`: Stratified TIR + Conceptual Math Proofs + Python + Natural Italian SFT with prompt-masked loss,
+     Epistemic Calibration Head & optional True Coconut continuous latent thoughts (`--n-latent 0..2`)!
+  3. `--stage dpo`: Short Python-Tool Protected DPO (`250-350` steps, `>= 50%` `<PYTHON>` pairs + NLL guard)!
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import math
+from pathlib import Path
+import random
+import time
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from neurosleep.v12.train_v12 import HybridMuonAdamWV12, _build_adamw, _enable_fast_math, _wsd_lr
+from neurosleep.v13.llm_v13 import LLM_PRESETS_V13, LLMConfigV13, NeuroSleepLLMv13
+from neurosleep.v13.tir_math_v13 import build_dpo_pairs_v13
+from neurosleep.v13.tokenizer_v13 import BOS_ID, END_ID, PAD_ID, TokenizerV13
+
+
+def _to_long_tensor(arr: np.ndarray, dev: torch.device) -> torch.Tensor:
+    try:
+        t = torch.from_numpy(arr)
+    except RuntimeError:
+        t = torch.tensor(arr.tolist(), dtype=torch.long)
+    return t.to(dev, non_blocking=True)
+
+
+def _pad_2d(seqs: list[list[int]], pad_val: int, dev: torch.device) -> torch.Tensor:
+    mx = max(len(s) for s in seqs)
+    out = torch.full((len(seqs), mx), pad_val, dtype=torch.long)
+    for i, s in enumerate(seqs):
+        out[i, : len(s)] = torch.tensor(s, dtype=torch.long)
+    return out.to(dev)
+
+
+# ---------------------------------------------------------------------------
+# Stage 13.1: Causal Pretrain (FlashAttention/SDPA + Document Isolation + Muon + Val PPL + True Resume)
+# ---------------------------------------------------------------------------
+
+def train_pretrain_v13(
+    data_dir: Path,
+    out_dir: Path,
+    steps: int = 2000,
+    seq_len: int = 2048,
+    micro_batch: int = 8,
+    grad_accum: int = 8,
+    lr: float = 3.0e-4,
+    preset: str = "frontier720m",
+    optimizer_name: str = "muon",
+    eval_every: int = 500,
+    use_checkpoint: bool = False,
+    resume: Path | None = None,
+    cfg_override: LLMConfigV13 | None = None,
+    seed: int = 13,
+    device: str | None = None,
+) -> dict[str, Any]:
+    _enable_fast_math()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    use_cuda = dev.type == "cuda"
+    torch.manual_seed(seed)
+    rng = random.Random(seed)
+
+    tok = TokenizerV13.load(data_dir / "tokenizer_v13.json")
+    train_mm = np.memmap(data_dir / "pretrain_train.bin", dtype=np.uint16, mode="r")
+    anneal_p = data_dir / "pretrain_hq_anneal.bin"
+    anneal_mm = np.memmap(anneal_p, dtype=np.uint16, mode="r") if anneal_p.exists() and anneal_p.stat().st_size > seq_len * 4 else None
+    val_p = data_dir / "pretrain_val.bin"
+    val_mm = np.memmap(val_p, dtype=np.uint16, mode="r") if val_p.exists() and val_p.stat().st_size > seq_len * 4 else None
+
+    if cfg_override is not None:
+        cfg = cfg_override
+    else:
+        kw = LLM_PRESETS_V13.get(preset, LLM_PRESETS_V13["local45m"])
+        cfg = LLMConfigV13(vocab_size=tok.vocab_size, use_checkpoint=(use_cuda and use_checkpoint), **kw)
+        cfg.max_seq_len = max(cfg.max_seq_len, seq_len + 64)
+
+    model = NeuroSleepLLMv13(cfg).to(dev)
+    opt = HybridMuonAdamWV12(model, lr=lr, weight_decay=0.10, betas=(0.9, 0.95), use_cuda=use_cuda, use_muon=(optimizer_name == "muon"))
+
+    start_step = 1
+    curve: list[dict[str, float]] = []
+    best_val_ppl = float("inf")
+    if resume and resume.exists():
+        ck = torch.load(resume, map_location="cpu", weights_only=False)
+        model.load_state_dict(ck["model"])
+        if "opt" in ck and isinstance(ck["opt"], dict) and ck["opt"].get("use_muon") == opt.use_muon:
+            try:
+                opt.load_state_dict(ck["opt"])
+            except Exception as e:
+                print(f"  [WARN] Could not restore optimizer state: {e}", flush=True)
+        if ck.get("stage") == "pretrain_v13" and int(ck.get("step", 0)) < steps:
+            start_step = int(ck["step"]) + 1
+            curve = list(ck.get("curve", []))
+            best_val_ppl = float(ck.get("best_val_ppl", float("inf")))
+            print(f"[Pretrain v13] Resuming from step {start_step}/{steps} (best_val_ppl={best_val_ppl:.2f})", flush=True)
+
+    def _sample_batch(mm: np.memmap, batch_rng: random.Random | None = None) -> torch.Tensor:
+        r = batch_rng or rng
+        hi = len(mm) - (seq_len + 2)
+        starts = [r.randint(0, max(0, hi)) for _ in range(micro_batch)]
+        batch = np.stack([mm[s : s + seq_len + 1].astype(np.int64) for s in starts], axis=0)
+        return _to_long_tensor(batch, dev)
+
+    @torch.no_grad()
+    def _eval_val() -> float | None:
+        if val_mm is None:
+            return None
+        model.eval()
+        vrng = random.Random(99913)
+        n_batches = min(8, max(2, len(val_mm) // max(1, micro_batch * seq_len)))
+        tot = 0.0
+        for _ in range(n_batches):
+            xb = _sample_batch(val_mm, batch_rng=vrng)
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_cuda):
+                _, mv = model.forward_pretrain(xb)
+            tot += float(mv["lm"])
+        model.train()
+        return math.exp(min(20.0, tot / max(1, n_batches)))
+
+    t0 = time.perf_counter()
+    decay_start = int(steps * 0.80)
+    log_every = max(1, min(100, steps))
+    ckpt_every = max(1, min(500, steps))
+    val_cadence = max(1, min(eval_every, steps))
+    toks_per_step = micro_batch * grad_accum * seq_len
+    model.train()
+
+    for step in range(start_step, steps + 1):
+        opt.set_lr_scale(_wsd_lr(step, steps, 1.0))
+        in_anneal = (step > decay_start) and (anneal_mm is not None)
+        src_mm = anneal_mm if in_anneal else train_mm
+        opt.zero_grad(set_to_none=True)
+        lm_acc = 0.0
+        for _ in range(grad_accum):
+            xb = _sample_batch(src_mm)
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_cuda):
+                loss, m = model.forward_pretrain(xb)
+                (loss / grad_accum).backward()
+            lm_acc += m["lm"] / grad_accum
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+
+        val_ppl: float | None = None
+        if step % val_cadence == 0 or step == steps:
+            val_ppl = _eval_val()
+            if val_ppl is not None and val_ppl < best_val_ppl:
+                best_val_ppl = val_ppl
+                torch.save(
+                    dict(stage="pretrain_v13", cfg=cfg.to_dict(), model=model.state_dict(), step=step, best_val_ppl=round(best_val_ppl, 3)),
+                    out_dir / "llm_v13_pretrain_best.pt",
+                )
+
+        if step % log_every == 0 or step == steps:
+            elapsed = max(0.1, time.perf_counter() - t0)
+            tok_s = ((step - start_step + 1) * toks_per_step) / elapsed
+            rec: dict[str, float] = dict(
+                step=step, lm=round(lm_acc, 4), ppl=round(math.exp(min(20.0, lm_acc)), 2),
+                tok_s=round(tok_s, 0), sec=round(elapsed, 1),
+            )
+            if val_ppl is not None:
+                rec["val_ppl"] = round(val_ppl, 2)
+            curve.append(rec)
+            vp_s = f" val_ppl={val_ppl:.2f}" if val_ppl is not None else ""
+            print(
+                f"  [Pretrain v13] step {step}/{steps} ({'ANNEAL' if in_anneal else 'MAIN'}) "
+                f"lm={lm_acc:.4f} ppl={rec['ppl']:.2f}{vp_s} tok/s={tok_s:,.0f}",
+                flush=True,
+            )
+
+        if step % ckpt_every == 0 or step == steps:
+            torch.save(
+                dict(
+                    stage="pretrain_v13",
+                    cfg=cfg.to_dict(),
+                    model=model.state_dict(),
+                    opt=opt.state_dict(),
+                    step=step,
+                    best_val_ppl=(round(best_val_ppl, 3) if best_val_ppl < float("inf") else None),
+                    curve=curve[-100:],
+                ),
+                out_dir / "llm_v13_pretrain.pt",
+            )
+
+    rep = dict(
+        stage="pretrain_v13",
+        optimizer=optimizer_name,
+        muon_params=opt.muon_param_count,
+        adamw_params=opt.adamw_param_count,
+        params=sum(p.numel() for p in model.parameters()),
+        steps=steps,
+        resumed_from=(start_step - 1 if start_step > 1 else 0),
+        best_val_ppl=(round(best_val_ppl, 3) if best_val_ppl < float("inf") else None),
+        curve=curve,
+    )
+    (out_dir / "pretrain_v13_report.json").write_text(json.dumps(rep, indent=2), encoding="utf-8")
+    return rep
+
+
+# ---------------------------------------------------------------------------
+# Stage 13.2: Stratified TIR + Conceptual Math + Python + Natural Italian SFT
+# ---------------------------------------------------------------------------
+
+def train_sft_v13(
+    data_dir: Path,
+    pretrain_ckpt: Path,
+    out_dir: Path,
+    steps: int = 4000,
+    micro_batch: int = 8,
+    grad_accum: int = 4,
+    lr: float = 1.0e-4,
+    n_latent: int = 0,
+    use_checkpoint: bool = False,
+    seed: int = 13,
+    device: str | None = None,
+) -> dict[str, Any]:
+    _enable_fast_math()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    use_cuda = dev.type == "cuda"
+    rng = random.Random(seed + 1300)
+
+    tok = TokenizerV13.load(data_dir / "tokenizer_v13.json")
+    ck = torch.load(pretrain_ckpt, map_location="cpu", weights_only=False)
+    cfg = LLMConfigV13(**ck["cfg"])
+    cfg.use_checkpoint = use_cuda and use_checkpoint
+    model = NeuroSleepLLMv13(cfg).to(dev)
+    model.load_state_dict(ck["model"])
+
+    rows = [json.loads(l) for l in open(data_dir / "sft_train_v13.jsonl", encoding="utf-8") if l.strip()]
+    opt = _build_adamw(model, lr=lr, weight_decay=0.05, betas=(0.9, 0.98), use_cuda=use_cuda)
+    t0 = time.perf_counter()
+    curve: list[dict[str, float]] = []
+    model.train()
+
+    for step in range(1, steps + 1):
+        cur_lr = _wsd_lr(step, steps, lr)
+        for g in opt.param_groups:
+            g["lr"] = cur_lr
+        opt.zero_grad(set_to_none=True)
+        lm_acc, ep_acc = 0.0, 0.0
+
+        for _ in range(grad_accum):
+            batch = [rows[rng.randrange(len(rows))] for _ in range(micro_batch)]
+            p_raw = tok.encode_batch([f"<USER> {r['prompt']} <ASSISTANT>" for r in batch])
+            r_raw = tok.encode_batch([r["response"] for r in batch])
+            seqs: list[list[int]] = []
+            masks: list[list[int]] = []
+            p_last: list[int] = []
+            for p_ids, r_ids in zip(p_raw, r_raw):
+                p_clean = ([BOS_ID] + p_ids)[:1024]
+                r_clean = (r_ids + [END_ID])[:512]
+                seqs.append(p_clean + r_clean)
+                masks.append([0] * len(p_clean) + [1] * len(r_clean))
+                p_last.append(len(p_clean) - 1)
+            full_t = _pad_2d(seqs, PAD_ID, dev)
+            mask_t = _pad_2d(masks, 0, dev)
+            plast_t = torch.tensor(p_last, dtype=torch.long, device=dev)
+            ep_tgts = torch.tensor([1.0 if r.get("answerable", True) else 0.0 for r in batch], device=dev)
+
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_cuda):
+                loss, m = model.forward_sft(full_t, mask_t, plast_t, epistemic_targets=ep_tgts, n_latent=n_latent)
+                (loss / grad_accum).backward()
+            lm_acc += m["sft_lm"] / grad_accum
+            ep_acc += m.get("ep_acc", 0.0) / grad_accum
+
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+
+        if step % max(1, min(100, steps)) == 0 or step == steps:
+            rec = dict(step=step, sft_lm=round(lm_acc, 4), ep_acc=round(ep_acc, 3), sec=round(time.perf_counter() - t0, 1))
+            curve.append(rec)
+            print(f"  [SFT v13] step {step}/{steps} sft_lm={lm_acc:.4f} ep_acc={ep_acc:.3f}", flush=True)
+        if step % max(1, min(500, steps)) == 0 or step == steps:
+            torch.save(dict(stage="sft_v13", cfg=cfg.to_dict(), model=model.state_dict(), step=step, n_latent=n_latent), out_dir / "llm_v13_sft.pt")
+
+    rep = dict(stage="sft_v13", steps=steps, n_latent=n_latent, curve=curve)
+    (out_dir / "sft_v13_report.json").write_text(json.dumps(rep, indent=2), encoding="utf-8")
+    return rep
+
+
+# ---------------------------------------------------------------------------
+# Stage 13.3: Short Python-Tool Protected DPO
+# ---------------------------------------------------------------------------
+
+def train_dpo_v13(
+    data_dir: Path,
+    sft_ckpt: Path,
+    out_dir: Path,
+    steps: int = 300,
+    micro_batch: int = 4,
+    grad_accum: int = 4,
+    lr: float = 3.0e-5,
+    beta: float = 0.15,
+    seed: int = 13,
+    device: str | None = None,
+) -> dict[str, Any]:
+    _enable_fast_math()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    use_cuda = dev.type == "cuda"
+    rng = random.Random(seed + 3300)
+
+    tok = TokenizerV13.load(data_dir / "tokenizer_v13.json")
+    ck = torch.load(sft_ckpt, map_location="cpu", weights_only=False)
+    cfg = LLMConfigV13(**ck["cfg"])
+    cfg.use_checkpoint = False
+    model = NeuroSleepLLMv13(cfg).to(dev)
+    model.load_state_dict(ck["model"])
+    ref_model = copy.deepcopy(model).eval()
+    for p in ref_model.parameters():
+        p.requires_grad_(False)
+
+    dpo_file = data_dir / "dpo_pairs_v13.jsonl"
+    if dpo_file.exists():
+        pairs = [json.loads(l) for l in open(dpo_file, encoding="utf-8") if l.strip()]
+    else:
+        pairs = build_dpo_pairs_v13(count=max(400, steps * micro_batch), seed=seed)
+
+    opt = _build_adamw(model, lr=lr, weight_decay=0.01, betas=(0.9, 0.98), use_cuda=use_cuda)
+    t0 = time.perf_counter()
+    curve: list[dict[str, float]] = []
+    model.train()
+
+    for step in range(1, steps + 1):
+        cur_lr = _wsd_lr(step, steps, lr)
+        for g in opt.param_groups:
+            g["lr"] = cur_lr
+        opt.zero_grad(set_to_none=True)
+        loss_acc, acc_acc = 0.0, 0.0
+
+        for _ in range(grad_accum):
+            batch = [pairs[rng.randrange(len(pairs))] for _ in range(micro_batch)]
+            p_t = _pad_2d([([BOS_ID] + tok.encode(f"<USER> {r['prompt']} <ASSISTANT>"))[:256] for r in batch], PAD_ID, dev)
+            c_t = _pad_2d([(tok.encode(r["chosen"]) + [END_ID])[:256] for r in batch], PAD_ID, dev)
+            r_t = _pad_2d([(tok.encode(r["rejected"]) + [END_ID])[:256] for r in batch], PAD_ID, dev)
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_cuda):
+                pi_c, nll_c = model.sequence_logprob(p_t, c_t)
+                pi_r, _ = model.sequence_logprob(p_t, r_t)
+                with torch.no_grad():
+                    ref_c, _ = ref_model.sequence_logprob(p_t, c_t)
+                    ref_r, _ = ref_model.sequence_logprob(p_t, r_t)
+                margin = beta * ((pi_c - ref_c) - (pi_r - ref_r))
+                dpo_loss = -F.logsigmoid(margin).mean() + 0.15 * nll_c
+                (dpo_loss / grad_accum).backward()
+                loss_acc += float(dpo_loss.item()) / grad_accum
+                acc_acc += float((margin > 0.0).float().mean().item()) / grad_accum
+
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+
+        if step % max(1, min(50, steps)) == 0 or step == steps:
+            curve.append(dict(step=step, dpo_loss=round(loss_acc, 4), pref_acc=round(acc_acc, 3), sec=round(time.perf_counter() - t0, 1)))
+
+    torch.save(dict(stage="dpo_v13", cfg=cfg.to_dict(), model=model.state_dict(), step=steps, n_latent=ck.get("n_latent", 0)), out_dir / "llm_v13_dpo.pt")
+    rep = dict(stage="dpo_v13", steps=steps, curve=curve)
+    (out_dir / "dpo_v13_report.json").write_text(json.dumps(rep, indent=2), encoding="utf-8")
+    return rep
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="NeuroSleep v13-TIR Unified LLM Trainer")
+    ap.add_argument("--stage", choices=("pretrain", "sft", "dpo"), required=True)
+    ap.add_argument("--preset", choices=("local45m", "mid360m", "frontier720m"), default="frontier720m")
+    ap.add_argument("--data", type=Path, default=Path("data_v13"))
+    ap.add_argument("--out", type=Path, default=Path("runs/v13"))
+    ap.add_argument("--resume", type=Path, default=None)
+    ap.add_argument("--steps", type=int, default=2000)
+    ap.add_argument("--seq-len", type=int, default=2048)
+    ap.add_argument("--micro-batch", type=int, default=8)
+    ap.add_argument("--grad-accum", type=int, default=8)
+    ap.add_argument("--lr", type=float, default=3.0e-4)
+    ap.add_argument("--optimizer", choices=("muon", "adamw"), default="muon")
+    ap.add_argument("--eval-every", type=int, default=500)
+    ap.add_argument("--n-latent", type=int, default=0)
+    ap.add_argument("--no-checkpoint", action="store_true")
+    ap.add_argument("--device", type=str, default=None)
+    args = ap.parse_args()
+
+    if args.stage == "pretrain":
+        train_pretrain_v13(args.data, args.out, steps=args.steps, seq_len=args.seq_len, micro_batch=args.micro_batch, grad_accum=args.grad_accum, lr=args.lr, preset=args.preset, optimizer_name=args.optimizer, eval_every=args.eval_every, use_checkpoint=not args.no_checkpoint, resume=args.resume, device=args.device)
+    elif args.stage == "sft":
+        train_sft_v13(args.data, args.resume or (args.out / "llm_v13_pretrain.pt"), args.out, steps=args.steps, micro_batch=args.micro_batch, grad_accum=args.grad_accum, lr=args.lr, n_latent=args.n_latent, use_checkpoint=not args.no_checkpoint, device=args.device)
+    else:
+        train_dpo_v13(args.data, args.resume or (args.out / "llm_v13_sft.pt"), args.out, steps=args.steps, micro_batch=args.micro_batch, grad_accum=args.grad_accum, lr=args.lr, device=args.device)
+
+
+if __name__ == "__main__":
+    main()
