@@ -17,6 +17,7 @@ from neurosleep.v13.corpus_v13 import (
 from neurosleep.v13.llm_v13 import LLM_PRESETS_V13, LLMConfigV13, NeuroSleepLLMv13
 from neurosleep.v13.python_sandbox_v13 import run_python_sandbox_v13, validate_sandbox_ast_v13
 from neurosleep.v13.tir_math_v13 import (
+    _sample_tir_ce_equations_ineq_sft,
     _sample_tir_multistep_sft,
     _sample_tir_self_correction_sft,
     build_curated_sympy_pretrain_docs_v13,
@@ -145,6 +146,15 @@ def test_tir_math_conceptual_proofs_sft_and_dpo_v13() -> None:
         assert len(re.findall(r"<PYTHON>", sc["response"])) == 2 and "ERRORE:" in sc["response"]
         last_py = re.findall(r"<PYTHON>\s*(.*?)\s*</PYTHON>", sc["response"], re.S)[-1]
         assert run_python_sandbox_v13(last_py).ok
+    # 2d. Condizioni di Esistenza (C.E.) across fractional, radical & logarithmic equations/inequalities!
+    for _ in range(30):
+        ce_row = _sample_tir_ce_equations_ineq_sft(rng)
+        assert "C.E." in ce_row["response"], f"Missing explicit C.E. in {ce_row}"
+        m_py = re.search(r"<PYTHON>\s*(.*?)\s*</PYTHON>", ce_row["response"], re.S)
+        m_obs = re.search(r"<OBS>\s*(.*?)\s*</OBS>", ce_row["response"], re.S)
+        assert m_py and m_obs
+        sb = run_python_sandbox_v13(m_py.group(1))
+        assert sb.ok and sb.output == m_obs.group(1).strip()
 
     # 2c. Clean v13 pretrain formatting: unparsed docs have NO forced `[Cultura]` prefix!
     from neurosleep.v12.linguistic_parser_v12 import ItalianLinguisticAnalyzerV12

@@ -43,6 +43,13 @@ CURATED_SYMPY_PRETRAIN_DOCS_V13: tuple[str, ...] = (
         "scrivere la relazione fisica o geometrica (ad esempio `s = v * t`, `F = m * a`, `Ec = (1/2) * m * v**2`, `V = R * I`, `C1 * V1 = C2 * V2`, `2*(b + h) = P`), "
         "controllare le unità di misura e poi affidare a Python/SymPy la risoluzione numerica o simbolica e la verifica per sostituzione."
     ),
+    (
+        "Condizioni di Esistenza (C.E.) in equazioni e disequazioni: PRIMA di risolvere, bisogna sempre individuare il dominio di validità:\n"
+        "1. Equazioni/disequazioni fratte: ogni denominatore deve essere diverso da zero (`D(x) != 0`).\n"
+        "2. Radici di indice pari (es. `sqrt(A(x))`): il radicando deve essere non negativo (`A(x) >= 0`), e per `sqrt(A(x)) = B(x)` serve anche la concordanza di segno `B(x) >= 0`.\n"
+        "3. Logaritmi (es. `ln(A(x))`): l'argomento deve essere strettamente positivo (`A(x) > 0`).\n"
+        "Alla fine ogni soluzione trovata va confrontata con le C.E. per scartare eventuali soluzioni estranee (non accettabili)."
+    ),
 )
 
 
@@ -85,6 +92,16 @@ _CONCEPTUAL_MATH_QA_IT: tuple[tuple[str, str, str], ...] = (
         "Che legame c'è tra funzione esponenziale e logaritmo?",
         "Sono funzioni inverse l'una dell'altra su domini compatibili.",
         "Il logaritmo in base b è la funzione inversa dell'esponenziale b^x: scrivere y = log_b(x) significa esattamente b^y = x (con b > 0, b != 1 e x > 0).",
+    ),
+    (
+        "Come si determinano le Condizioni di Esistenza (C.E.) di un'equazione o di una disequazione?",
+        "Controllo i tre casi che restringono il dominio nei reali: denominatori, radici pari e logaritmi.",
+        "Le Condizioni di Esistenza (C.E.) si impongono prima di risolvere: (1) ogni denominatore deve essere diverso da zero (`D(x) != 0`), (2) ogni radicando di radice di indice pari deve essere `>= 0`, (3) ogni argomento di logaritmo deve essere strettamente `> 0`. Se non compaiono questi elementi (es. polinomi), la C.E. è tutto R (`ogni x reale`).",
+    ),
+    (
+        "Perché nelle equazioni fratte, irrazionali o logaritmiche possono comparire soluzioni estranee?",
+        "Alcuni passaggi algebrici (moltiplicare per il denominatore, elevare al quadrato, unire logaritmi) ampliano il dominio.",
+        "Perché passaggi come moltiplicare per un denominatore contenente `x`, elevare al quadrato entrambi i membri o applicare proprietà dei logaritmi possono introdurre valori che annullano il denominatore o rendono negativi radicandi/argomenti. Per questo alla fine ogni soluzione va sempre filtrata con le Condizioni di Esistenza (C.E.).",
     ),
 )
 
@@ -413,13 +430,120 @@ def _sample_tir_self_correction_sft(rng: random.Random) -> dict[str, Any]:
     return {"prompt": prompt, "response": resp, "answerable": True, "source": "tir_python", "subsource": "tir_self_correct"}
 
 
+def _sample_tir_ce_equations_ineq_sft(rng: random.Random) -> dict[str, Any]:
+    """Equations & inequalities REQUIRING explicit Condizioni di Esistenza (C.E.) + extraneous-root filtering!"""
+    kind = rng.choice(["eq_fratta", "eq_fratta_estranea", "ineq_fratta", "eq_irrazionale", "ineq_irrazionale", "eq_log_estranea", "ineq_log"])
+
+    if kind == "eq_fratta":
+        b = rng.randint(1, 9)
+        a = rng.randint(1, 9)
+        c = rng.randint(2, 6)
+        prompt = f"Risolvi l'equazione fratta indicando le condizioni di esistenza: (x + {a}) / (x - {b}) = {c}"
+        code = f"sols = [s for s in solve(Eq((x + {a}) / (x - {b}), {c}), x) if s != {b}]; print(sols)"
+        return _tir_row(
+            prompt,
+            f"Imposto prima la C.E.: denominatore x - {b} != 0, cioè x != {b}. Poi risolvo con SymPy e verifico la C.E.",
+            code,
+            lambda o: f"Condizioni di esistenza (C.E.): x != {b}. La soluzione accettabile è x = {o.strip('[]')} (compatibile con la C.E.).",
+        )
+
+    if kind == "eq_fratta_estranea":
+        b = rng.randint(2, 9)
+        prompt = f"Risolvi l'equazione fratta (x^2 - {b*b}) / (x - {b}) = 0 indicando le C.E."
+        code = f"num_sols = solve(Eq(x**2 - {b*b}, 0), x); valid = [s for s in num_sols if s != {b}]; print('num=', num_sols, 'valide=', valid)"
+        return _tir_row(
+            prompt,
+            f"C.E.: x - {b} != 0 -> x != {b}. Il numeratore si annulla per x = -{b} e x = {b}, ma x = {b} viola la C.E. e va scartata!",
+            code,
+            lambda o: f"Condizioni di esistenza (C.E.): x != {b}. Verifica: {o}. La soluzione x = {b} è esclusa dalla C.E., quindi l'unica soluzione accettabile è x = -{b}.",
+        )
+
+    if kind == "ineq_fratta":
+        a = rng.randint(-6, 4)
+        b = a + rng.randint(2, 7)
+        op = rng.choice([">", "<", ">="])
+        prompt = f"Risolvi la disequazione fratta (x - ({a})) / (x - ({b})) {op} 0 indicando le condizioni di esistenza."
+        code = f"reduce_inequalities((x - ({a})) / (x - ({b})) {op} 0, x)"
+        return _tir_row(
+            prompt,
+            f"Imposto la C.E.: denominatore x - ({b}) != 0, quindi x != {b}. Poi studio il segno della frazione con SymPy.",
+            code,
+            lambda o: f"Condizioni di esistenza (C.E.): x != {b}. L'insieme delle soluzioni è {o}.",
+        )
+
+    if kind == "eq_irrazionale":
+        a = rng.randint(1, 10)
+        if rng.random() < 0.35:
+            c = -rng.randint(1, 7)
+            prompt = f"Risolvi nei reali l'equazione irrazionale sqrt(x + {a}) = {c} con le C.E."
+            code = f"solveset(Eq(sqrt(x + {a}), {c}), x, domain=Reals)"
+            return _tir_row(
+                prompt,
+                f"C.E.: radicando x + {a} >= 0 -> x >= -{a}. Inoltre sqrt(...) >= 0 sempre, mentre il secondo membro è {c} < 0: impossibile!",
+                code,
+                lambda o: f"Condizioni di esistenza (C.E.): x >= -{a}. Poiché una radice quadrata è sempre >= 0 e il secondo membro è negativo ({c} < 0), l'equazione è impossibile (soluzioni reali: {o}).",
+            )
+        # `sqrt(x + k^2 + k) = x + k` -> has extraneous root discarded by `x + k >= 0`!
+        k = rng.randint(1, 5)
+        shift = k + 2
+        prompt = f"Risolvi l'equazione irrazionale sqrt(x + {shift}) = x + {k} specificando le C.E."
+        code = f"sols = [s for s in solve(Eq(sqrt(x + {shift}), x + {k}), x) if s.is_real and s + {shift} >= 0 and s + {k} >= 0]; print(sols)"
+        return _tir_row(
+            prompt,
+            f"C.E.: radicando x + {shift} >= 0 (x >= -{shift}) e concordanza di segno x + {k} >= 0 (x >= -{k}). Elevo e filtro con SymPy.",
+            code,
+            lambda o: f"Condizioni di esistenza (C.E.): x >= -{shift} e concordanza x >= -{k} (quindi x >= -{k}). Soluzione accettabile: {o}.",
+        )
+
+    if kind == "ineq_irrazionale":
+        a = rng.randint(1, 9)
+        b = rng.randint(1, 6)
+        op = rng.choice([">", "<"])
+        prompt = f"Risolvi la disequazione irrazionale sqrt(x - {a}) {op} {b} indicando le C.E."
+        code = f"reduce_inequalities([x - {a} >= 0, sqrt(x - {a}) {op} {b}], x)"
+        return _tir_row(
+            prompt,
+            f"Imposto la C.E. del radicando: x - {a} >= 0 -> x >= {a}, poi risolvo la disequazione intersecandola con la C.E. in SymPy.",
+            code,
+            lambda o: f"Condizioni di esistenza (C.E.): x >= {a}. Intersecando con la C.E., la soluzione è {o}.",
+        )
+
+    if kind == "eq_log_estranea":
+        # `ln(x) + ln(x - d) = ln(p)` -> quadratic gives one positive valid root and one negative extraneous root!
+        d = rng.randint(2, 5)
+        r_pos = d + rng.randint(1, 4)
+        p = r_pos * (r_pos - d)
+        prompt = f"Risolvi l'equazione logaritmica ln(x) + ln(x - {d}) = ln({p}) indicando le C.E."
+        code = f"cand = solve(Eq(x * (x - {d}), {p}), x); valid = [s for s in cand if s > {d}]; print('cand=', cand, 'valide=', valid)"
+        return _tir_row(
+            prompt,
+            f"C.E. logaritmi: x > 0 e x - {d} > 0, quindi C.E.: x > {d}. Unisco i logaritmi in x*(x - {d}) = {p} e filtro con x > {d}.",
+            code,
+            lambda o: f"Condizioni di esistenza (C.E.): x > 0 e x > {d}, quindi x > {d}. Verifica: {o}. La radice negativa è scartata dalla C.E., quindi l'unica soluzione accettabile è x = {r_pos}.",
+        )
+
+    # ineq_log
+    a = rng.randint(1, 9)
+    op = rng.choice([">", "<"])
+    prompt = f"Risolvi la disequazione logaritmica ln(x - {a}) {op} 0 indicando le C.E."
+    code = f"reduce_inequalities([x - {a} > 0, ln(x - {a}) {op} 0], x)"
+    return _tir_row(
+        prompt,
+        f"C.E. del logaritmo: argomento x - {a} > 0 -> x > {a}. Poiché 0 = ln(1) e ln è crescente, imposto anche x - {a} {op} 1.",
+        code,
+        lambda o: f"Condizioni di esistenza (C.E.): x > {a}. Intersecando con la C.E., la soluzione è {o}.",
+    )
+
+
 def sample_tir_math_sft_v13(rng: random.Random) -> dict[str, Any]:
-    """Sample a Tool-Integrated Reasoning example verified LIVE in `run_python_sandbox_v13` (incl. 2-step & self-correction!)."""
+    """Sample a Tool-Integrated Reasoning example verified LIVE in `run_python_sandbox_v13` (incl. C.E., 2-step & self-correction!)."""
     r_mode = rng.random()
     if r_mode < 0.08:
         return _sample_tir_multistep_sft(rng)
     if r_mode < 0.15:
         return _sample_tir_self_correction_sft(rng)
+    if r_mode < 0.31:
+        return _sample_tir_ce_equations_ineq_sft(rng)
     kind = rng.choices(
         [
             "arith_exact", "eq_linear", "eq_quad", "eq_cubic", "eq_system",
@@ -627,8 +751,29 @@ def build_dpo_pairs_v13(count: int = 1000, seed: int = 130) -> list[dict[str, st
 
     for i in range(count):
         if i % 2 == 0:
-            kind = rng.choice(["big_arith", "quad_ineq", "quad_eq", "deriv_ln", "count_sym"])
-            if kind == "big_arith":
+            kind = rng.choice(["big_arith", "quad_ineq", "quad_eq", "deriv_ln", "count_sym", "fratta_ce", "log_ce"])
+            if kind == "fratta_ce":
+                b = rng.randint(2, 8)
+                pairs.append({
+                    "prompt": f"Risolvi (x^2 - {b*b}) / (x - {b}) = 0",
+                    "chosen": (
+                        f"<THINK> C.E.: denominatore x - {b} != 0 -> x != {b}. Verifico con SymPy. </THINK> "
+                        f"<PYTHON> [s for s in solve(Eq(x**2 - {b*b}, 0), x) if s != {b}] </PYTHON> <OBS> [-{b}] </OBS> "
+                        f"Condizioni di esistenza (C.E.): x != {b}. La radice x = {b} annulla il denominatore ed è scartata; l'unica soluzione accettabile è x = -{b}."
+                    ),
+                    "rejected": f"Le soluzioni sono x = -{b} e x = {b}.",
+                })
+            elif kind == "log_ce":
+                pairs.append({
+                    "prompt": "Risolvi ln(x) + ln(x - 3) = ln(4)",
+                    "chosen": (
+                        "<THINK> C.E.: x > 0 e x - 3 > 0, quindi x > 3. Risolvo x*(x - 3) = 4 e filtro per x > 3. </THINK> "
+                        "<PYTHON> [s for s in solve(Eq(x*(x - 3), 4), x) if s > 3] </PYTHON> <OBS> [4] </OBS> "
+                        "Condizioni di esistenza (C.E.): x > 3. La radice x = -1 è esclusa dalla C.E., quindi l'unica soluzione accettabile è x = 4."
+                    ),
+                    "rejected": "Risolvendo x^2 - 3x - 4 = 0 le soluzioni sono x = 4 e x = -1.",
+                })
+            elif kind == "big_arith":
                 a, b = rng.randint(120, 999), rng.randint(120, 999)
                 ans = a * b
                 pairs.append({
