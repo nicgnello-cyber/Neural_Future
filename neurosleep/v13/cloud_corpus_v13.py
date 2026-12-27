@@ -116,11 +116,32 @@ def _iter_fineweb_hq_it_v13(max_edu: int) -> Iterable[tuple[str, str, bool]]:
 
 
 def _iter_finemath_v13(max_math: int) -> Iterable[tuple[str, str, bool]]:
+    """Interleave BOTH `finemath-4plus` AND `infiwebmath-4plus` from `HuggingFaceTB/finemath` for richer math reasoning!"""
     from datasets import load_dataset
-    try:
-        fm = load_dataset("HuggingFaceTB/finemath", "finemath-4plus", split="train", streaming=True)
-        kept = 0
-        for row in fm:
+    iters: list[tuple[str, Any]] = []
+    for subset in ("finemath-4plus", "infiwebmath-4plus"):
+        try:
+            ds = load_dataset("HuggingFaceTB/finemath", subset, split="train", streaming=True)
+            iters.append((subset, iter(ds)))
+        except Exception as e:
+            print(f"  [WARN] FineMath ({subset}) stream error: {e}", flush=True)
+    if not iters:
+        return
+    kept = 0
+    alive = [True] * len(iters)
+    while any(alive) and kept < max_math:
+        for idx, (_name, it) in enumerate(iters):
+            if not alive[idx] or kept >= max_math:
+                continue
+            try:
+                row = next(it)
+            except StopIteration:
+                alive[idx] = False
+                continue
+            except Exception as e:
+                print(f"  [WARN] FineMath ({_name}) iteration error: {e}", flush=True)
+                alive[idx] = False
+                continue
             txt = (row.get("text") or "").strip()
             if len(txt) < 300:
                 continue
@@ -129,11 +150,7 @@ def _iter_finemath_v13(max_math: int) -> Iterable[tuple[str, str, bool]]:
                 kept += 1
                 if kept >= max_math:
                     break
-            if kept >= max_math:
-                break
-        print(f"  [v13 FineMath-4plus] kept_chunks={kept:,}", flush=True)
-    except Exception as e:
-        print(f"  [WARN] FineMath-4plus stream error: {e}", flush=True)
+    print(f"  [v13 FineMath-4plus + InfiWebMath-4plus] kept_chunks={kept:,}", flush=True)
 
 
 def _iter_python_edu_v13(max_code: int) -> Iterable[tuple[str, str, bool]]:

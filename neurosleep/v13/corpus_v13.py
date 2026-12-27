@@ -34,6 +34,7 @@ from neurosleep.v12.reasoning_bridges_v12 import (
     sample_everyday_logic_sft_v12,
     sample_in_context_rag_sft_v12,
 )
+from neurosleep.v13.math_logic_pack_v13 import build_curated_advanced_math_logic_docs_v13
 from neurosleep.v13.tir_math_v13 import (
     build_curated_sympy_pretrain_docs_v13,
     build_dpo_pairs_v13,
@@ -43,10 +44,11 @@ from neurosleep.v13.tir_math_v13 import (
 
 
 def build_curated_pretrain_docs_v13(include_paired_parse_ratio: float = 0.08, seed: int = 13) -> list[str]:
-    """All 9 curated pillars + Geo-Spatial 2D Map + Python AST `<PARSE>` + Cross-Domain `<REL>` Bridges + SymPy Guide."""
+    """All 9 curated pillars + Geo-Spatial 2D Map + Python AST `<PARSE>` + Cross-Domain `<REL>` Bridges + SymPy & Advanced Math/Logic Guides."""
     rng = random.Random(seed)
     docs = build_curated_pretrain_docs_v12(include_paired_parse_ratio=include_paired_parse_ratio, seed=seed)
     docs.extend(build_curated_sympy_pretrain_docs_v13())
+    docs.extend(build_curated_advanced_math_logic_docs_v13())
     rng.shuffle(docs)
     return docs
 

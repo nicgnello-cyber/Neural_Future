@@ -15,6 +15,11 @@ from neurosleep.v13.corpus_v13 import (
     save_jsonl_v13,
 )
 from neurosleep.v13.llm_v13 import LLM_PRESETS_V13, LLMConfigV13, NeuroSleepLLMv13
+from neurosleep.v13.math_logic_pack_v13 import (
+    build_curated_advanced_math_logic_docs_v13,
+    sample_advanced_logic_and_proofs_v13,
+    sample_advanced_tir_math_v13,
+)
 from neurosleep.v13.python_sandbox_v13 import run_python_sandbox_v13, validate_sandbox_ast_v13
 from neurosleep.v13.tir_math_v13 import (
     _sample_tir_ce_equations_ineq_sft,
@@ -258,3 +263,35 @@ def test_frontier720m_v13_fits_rtx3050_4gb_bf16() -> None:
     assert peak_gb < 2.0, f"v13-TIR exceeded safe 4 GB RTX 3050 margin: {peak_gb:.2f} GB!"
     del model
     torch.cuda.empty_cache()
+
+
+def test_math_logic_expansion_pack_v13() -> None:
+    """Verify ALL 7 advanced TIR math/logic families (LIVE in SymPy sandbox) + ALL 7 pure logic/proof families!"""
+    docs = build_curated_advanced_math_logic_docs_v13()
+    assert len(docs) >= 5 and any("De Morgan" in d for d in docs) and any("disuguaglianza triangolare" in d for d in docs)
+
+    rng = random.Random(2026)
+    seen_tir_subs: set[str] = set()
+    for _ in range(90):
+        row = sample_advanced_tir_math_v13(rng)
+        seen_tir_subs.add(row["subsource"])
+        m_py = re.search(r"<PYTHON>\s*(.*?)\s*</PYTHON>", row["response"], re.S)
+        m_obs = re.search(r"<OBS>\s*(.*?)\s*</OBS>", row["response"], re.S)
+        assert m_py and m_obs
+        sb = run_python_sandbox_v13(m_py.group(1))
+        assert sb.ok and sb.output == m_obs.group(1).strip(), f"Sandbox mismatch on {row['subsource']}: {m_py.group(1)}"
+    assert seen_tir_subs == {
+        "tir_abs_exp",
+        "tir_geometry",
+        "tir_prob_stat",
+        "tir_trig_complex",
+        "tir_function_study",
+        "tir_numtheory",
+        "tir_zebra_logic",
+    }, f"Missing advanced TIR subfamilies: {seen_tir_subs}"
+
+    logic_texts = [sample_advanced_logic_and_proofs_v13(rng) for _ in range(80)]
+    assert all(r["source"] == "math_conceptual" and "<PYTHON>" not in r["response"] and "<THINK>" in r["response"] for r in logic_texts)
+    joined_resp = " ".join(r["response"] for r in logic_texts)
+    for marker in ("Modus Tollens", "De Morgan", "Furfante", "disuguaglianza triangolare", "induzione", "irrazionale"):
+        assert marker.lower() in joined_resp.lower(), f"Missing logic/proof coverage marker: {marker}"

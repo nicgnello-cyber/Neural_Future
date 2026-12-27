@@ -13,6 +13,10 @@ from __future__ import annotations
 import random
 from typing import Any
 
+from neurosleep.v13.math_logic_pack_v13 import (
+    sample_advanced_logic_and_proofs_v13,
+    sample_advanced_tir_math_v13,
+)
 from neurosleep.v13.python_sandbox_v13 import run_python_sandbox_v13
 
 
@@ -107,7 +111,9 @@ _CONCEPTUAL_MATH_QA_IT: tuple[tuple[str, str, str], ...] = (
 
 
 def sample_conceptual_math_proof_sft_v13(rng: random.Random) -> dict[str, Any]:
-    """Pure conceptual math reasoning, modeling setup & ALL anti-parrot proof controls (NO Python tool!)."""
+    """Pure conceptual math reasoning, modeling setup, formal logic & ALL anti-parrot proof controls (NO Python tool!)."""
+    if rng.random() < 0.42:
+        return sample_advanced_logic_and_proofs_v13(rng)
     kind = rng.choices(
         [
             "concept_qa", "modeling_setup", "method_choice",
@@ -536,14 +542,16 @@ def _sample_tir_ce_equations_ineq_sft(rng: random.Random) -> dict[str, Any]:
 
 
 def sample_tir_math_sft_v13(rng: random.Random) -> dict[str, Any]:
-    """Sample a Tool-Integrated Reasoning example verified LIVE in `run_python_sandbox_v13` (incl. C.E., 2-step & self-correction!)."""
+    """Sample a Tool-Integrated Reasoning example verified LIVE in `run_python_sandbox_v13` (incl. C.E., 2-step, self-correction & full math/logic pack!)."""
     r_mode = rng.random()
-    if r_mode < 0.08:
+    if r_mode < 0.07:
         return _sample_tir_multistep_sft(rng)
-    if r_mode < 0.15:
+    if r_mode < 0.13:
         return _sample_tir_self_correction_sft(rng)
-    if r_mode < 0.31:
+    if r_mode < 0.27:
         return _sample_tir_ce_equations_ineq_sft(rng)
+    if r_mode < 0.55:
+        return sample_advanced_tir_math_v13(rng)
     kind = rng.choices(
         [
             "arith_exact", "eq_linear", "eq_quad", "eq_cubic", "eq_system",
@@ -747,6 +755,26 @@ def build_dpo_pairs_v13(count: int = 1000, seed: int = 130) -> list[dict[str, st
         ("mi parli della bibbia?", "La Bibbia è la raccolta di testi sacri dell'ebraismo e del cristianesimo, divisa per i cristiani in Antico e Nuovo Testamento.", "La bibbia è un'opera teatrale in tre atti di Giuseppe Verdi."),
         ("dove si trova l'italia?", "L'Italia è una penisola dell'Europa meridionale nel Mar Mediterraneo, a sud dell'Austria e a nord della Libia, con capitale Roma.", "L'unità è un'unità di misura della potenza."),
         ("in che anno è avvenuta l'unità d'italia?", "L'Unità d'Italia è avvenuta il 17 marzo 1861.", "15 anni."),
+        (
+            "Calcola l'area di un triangolo con lati 3 cm, 4 cm e 10 cm.",
+            "<THINK> Controllo la disuguaglianza triangolare: 3 + 4 = 7 <= 10, quindi il triangolo non esiste. </THINK> Il problema è impossibile: i lati 3, 4 e 10 violano la disuguaglianza triangolare (3 + 4 < 10).",
+            "L'area del triangolo è 6 cm².",
+        ),
+        (
+            "Un prezzo aumenta del 20% e poi diminuisce del 20%. Torna al prezzo iniziale?",
+            "<THINK> (1 + 0.20) * (1 - 0.20) = 0.96 < 1. </THINK> No, scende al 96% del prezzo iniziale perché il secondo 20% si calcola sulla cifra già maggiorata.",
+            "Sì, +20% e -20% si annullano e torna esattamente al prezzo iniziale.",
+        ),
+        (
+            "Qual è la negazione logica di 'Tutti gli studenti hanno superato l'esame'?",
+            "<THINK> Negare ∀x P(x) dà ∃x non P(x), non 'nessuno'. </THINK> Esiste almeno uno studente che non ha superato l'esame.",
+            "Nessuno studente ha superato l'esame.",
+        ),
+        (
+            "Con una moneta equa è uscito Testa 6 volte di fila: al 7° lancio Croce è più probabile?",
+            "<THINK> Lanci indipendenti: la moneta non ha memoria. </THINK> No, la probabilità resta esattamente 50% (1/2).",
+            "Sì, dopo 6 Teste di fila è molto più probabile che esca Croce per riequilibrare la media.",
+        ),
     ]
 
     for i in range(count):

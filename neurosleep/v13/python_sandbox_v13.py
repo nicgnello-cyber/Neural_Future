@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeou
 from dataclasses import dataclass
 from fractions import Fraction
 import io
+import itertools
 import math
 import statistics
 from typing import Any
@@ -150,8 +151,12 @@ def _build_safe_globals(buf: io.StringIO) -> dict[str, Any]:
         "mean": statistics.mean,
         "median": statistics.median,
         "stdev": statistics.stdev,
+        "permutations": itertools.permutations,
+        "combinations": itertools.combinations,
+        "product": itertools.product,
         # SymPy symbolic algebra, equations, inequalities, radicals, calculus, matrices, number theory!
         "sp": sp,
+        "Abs": sp.Abs,
         "Symbol": sp.Symbol,
         "symbols": sp.symbols,
         "x": x,
