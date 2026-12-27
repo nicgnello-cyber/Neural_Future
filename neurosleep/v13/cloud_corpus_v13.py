@@ -1,59 +1,303 @@
-"""NeuroSleep v13 — Large-Scale CPU-Pod Corpus Builder (`11.5B + 1.8B = 13.3B` Tokens + Python/SymPy TIR SFT).
+"""NeuroSleep v13-TIR — Large-Scale CPU-Pod Corpus Builder (`11.5B + 1.8B = 13.3B` Tokens, `60% IT / 22% Python+SymPy / 18% FineMath`).
 
-Reuses the proven v12 interleaved 9-pillar streaming pipeline (`epfml/FineWeb2-HQ` IT + capped Wikipedia IT +
-`FineMath-4plus` + AST-verified `Python-Edu` + `spaCy`/`ast` `<PARSE>` + Real OASST/Aya IT dialogues),
-tokenized with `TokenizerV13` (`<PYTHON>...</PYTHON>`, `<THINK>...</THINK>`, `<OBS>...</OBS>`) and paired
-with `build_stratified_sft_v13` (`400k` rows) + `build_dpo_pairs_v13` (`12k` pairs)!
+Specifically tailored for the **Unified Decoder-Only Transformer LLM (`NeuroSleepLLMv13`)** (NO Concept-Core leftovers!):
+  1. **Clean Natural Documents (`<END>`-isolated, NO forced `[Cultura]` prefixes on web/wiki prose!):**
+     Exploits `seq_len=2048/4096` with long paragraph-safe chunks (`7,500` chars/chunk, up to `22,000` chars/article)
+     and skips heavy O(N^2) graph-packing on raw web streams (`~3x` faster on CPU Pod!) while keeping `<REL>`
+     inside curated Cross-Domain Bridges and paired `<PARSE>` docs.
+  2. **Optimal v13-TIR Domain Mix (`60%` Clean Italian / `22%` Python-Edu + SymPy / `18%` FineMath-4plus):**
+     Weighted interleaved round-robin (`7` Wiki IT capped : `23` `epfml/FineWeb2-HQ` IT : `11` AST-verified Python-Edu : `9` FineMath-4plus).
+  3. **Targeted `<PARSE>` Ratio (`5%` Train / `10%` High-IQ Anneal):**
+     Keeps Italian grammatical/logical/period analysis & Python AST structure sharp without crowding out prose, math & code!
+  4. **400k Stratified SFT (`22%` Live-Verified TIR incl. 2-step & Self-Correction + `10%` Conceptual Math/Modeling/Proofs
+     + `13%` Python Coding + `55%` Natural Italian/Multi-Turn/Logic/RAG/Geo-Spatial) + 12k Python-Protected DPO!**
 """
 from __future__ import annotations
 
 import argparse
 import json
 from pathlib import Path
+import random
 import re
 import time
 from typing import Any, Iterable
 
 import numpy as np
 
-from neurosleep.v11.cloud_corpus_v11 import RelationalGraphPackerV11
 from neurosleep.v12.cloud_corpus_v12 import (
-    _stream_pretrain_docs_hf,
+    _MINOR_HIST_NOISE_RE,
     _stream_real_italian_dialogues_hf,
-    annotate_paired_parse_batch,
+    _yield_clean_chunks,
+    classify_domain_v12,
+    passes_educational_web_quality_v12,
 )
-from neurosleep.v12.linguistic_parser_v12 import ItalianLinguisticAnalyzerV12
+from neurosleep.v12.linguistic_parser_v12 import (
+    ItalianLinguisticAnalyzerV12,
+    WikiTemplateCapperV12,
+    passes_italian_style_quality_v12,
+)
+from neurosleep.v12.python_code_v12 import (
+    analyze_python_ast_v12,
+    passes_python_code_quality_v12,
+    strip_license_header_v12,
+)
 from neurosleep.v13.corpus_v13 import (
     build_curated_pretrain_docs_v13,
     build_dpo_pairs_v13,
     build_stratified_sft_v13,
     save_jsonl_v13,
 )
-from neurosleep.v13.tokenizer_v13 import END_ID, REL_ID, TokenizerV13
+from neurosleep.v13.tokenizer_v13 import END_ID, TokenizerV13
 
 
-def _encode_clusters_v13(tok: TokenizerV13, clusters: list[list[str]]) -> list[list[int]]:
-    flat = [d for cl in clusters for d in cl]
-    if not flat:
-        return []
-    enc_all = tok.encode_batch(flat)
-    seqs: list[list[int]] = []
-    pos = 0
-    for cl in clusters:
-        seq: list[int] = []
-        for _ in cl:
-            ids = enc_all[pos]
-            pos += 1
-            if not ids:
+# ---------------------------------------------------------------------------
+# 1. Long-Context v13 Streamers (`7,500`-char chunks, `60% IT / 22% Python / 18% FineMath`)
+# ---------------------------------------------------------------------------
+
+def _iter_wiki_it_v13(max_wiki: int, cap_scale: float = 1.0) -> Iterable[tuple[str, str, bool]]:
+    from datasets import load_dataset
+    capper = WikiTemplateCapperV12(cap_scale=cap_scale)
+    try:
+        wiki = load_dataset("wikimedia/wikipedia", "20231101.it", split="train", streaming=True)
+        kept = 0
+        for row in wiki:
+            txt = (row.get("text") or "").strip()
+            if not passes_italian_style_quality_v12(txt, min_chars=280):
                 continue
-            if seq:
-                seq.append(REL_ID)
-            seq.extend(ids)
-        if seq:
-            seq.append(END_ID)
-            seqs.append(seq)
-    return seqs
+            if _MINOR_HIST_NOISE_RE.search(txt[:400]) or not capper.allow(txt):
+                continue
+            dom = classify_domain_v12(txt)
+            if dom == "Cultura" and len(txt) < 1200:
+                continue
+            is_hq = dom != "Cultura" and len(txt) >= 500
+            for ch in _yield_clean_chunks(txt, max_chars=7500, max_total_chars=22_000):
+                yield dom, ch, is_hq
+                kept += 1
+                if kept >= max_wiki:
+                    break
+            if kept >= max_wiki:
+                break
+        print(f"  [v13 Wiki IT Capped] kept_chunks={kept:,}", flush=True)
+    except Exception as e:
+        print(f"  [WARN] Wikipedia IT stream error: {e}", flush=True)
 
+
+def _iter_fineweb_hq_it_v13(max_edu: int) -> Iterable[tuple[str, str, bool]]:
+    from datasets import load_dataset
+    kept = 0
+    for repo_id, cfg_name, is_model_filtered in (
+        ("epfml/FineWeb2-HQ", "ita_Latn", True),
+        ("HuggingFaceFW/fineweb-2", "ita_Latn", False),
+    ):
+        if kept >= max_edu:
+            break
+        try:
+            ds = load_dataset(repo_id, name=cfg_name, split="train", streaming=True)
+            src_kept = 0
+            for row in ds:
+                txt = (row.get("text") or "").strip()
+                if not passes_italian_style_quality_v12(txt, min_chars=380):
+                    continue
+                dom = classify_domain_v12(txt)
+                if not passes_educational_web_quality_v12(txt, domain=dom):
+                    continue
+                is_hq = (dom != "Cultura" and len(txt) >= 600) or (is_model_filtered and len(txt) >= 1500)
+                for ch in _yield_clean_chunks(txt, max_chars=7500, max_total_chars=22_000):
+                    yield dom, ch, is_hq
+                    kept += 1
+                    src_kept += 1
+                    if kept >= max_edu:
+                        break
+                if kept >= max_edu:
+                    break
+            print(f"  [v13 {repo_id}] kept_chunks={src_kept:,}", flush=True)
+        except Exception as e:
+            print(f"  [WARN] {repo_id} stream error: {e}", flush=True)
+
+
+def _iter_finemath_v13(max_math: int) -> Iterable[tuple[str, str, bool]]:
+    from datasets import load_dataset
+    try:
+        fm = load_dataset("HuggingFaceTB/finemath", "finemath-4plus", split="train", streaming=True)
+        kept = 0
+        for row in fm:
+            txt = (row.get("text") or "").strip()
+            if len(txt) < 300:
+                continue
+            for ch in _yield_clean_chunks(txt, max_chars=7500, max_total_chars=20_000):
+                yield "Matematica", ch, True
+                kept += 1
+                if kept >= max_math:
+                    break
+            if kept >= max_math:
+                break
+        print(f"  [v13 FineMath-4plus] kept_chunks={kept:,}", flush=True)
+    except Exception as e:
+        print(f"  [WARN] FineMath-4plus stream error: {e}", flush=True)
+
+
+def _iter_python_edu_v13(max_code: int) -> Iterable[tuple[str, str, bool]]:
+    from datasets import load_dataset
+    kept = 0
+    # 1. Textbook Python (`nampdn-ai/tiny-codes`)
+    try:
+        ds_tc = load_dataset("nampdn-ai/tiny-codes", split="train", streaming=True)
+        src_kept = 0
+        for row in ds_tc:
+            if str(row.get("programming_language") or "").lower() != "python":
+                continue
+            raw = (row.get("response") or row.get("code") or "").strip()
+            m = re.search(r"```(?:python)?\s*\n(.*?)```", raw, re.S | re.I)
+            code = m.group(1).strip() if m else raw
+            if not passes_python_code_quality_v12(code):
+                continue
+            yield "Codice", strip_license_header_v12(code)[:7500], True
+            kept += 1
+            src_kept += 1
+            if kept >= max_code or src_kept >= 300_000:
+                break
+        print(f"  [v13 tiny-codes Python] kept={src_kept:,}", flush=True)
+    except Exception as e:
+        print(f"  [WARN] tiny-codes stream error: {e}", flush=True)
+
+    # 2. SmolLM `python-edu` (auto-skips if SWH `blob_id` only!)
+    if kept < max_code:
+        try:
+            ds_pe = load_dataset("HuggingFaceTB/smollm-corpus", "python-edu", split="train", streaming=True)
+            src_kept, checked = 0, 0
+            for row in ds_pe:
+                checked += 1
+                code = (row.get("text") or row.get("content") or "").strip()
+                if not code:
+                    if checked >= 25 and src_kept == 0:
+                        break
+                    continue
+                if not passes_python_code_quality_v12(code):
+                    continue
+                clean = strip_license_header_v12(code)
+                for ch in _yield_clean_chunks(clean, max_chars=7500, max_total_chars=20_000):
+                    yield "Codice", ch, True
+                    kept += 1
+                    src_kept += 1
+                    if kept >= max_code:
+                        break
+                if kept >= max_code:
+                    break
+        except Exception as e:
+            print(f"  [WARN] smollm python-edu stream error: {e}", flush=True)
+
+    # 3. `codeparrot/codeparrot-clean` (ungated AST-verified Python 3!)
+    if kept < max_code:
+        try:
+            ds_cp = load_dataset("codeparrot/codeparrot-clean", split="train", streaming=True)
+            src_kept = 0
+            for row in ds_cp:
+                code = (row.get("content") or row.get("text") or "").strip()
+                if not passes_python_code_quality_v12(code):
+                    continue
+                clean = strip_license_header_v12(code)
+                is_hq = ("def " in clean and ('"""' in clean or "'''" in clean or "class " in clean))
+                for ch in _yield_clean_chunks(clean, max_chars=7500, max_total_chars=20_000):
+                    yield "Codice", ch, is_hq
+                    kept += 1
+                    src_kept += 1
+                    if kept >= max_code:
+                        break
+                if kept >= max_code:
+                    break
+            print(f"  [v13 codeparrot-clean Python] kept_chunks={src_kept:,}", flush=True)
+        except Exception as e:
+            print(f"  [WARN] codeparrot-clean stream error: {e}", flush=True)
+
+
+def _stream_pretrain_docs_v13(
+    max_wiki: int = 600_000,
+    max_edu: int = 25_000_000,
+    max_code: int = 4_000_000,
+    max_math: int = 2_500_000,
+) -> Iterable[tuple[str, str, bool]]:
+    """Weighted interleaved stream tailored for v13-TIR:
+    `14%` Wiki IT capped + `46%` FineWeb2-HQ IT (= `60%` Clean IT) | `22%` Python-Edu + SymPy | `18%` FineMath-4plus!
+    """
+    for doc in build_curated_pretrain_docs_v13(include_paired_parse_ratio=0.0, seed=13):
+        m = re.match(r"^\[([A-Za-z]+)\]\s*(.*)$", doc, re.S)
+        if m:
+            yield m.group(1), m.group(2), True
+        else:
+            yield "Matematica", doc, True
+
+    # 50-doc cycle: 7 Wiki (14%) : 23 FineWeb2-HQ (46%) : 11 Python-Edu (22%) : 9 FineMath-4plus (18%)
+    streams: list[tuple[Any, int]] = [
+        (iter(_iter_wiki_it_v13(max_wiki=max_wiki)), 7),
+        (iter(_iter_fineweb_hq_it_v13(max_edu=max_edu)), 23),
+        (iter(_iter_python_edu_v13(max_code=max_code)), 11),
+        (iter(_iter_finemath_v13(max_math=max_math)), 9),
+    ]
+    alive = [True] * len(streams)
+    while any(alive):
+        for idx, (it, quota) in enumerate(streams):
+            if not alive[idx]:
+                continue
+            for _ in range(quota):
+                try:
+                    yield next(it)
+                except StopIteration:
+                    alive[idx] = False
+                    break
+
+
+def format_v13_pretrain_batch(
+    docs_with_domains: list[tuple[str, str]],
+    analyzer: ItalianLinguisticAnalyzerV12,
+    parse_ratio: float = 0.05,
+    seed: int = 13,
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """Keep 90-95% of pretraining documents as CLEAN natural Italian/Python prose (NO forced `[Cultura]` prefix!),
+    and attach `<REL> <PARSE>...</PARSE>` on the targeted `parse_ratio` (`5%` train / `10%` Anneal)."""
+    rng = random.Random(seed)
+    out_docs: list[str] = []
+    mined_sft: list[dict[str, Any]] = []
+
+    for dom, text in docs_with_domains:
+        clean = text.strip()
+        if rng.random() < parse_ratio:
+            if dom == "Codice":
+                an = analyze_python_ast_v12(clean)
+                out_docs.append(f"{clean}\n<REL> <PARSE> {an['riepilogo']} </PARSE>")
+                if rng.random() < 0.12 and len(clean) <= 900:
+                    mined_sft.append({
+                        "prompt": f"Analizza la struttura di questo codice Python:\n```python\n{clean}\n```",
+                        "response": an["riepilogo"] + ".",
+                        "answerable": True,
+                        "source": "python_ast_qa",
+                    })
+            else:
+                paired = analyzer.build_paired_parse_document(clean, domain_tag=None)
+                out_docs.append(paired)
+                if rng.random() < 0.15:
+                    sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", clean) if 25 <= len(s.strip()) <= 180]
+                    if sents:
+                        s0 = sents[0]
+                        an = analyzer.analyze_sentence(s0)
+                        mined_sft.append({
+                            "prompt": f"Fai l'analisi grammaticale, logica e del periodo della frase: \"{s0}\"",
+                            "response": (
+                                f"Analisi grammaticale: {an['grammaticale']}. "
+                                f"Analisi logica: {an['logica']}. "
+                                f"Analisi del periodo: {an['periodo']}."
+                            ),
+                            "answerable": True,
+                            "source": "grammar_parse_qa",
+                        })
+        else:
+            # Clean natural prose or clean Python code — zero artificial `[Domain]` prefix pollution!
+            out_docs.append(clean)
+    return out_docs, mined_sft
+
+
+# ---------------------------------------------------------------------------
+# 2. Fast CPU-Pod Binary Builder (`<END>`-Isolated Clean Documents, 3x Faster!)
+# ---------------------------------------------------------------------------
 
 def build_cloud_corpus_v13(
     out_dir: Path,
@@ -62,16 +306,14 @@ def build_cloud_corpus_v13(
     val_target_tokens: int = 25_000_000,
     sft_total_rows: int = 400_000,
     dpo_pairs_count: int = 12_000,
-    parse_ratio: float = 0.20,
-    anneal_parse_ratio: float = 0.45,
+    parse_ratio: float = 0.05,
+    anneal_parse_ratio: float = 0.10,
     vocab_size: int = 32768,
-    pack_window: int = 12_000,
+    batch_docs: int = 8_000,
     offline_smoke: bool = False,
     seed: int = 13,
 ) -> dict[str, Any]:
-    """CPU-Pod corpus builder writing `pretrain_train.bin`, `pretrain_hq_anneal.bin`, `pretrain_val.bin`,
-    `sft_train_v13.jsonl`, `sft_test_v13.jsonl`, `dpo_pairs_v13.jsonl` & `tokenizer_v13.json`!
-    """
+    """CPU-Pod corpus builder writing clean `<END>`-isolated binary shards + TIR SFT + DPO."""
     t0 = time.perf_counter()
     out_dir.mkdir(parents=True, exist_ok=True)
     analyzer = ItalianLinguisticAnalyzerV12(prefer_spacy=(not offline_smoke))
@@ -83,18 +325,18 @@ def build_cloud_corpus_v13(
         raw_stream: list[tuple[str, str, bool]] = []
         for doc in build_curated_pretrain_docs_v13(include_paired_parse_ratio=0.0, seed=seed) * 10:
             m = re.match(r"^\[([A-Za-z]+)\]\s*(.*)$", doc, re.S)
-            dom, body = (m.group(1), m.group(2)) if m else ("Cultura", doc)
+            dom, body = (m.group(1), m.group(2)) if m else ("Matematica", doc)
             raw_stream.append((dom, body, True))
         doc_iter = iter(raw_stream)
     else:
-        doc_iter = _stream_pretrain_docs_hf()
+        doc_iter = _stream_pretrain_docs_v13()
 
     tok_samples: list[str] = []
     buffered: list[tuple[str, str, bool]] = []
     tok_sample_cap = 200 if offline_smoke else 250_000
     for item in doc_iter:
         buffered.append(item)
-        tok_samples.append(f"[{item[0]}] {item[1]}")
+        tok_samples.append(item[1])
         if len(tok_samples) >= tok_sample_cap:
             break
 
@@ -109,7 +351,6 @@ def build_cloud_corpus_v13(
     tok.save(out_dir / "tokenizer_v13.json")
     print(f"[Corpus v13-TIR] Tokenizer saved: vocab={tok.vocab_size} backend={tok.backend}", flush=True)
 
-    packer = RelationalGraphPackerV11(target_cluster_tokens=2400, max_docs_per_cluster=5, min_sim=0.10, max_sim=0.85)
     train_bin = out_dir / "pretrain_train.bin"
     anneal_bin = out_dir / "pretrain_hq_anneal.bin"
     val_bin = out_dir / "pretrain_val.bin"
@@ -126,18 +367,19 @@ def build_cloud_corpus_v13(
     win_anneal: list[tuple[str, str]] = []
 
     with open(train_bin, "wb") as f_tr, open(anneal_bin, "wb") as f_an, open(val_bin, "wb") as f_va:
-        def _flush_window(win: list[tuple[str, str]], fh, key: str, ratio: float, is_val_split: bool = False) -> None:
+        def _flush_batch(win: list[tuple[str, str]], fh, key: str, ratio: float, is_val_split: bool = False) -> None:
             if not win:
                 return
-            paired_docs, new_sft = annotate_paired_parse_batch(win, analyzer, parse_ratio=ratio, seed=seed + stats["docs_seen"])
-            stats["parsed_docs"] += sum("<PARSE>" in d for d in paired_docs)
+            formatted, new_sft = format_v13_pretrain_batch(win, analyzer, parse_ratio=ratio, seed=seed + stats["docs_seen"])
+            stats["parsed_docs"] += sum("<PARSE>" in d for d in formatted)
             mined_parse_sft.extend(new_sft)
-            clusters, _ = packer.pack_clusters(paired_docs)
-            seqs = _encode_clusters_v13(tok, clusters)
+            enc_docs = tok.encode_batch(formatted, add_bos=False, add_end=True)
             flat_ids: list[int] = []
             val_ids: list[int] = []
-            for seq in seqs:
-                if is_val_split and stats["val_tokens"] < val_target_tokens and (len(val_ids) < 200_000):
+            for seq in enc_docs:
+                if not seq:
+                    continue
+                if is_val_split and stats["val_tokens"] < val_target_tokens and len(val_ids) < 200_000:
                     val_ids.extend(seq)
                     stats["val_tokens"] += len(seq)
                 else:
@@ -156,10 +398,10 @@ def build_cloud_corpus_v13(
                 win_train.append((dom, txt))
             if is_hq and stats["anneal_tokens"] < anneal_target_tokens:
                 win_anneal.append((dom, txt))
-            if len(win_train) >= pack_window:
-                _flush_window(win_train, f_tr, "train_tokens", ratio=parse_ratio, is_val_split=True)
-            if len(win_anneal) >= pack_window:
-                _flush_window(win_anneal, f_an, "anneal_tokens", ratio=anneal_parse_ratio, is_val_split=False)
+            if len(win_train) >= batch_docs:
+                _flush_batch(win_train, f_tr, "train_tokens", ratio=parse_ratio, is_val_split=True)
+            if len(win_anneal) >= batch_docs:
+                _flush_batch(win_anneal, f_an, "anneal_tokens", ratio=anneal_parse_ratio, is_val_split=False)
             if stats["docs_seen"] % 50_000 == 0:
                 dt = max(1.0, time.perf_counter() - t0)
                 print(
@@ -170,8 +412,8 @@ def build_cloud_corpus_v13(
             if stats["train_tokens"] >= train_target_tokens and stats["anneal_tokens"] >= anneal_target_tokens:
                 break
 
-        _flush_window(win_train, f_tr, "train_tokens", ratio=parse_ratio, is_val_split=True)
-        _flush_window(win_anneal, f_an, "anneal_tokens", ratio=anneal_parse_ratio, is_val_split=False)
+        _flush_batch(win_train, f_tr, "train_tokens", ratio=parse_ratio, is_val_split=True)
+        _flush_batch(win_anneal, f_an, "anneal_tokens", ratio=anneal_parse_ratio, is_val_split=False)
 
     all_ext = human_rows + mined_parse_sft
     sft_train = build_stratified_sft_v13(total_rows=sft_total_rows, seed=seed, external_human_rows=all_ext)
@@ -183,7 +425,7 @@ def build_cloud_corpus_v13(
     save_jsonl_v13(dpo_pairs, out_dir / "dpo_pairs_v13.jsonl")
 
     manifest = dict(
-        version="v13-TIR-13.3B-UnifiedLLM-PythonSymPy",
+        version="v13-TIR-13.3B-60IT-22PySymPy-18FineMath",
         vocab_size=tok.vocab_size,
         tokenizer_backend=tok.backend,
         parser_backend=analyzer.backend,
@@ -200,15 +442,15 @@ def build_cloud_corpus_v13(
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Build NeuroSleep v13-TIR 13.3B Corpus (CPU Pod Optimized)")
+    ap = argparse.ArgumentParser(description="Build NeuroSleep v13-TIR 13.3B Corpus (60% IT / 22% Python+SymPy / 18% FineMath)")
     ap.add_argument("--out", type=Path, default=Path("data_v13"))
     ap.add_argument("--train-tokens", type=int, default=11_500_000_000)
     ap.add_argument("--anneal-tokens", type=int, default=1_800_000_000)
     ap.add_argument("--val-tokens", type=int, default=25_000_000)
     ap.add_argument("--sft-rows", type=int, default=400_000)
     ap.add_argument("--dpo-pairs", type=int, default=12_000)
-    ap.add_argument("--parse-ratio", type=float, default=0.20)
-    ap.add_argument("--anneal-parse-ratio", type=float, default=0.45)
+    ap.add_argument("--parse-ratio", type=float, default=0.05)
+    ap.add_argument("--anneal-parse-ratio", type=float, default=0.10)
     ap.add_argument("--offline-smoke", action="store_true")
     args = ap.parse_args()
     build_cloud_corpus_v13(

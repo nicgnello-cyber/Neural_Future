@@ -35,15 +35,20 @@ from neurosleep.v12.reasoning_bridges_v12 import (
     sample_in_context_rag_sft_v12,
 )
 from neurosleep.v13.tir_math_v13 import (
+    build_curated_sympy_pretrain_docs_v13,
     build_dpo_pairs_v13,
     sample_conceptual_math_proof_sft_v13,
     sample_tir_math_sft_v13,
 )
 
 
-def build_curated_pretrain_docs_v13(include_paired_parse_ratio: float = 0.20, seed: int = 13) -> list[str]:
-    """All 9 curated pillars + Geo-Spatial 2D Map + Python AST `<PARSE>` + Cross-Domain `<REL>` Bridges."""
-    return build_curated_pretrain_docs_v12(include_paired_parse_ratio=include_paired_parse_ratio, seed=seed)
+def build_curated_pretrain_docs_v13(include_paired_parse_ratio: float = 0.08, seed: int = 13) -> list[str]:
+    """All 9 curated pillars + Geo-Spatial 2D Map + Python AST `<PARSE>` + Cross-Domain `<REL>` Bridges + SymPy Guide."""
+    rng = random.Random(seed)
+    docs = build_curated_pretrain_docs_v12(include_paired_parse_ratio=include_paired_parse_ratio, seed=seed)
+    docs.extend(build_curated_sympy_pretrain_docs_v13())
+    rng.shuffle(docs)
+    return docs
 
 
 def build_stratified_sft_v13(

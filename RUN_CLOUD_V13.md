@@ -15,15 +15,16 @@ cd Neural_Future
 PIP_BREAK_SYSTEM_PACKAGES=1 pip install -q tokenizers==0.21.4 datasets numpy spacy sympy
 python3 -m spacy download it_core_news_lg
 
-# Costruisce corpus 11,5B train (20% <PARSE>) + 1,8B High-IQ Anneal (45% <PARSE>) + 400k SFT TIR + 12k DPO!
+# Costruisce corpus 11,5B train (5% <PARSE>) + 1,8B High-IQ Anneal (10% <PARSE>) + 400k SFT TIR + 12k DPO!
+# Mix ottimizzato v13-TIR: 60% Italiano pulito (FineWeb2-HQ + Wiki cappata) / 22% Python+SymPy / 18% FineMath-4plus!
 python3 -u -m neurosleep.v13.cloud_corpus_v13 \
   --out /workspace/data_v13 \
   --train-tokens 11500000000 \
   --anneal-tokens 1800000000 \
   --sft-rows 400000 \
   --dpo-pairs 12000 \
-  --parse-ratio 0.20 \
-  --anneal-parse-ratio 0.45
+  --parse-ratio 0.05 \
+  --anneal-parse-ratio 0.10
 ```
 > Terminata la Fase 1, **termina il Pod CPU** (il Network Volume mantiene tutti i `~28 GB` pronti su `/workspace/data_v13`).
 

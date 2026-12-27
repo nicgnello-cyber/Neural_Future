@@ -8,7 +8,7 @@ import numpy as np
 import torch
 
 from neurosleep.v13.agentic_v13 import AgenticSolverV13, strip_think_spans_v13
-from neurosleep.v13.cloud_corpus_v13 import build_cloud_corpus_v13
+from neurosleep.v13.cloud_corpus_v13 import build_cloud_corpus_v13, format_v13_pretrain_batch
 from neurosleep.v13.corpus_v13 import (
     build_curated_pretrain_docs_v13,
     build_stratified_sft_v13,
@@ -17,6 +17,9 @@ from neurosleep.v13.corpus_v13 import (
 from neurosleep.v13.llm_v13 import LLM_PRESETS_V13, LLMConfigV13, NeuroSleepLLMv13
 from neurosleep.v13.python_sandbox_v13 import run_python_sandbox_v13, validate_sandbox_ast_v13
 from neurosleep.v13.tir_math_v13 import (
+    _sample_tir_multistep_sft,
+    _sample_tir_self_correction_sft,
+    build_curated_sympy_pretrain_docs_v13,
     build_dpo_pairs_v13,
     sample_conceptual_math_proof_sft_v13,
     sample_tir_math_sft_v13,
@@ -119,17 +122,43 @@ def test_tir_math_conceptual_proofs_sft_and_dpo_v13() -> None:
         assert "<PYTHON>" not in row["response"]
         assert "<THINK>" in row["response"] and "</THINK>" in row["response"]
 
-    # 2. Live Sandbox-Verified TIR Math (`<PYTHON>` + exact `<OBS>`)
+    # 2. Live Sandbox-Verified TIR Math (`<PYTHON>` + exact `<OBS>`, incl. 2-step & self-correction!)
     for _ in range(50):
         row = sample_tir_math_sft_v13(rng)
         assert row["source"] == "tir_python"
-        m_py = re.search(r"<PYTHON>\s*(.*?)\s*</PYTHON>", row["response"], re.S)
-        m_obs = re.search(r"<OBS>\s*(.*?)\s*</OBS>", row["response"], re.S)
-        assert m_py and m_obs
-        sb = run_python_sandbox_v13(m_py.group(1))
-        assert sb.ok and sb.output == m_obs.group(1).strip()
+        py_blocks = re.findall(r"<PYTHON>\s*(.*?)\s*</PYTHON>", row["response"], re.S)
+        obs_blocks = re.findall(r"<OBS>\s*(.*?)\s*</OBS>", row["response"], re.S)
+        assert len(py_blocks) >= 1 and len(py_blocks) == len(obs_blocks)
+        # Final `<PYTHON>` block MUST always execute cleanly and match final `<OBS>`!
+        sb_last = run_python_sandbox_v13(py_blocks[-1])
+        assert sb_last.ok and sb_last.output == obs_blocks[-1].strip()
         th, cleaned = strip_think_spans_v13(row["response"])
         assert len(th) > 4 and "<THINK>" not in cleaned
+
+    # 2b. Dedicated checks for SymPy pretrain docs, 2-step multi-step TIR & sandbox self-correction!
+    sympy_docs = build_curated_sympy_pretrain_docs_v13()
+    assert len(sympy_docs) >= 3 and any("reduce_inequalities" in d for d in sympy_docs)
+    for _ in range(15):
+        ms = _sample_tir_multistep_sft(rng)
+        assert len(re.findall(r"<PYTHON>", ms["response"])) == 2
+        sc = _sample_tir_self_correction_sft(rng)
+        assert len(re.findall(r"<PYTHON>", sc["response"])) == 2 and "ERRORE:" in sc["response"]
+        last_py = re.findall(r"<PYTHON>\s*(.*?)\s*</PYTHON>", sc["response"], re.S)[-1]
+        assert run_python_sandbox_v13(last_py).ok
+
+    # 2c. Clean v13 pretrain formatting: unparsed docs have NO forced `[Cultura]` prefix!
+    from neurosleep.v12.linguistic_parser_v12 import ItalianLinguisticAnalyzerV12
+    an = ItalianLinguisticAnalyzerV12(prefer_spacy=False)
+    clean_out, _ = format_v13_pretrain_batch(
+        [("Cultura", "La Francia si trova nell'Europa occidentale e confina con l'Italia.")],
+        an, parse_ratio=0.0, seed=13,
+    )
+    assert not clean_out[0].startswith("[Cultura]")
+    parsed_out, _ = format_v13_pretrain_batch(
+        [("Cultura", "La Francia si trova nell'Europa occidentale e confina con l'Italia.")],
+        an, parse_ratio=1.0, seed=13,
+    )
+    assert "<PARSE>" in parsed_out[0] and "[None]" not in parsed_out[0]
 
     # 3. Stratified SFT balance & Python-Tool Protected DPO (>= 50% `<PYTHON>`)
     sft = build_stratified_sft_v13(total_rows=400, seed=13)
@@ -156,7 +185,7 @@ def test_full_3_stage_v13_pipeline_muon_resume_and_offline_corpus(tmp_path) -> N
         sft_total_rows=60,
         dpo_pairs_count=20,
         parse_ratio=0.35,
-        pack_window=40,
+        batch_docs=40,
         offline_smoke=True,
         seed=13,
     )

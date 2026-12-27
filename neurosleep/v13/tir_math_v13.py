@@ -17,6 +17,41 @@ from neurosleep.v13.python_sandbox_v13 import run_python_sandbox_v13
 
 
 # ---------------------------------------------------------------------------
+# 0. Curated SymPy + Python Mathematical Pretraining Guide (teaches exact idioms!)
+# ---------------------------------------------------------------------------
+
+CURATED_SYMPY_PRETRAIN_DOCS_V13: tuple[str, ...] = (
+    (
+        "Guida rapida Python e SymPy per il calcolo simbolico esatto: in Python l'elevamento a potenza si scrive `**` (mai `^`, che è lo XOR bit-a-bit). "
+        "Con SymPy le variabili `x, y, z` e le funzioni `Eq, solve, solveset, Reals, reduce_inequalities, simplify, expand, factor, diff, integrate, limit, sqrt, ln, exp, sin, cos, Matrix, Rational, Fraction` sono pronte all'uso.\n"
+        "Esempi chiave:\n"
+        "- Equazione di secondo grado: `solve(Eq(x**2 - 9, 0), x)` -> `[-3, 3]`\n"
+        "- Soluzioni reali soltanto: `solveset(Eq(x**2 + 4, 0), x, domain=Reals)` -> `EmptySet`\n"
+        "- Disequazione: `reduce_inequalities(x**2 > 4, x)` -> `(-oo < x) & (x < -2) | ((2 < x) & (x < oo))`"
+    ),
+    (
+        "Calcolo differenziale, integrale, radici e matrici esatte in SymPy:\n"
+        "- Derivata prima e seconda: `diff(ln(x), x)` -> `1/x`; `diff(sin(3*x), x)` -> `3*cos(3*x)`\n"
+        "- Integrale indefinito: `integrate(6*x**2, x)` -> `2*x**3` (aggiungendo `+ C`)\n"
+        "- Limite notevole: `limit(sin(5*x)/x, x, 0)` -> `5`\n"
+        "- Radicali semplificati: `simplify(sqrt(12))` -> `2*sqrt(3)`\n"
+        "- Frazioni esatte senza errori in virgola mobile: `Fraction(1, 3) + Fraction(1, 6)` -> `1/2`\n"
+        "- Determinante di matrice 2x2: `Matrix([[3, 1], [2, 4]]).det()` -> `10`"
+    ),
+    (
+        "Modellizzazione matematica prima del calcolo: per risolvere un problema a parole in modo affidabile, conviene prima identificare l'incognita `x`, "
+        "scrivere la relazione fisica o geometrica (ad esempio `s = v * t`, `F = m * a`, `Ec = (1/2) * m * v**2`, `V = R * I`, `C1 * V1 = C2 * V2`, `2*(b + h) = P`), "
+        "controllare le unità di misura e poi affidare a Python/SymPy la risoluzione numerica o simbolica e la verifica per sostituzione."
+    ),
+)
+
+
+def build_curated_sympy_pretrain_docs_v13() -> list[str]:
+    """Return clean SymPy & mathematical-modeling reference docs for v13 pretraining & Anneal."""
+    return list(CURATED_SYMPY_PRETRAIN_DOCS_V13)
+
+
+# ---------------------------------------------------------------------------
 # 1. Pure Conceptual Mathematical Reasoning & Anti-Parrot Proofs (ZERO Python Tool!)
 # ---------------------------------------------------------------------------
 
@@ -55,10 +90,13 @@ _CONCEPTUAL_MATH_QA_IT: tuple[tuple[str, str, str], ...] = (
 
 
 def sample_conceptual_math_proof_sft_v13(rng: random.Random) -> dict[str, Any]:
-    """Pure conceptual math reasoning & ALL anti-parrot proof controls (NO Python tool!)."""
+    """Pure conceptual math reasoning, modeling setup & ALL anti-parrot proof controls (NO Python tool!)."""
     kind = rng.choices(
-        ["concept_qa", "alpha_parity", "alpha_trans", "premise_ablation", "false_conjecture", "alien_axiom"],
-        weights=[22, 16, 14, 16, 16, 16],
+        [
+            "concept_qa", "modeling_setup", "method_choice",
+            "alpha_parity", "alpha_trans", "premise_ablation", "false_conjecture", "alien_axiom",
+        ],
+        weights=[16, 15, 13, 12, 10, 12, 11, 11],
     )[0]
 
     if kind == "concept_qa":
@@ -69,6 +107,74 @@ def sample_conceptual_math_proof_sft_v13(rng: random.Random) -> dict[str, Any]:
             "answerable": True,
             "source": "math_conceptual",
         }
+
+    if kind == "modeling_setup":
+        sub = rng.choice(["tariffa", "rettangolo", "soglia_budget", "velocita_incontro"])
+        if sub == "tariffa":
+            fisso, orario, tot = rng.randint(5, 30), rng.randint(2, 12), rng.randint(40, 150)
+            prompt = (
+                f"Imposta l'equazione per questo problema SENZA risolverla numericamente, spiegando il significato di ogni termine: "
+                f"un servizio costa {fisso} euro fissi più {orario} euro all'ora e la spesa totale è {tot} euro."
+            )
+            resp = (
+                f"<THINK> Identifico l'incognita x (ore) e sommo quota fissa + quota variabile = totale. </THINK> "
+                f"Chiamando `x` il numero di ore di utilizzo, l'equazione è: `{fisso} + {orario}*x = {tot}`. "
+                f"Qui `{fisso}` è il costo fisso iniziale, `{orario}*x` è il costo proporzionale alle ore e `{tot}` è la spesa complessiva."
+            )
+        elif sub == "rettangolo":
+            k, p = rng.choice([2, 3, 4]), rng.randint(24, 90)
+            prompt = (
+                f"Imposta l'equazione (senza fare i conti finali) per trovare le dimensioni di un rettangolo "
+                f"che ha perimetro {p} cm e base pari a {k} volte l'altezza."
+            )
+            resp = (
+                f"<THINK> Indico con h l'altezza, quindi la base è {k}*h e il perimetro è 2*(base + altezza). </THINK> "
+                f"Posta `h` uguale all'altezza, la base vale `{k}*h`. Poiché il perimetro è la somma di due basi e due altezze, "
+                f"l'equazione è `2*(h + {k}*h) = {p}` (equivalente a `{2*(k+1)}*h = {p}`). Una volta nota `h`, l'area sarà `A = h * ({k}*h)`."
+            )
+        elif sub == "soglia_budget":
+            mese, att, bud = rng.randint(5, 25), rng.randint(10, 50), rng.randint(100, 300)
+            prompt = (
+                f"Quale disequazione descrive il numero di mesi `x` per cui un abbonamento da {mese} euro/mese "
+                f"con {att} euro di attivazione non supera un budget di {bud} euro? Spiega senza calcolare."
+            )
+            resp = (
+                f"<THINK> 'Non supera' significa minore o uguale (<=), quindi costo totale <= budget. </THINK> "
+                f"La disequazione è `{att} + {mese}*x <= {bud}` con il vincolo `x >= 0`: `{att}` è il costo una tantum, "
+                f"`{mese}*x` è la spesa dopo `x` mesi e `<= {bud}` impone di restare entro il budget massimo."
+            )
+        else:
+            v1, v2, dist = rng.randint(40, 90), rng.randint(50, 110), rng.randint(150, 500)
+            prompt = (
+                f"Due treni partono contemporaneamente da due stazioni distanti {dist} km andando uno incontro all'altro "
+                f"a {v1} km/h e {v2} km/h. Imposta l'equazione per il tempo di incontro `t` e spiega perché funziona."
+            )
+            resp = (
+                f"<THINK> Andando incontro, le distanze percorse dai due treni si sommano fino a coprire {dist} km. </THINK> "
+                f"Nel tempo `t` il primo treno percorre `{v1}*t` e il secondo `{v2}*t`. Si incontrano quando la somma delle distanze eguaglia "
+                f"la distanza iniziale: `{v1}*t + {v2}*t = {dist}`, cioè `({v1} + {v2})*t = {dist}`."
+            )
+        return {"prompt": prompt, "response": resp, "answerable": True, "source": "math_conceptual"}
+
+    if kind == "method_choice":
+        q, th, ans = rng.choice([
+            (
+                "Per sapere in quale istante una palla lanciata verso l'alto raggiunge l'altezza massima conoscendo s(t), serve una derivata, un integrale o una disequazione? Giustifica.",
+                "Nel punto di massimo l'altezza smette di crescere e inizia a scendere: la velocità istantanea s'(t) si annulla.",
+                "Serve una **derivata** (e poi un'equazione): la velocità istantanea è la derivata prima `v(t) = s'(t)`, e l'altezza massima si raggiunge nell'istante in cui `s'(t) = 0` (con `s''(t) < 0`).",
+            ),
+            (
+                "Conoscendo la velocità variabile v(t) di un'auto in ogni istante tra t=0 e t=10 s, quale strumento matematico serve per trovare la distanza totale percorsa?",
+                "La distanza accumulata da una velocità variabile è l'area sotto il grafico di v(t).",
+                "Serve un **integrale definito** (`∫ v(t) dt` tra 0 e 10): sommare gli spostamenti infinitesimi `v(t)·dt` su tutto l'intervallo restituisce lo spazio totale percorso.",
+            ),
+            (
+                "Per scoprire da quale quantità di pezzi venduti in poi un'azienda passa in utile (ricavi > costi), serve una derivata, un integrale o una disequazione?",
+                "Chiediamo per quali valori di q vale Ricavi(q) > Costi(q): è un confronto d'ordine.",
+                "Serve una **disequazione** (`R(q) > C(q)`), perché non cerchiamo un solo punto ma l'intero intervallo di quantità `q` in cui i ricavi superano strettamente i costi.",
+            ),
+        ])
+        return {"prompt": q, "response": f"<THINK> {th} </THINK> {ans}", "answerable": True, "source": "math_conceptual"}
 
     v1, v2, v3 = rng.choice([("p", "q", "r"), ("a", "b", "c"), ("u", "v", "w"), ("m", "n", "s")])
 
@@ -183,8 +289,137 @@ def _tir_row(prompt: str, think: str, py_code: str, answer_fn) -> dict[str, Any]
     return {"prompt": prompt, "response": response, "answerable": True, "source": "tir_python"}
 
 
+def _sample_tir_multistep_sft(rng: random.Random) -> dict[str, Any]:
+    """2-step TIR reasoning: Step 1 solves for intermediate unknown, Step 2 computes/verifies final quantity LIVE!"""
+    sub = rng.choice(["rect_area_verify", "quad_sum_prod", "circle_from_circ"])
+    if sub == "rect_area_verify":
+        h_true = rng.randint(3, 14)
+        k = rng.choice([2, 3, 4])
+        perim = 2 * (h_true + k * h_true)
+        c1 = f"solve(Eq(2*(x + {k}*x), {perim}), x)[0]"
+        r1 = run_python_sandbox_v13(c1)
+        assert r1.ok
+        c2 = f"h = {r1.output}; b = {k}*h; print(f'b={{b}}, area={{b*h}}, check_P={{2*(b+h)}}')"
+        r2 = run_python_sandbox_v13(c2)
+        assert r2.ok
+        prompt = f"Un rettangolo ha la base pari a {k} volte l'altezza e perimetro {perim} cm. Trova altezza, base, area e verifica il perimetro."
+        resp = (
+            f"<THINK> Passo 1: imposto 2*(x + {k}*x) = {perim} per trovare l'altezza x. </THINK> "
+            f"<PYTHON> {c1} </PYTHON> <OBS> {r1.output} </OBS> "
+            f"<THINK> Passo 2: ora calcolo base = {k}*{r1.output}, area = b*h e verifico il perimetro. </THINK> "
+            f"<PYTHON> {c2} </PYTHON> <OBS> {r2.output} </OBS> "
+            f"L'altezza è {r1.output} cm e quindi: {r2.output} (perimetro verificato)."
+        )
+        return {"prompt": prompt, "response": resp, "answerable": True, "source": "tir_python", "subsource": "tir_multistep"}
+
+    if sub == "quad_sum_prod":
+        r1_v, r2_v = rng.randint(-7, 7), rng.randint(-7, 7)
+        while r1_v == r2_v:
+            r2_v = rng.randint(-7, 7)
+        b_c = -(r1_v + r2_v)
+        c_c = r1_v * r2_v
+        c1 = f"solve(Eq(x**2 + ({b_c})*x + ({c_c}), 0), x)"
+        res1 = run_python_sandbox_v13(c1)
+        assert res1.ok
+        c2 = f"sols = {res1.output}; print('somma=', sum(sols), 'prodotto=', sols[0]*sols[1])"
+        res2 = run_python_sandbox_v13(c2)
+        assert res2.ok
+        prompt = f"Trova le soluzioni di x^2 + ({b_c})*x + ({c_c}) = 0 e verifica la loro somma e il loro prodotto."
+        resp = (
+            f"<THINK> Passo 1: risolvo l'equazione di secondo grado con SymPy. </THINK> "
+            f"<PYTHON> {c1} </PYTHON> <OBS> {res1.output} </OBS> "
+            f"<THINK> Passo 2: verifico somma e prodotto delle radici (formule di Viète). </THINK> "
+            f"<PYTHON> {c2} </PYTHON> <OBS> {res2.output} </OBS> "
+            f"Le soluzioni sono {res1.output}, con {res2.output}."
+        )
+        return {"prompt": prompt, "response": resp, "answerable": True, "source": "tir_python", "subsource": "tir_multistep"}
+
+    # Linear system + evaluate expression
+    x0, y0 = rng.randint(1, 8), rng.randint(1, 8)
+    s_xy = x0 + y0
+    d_xy = x0 - y0
+    c1 = f"solve([Eq(x + y, {s_xy}), Eq(x - y, {d_xy})], (x, y))"
+    res1 = run_python_sandbox_v13(c1)
+    assert res1.ok
+    c2 = f"{x0}**2 + {y0}**2"
+    res2 = run_python_sandbox_v13(c2)
+    assert res2.ok
+    prompt = f"Due numeri x e y hanno somma {s_xy} e differenza x - y = {d_xy}. Trova x, y e calcola x^2 + y^2."
+    resp = (
+        f"<THINK> Passo 1: risolvo il sistema lineare x + y = {s_xy}, x - y = {d_xy}. </THINK> "
+        f"<PYTHON> {c1} </PYTHON> <OBS> {res1.output} </OBS> "
+        f"<THINK> Passo 2: sostituisco x={x0} e y={y0} per calcolare x^2 + y^2. </THINK> "
+        f"<PYTHON> {c2} </PYTHON> <OBS> {res2.output} </OBS> "
+        f"I due numeri sono {res1.output} e la somma dei loro quadrati vale {res2.output}."
+    )
+    return {"prompt": prompt, "response": resp, "answerable": True, "source": "tir_python", "subsource": "tir_multistep"}
+
+
+def _sample_tir_self_correction_sft(rng: random.Random) -> dict[str, Any]:
+    """2-step TIR Self-Correction: Turn 1 hits a real sandbox error -> model diagnoses in `<THINK>` and fixes in Turn 2!"""
+    sub = rng.choice(["blocked_import", "caret_power", "syntax_typo"])
+    if sub == "blocked_import":
+        rad = rng.choice([2, 3, 5]) * (rng.randint(2, 6) ** 2)
+        bad_code = f"import sympy; sympy.simplify(sympy.sqrt({rad}))"
+        r_bad = run_python_sandbox_v13(bad_code)
+        assert not r_bad.ok
+        good_code = f"simplify(sqrt({rad}))"
+        r_good = run_python_sandbox_v13(good_code)
+        assert r_good.ok
+        prompt = f"Semplifica la radice quadrata di {rad}."
+        resp = (
+            f"<THINK> Uso SymPy per semplificare sqrt({rad}). </THINK> "
+            f"<PYTHON> {bad_code} </PYTHON> <OBS> ERRORE: {r_bad.error} </OBS> "
+            f"<THINK> La sandbox vieta import perché simplify e sqrt sono già precaricati: ripeto senza import. </THINK> "
+            f"<PYTHON> {good_code} </PYTHON> <OBS> {r_good.output} </OBS> "
+            f"La forma semplificata esatta è {r_good.output}."
+        )
+        return {"prompt": prompt, "response": resp, "answerable": True, "source": "tir_python", "subsource": "tir_self_correct"}
+
+    if sub == "caret_power":
+        r = rng.randint(2, 10)
+        bad_code = f"solve(Eq(x^2 - {r*r}, 0), x)"
+        r_bad = run_python_sandbox_v13(bad_code)
+        assert not r_bad.ok
+        good_code = f"solve(Eq(x**2 - {r*r}, 0), x)"
+        r_good = run_python_sandbox_v13(good_code)
+        assert r_good.ok
+        prompt = f"Risolvi l'equazione x^2 - {r*r} = 0"
+        resp = (
+            f"<THINK> Imposto l'equazione quadratica in SymPy. </THINK> "
+            f"<PYTHON> {bad_code} </PYTHON> <OBS> ERRORE: {r_bad.error} </OBS> "
+            f"<THINK> In Python la potenza si scrive ** e non ^: correggo subito in x**2. </THINK> "
+            f"<PYTHON> {good_code} </PYTHON> <OBS> {r_good.output} </OBS> "
+            f"Le soluzioni dell'equazione sono {r_good.output}."
+        )
+        return {"prompt": prompt, "response": resp, "answerable": True, "source": "tir_python", "subsource": "tir_self_correct"}
+
+    # syntax_typo (missing `*` between coefficient and `x`: `3x + b = c`)
+    a, b, c = rng.randint(2, 9), rng.randint(1, 15), rng.randint(16, 50)
+    bad_code = f"solve(Eq({a}x + {b}, {c}), x)"
+    r_bad = run_python_sandbox_v13(bad_code)
+    assert not r_bad.ok
+    good_code = f"solve(Eq({a}*x + {b}, {c}), x)"
+    r_good = run_python_sandbox_v13(good_code)
+    assert r_good.ok
+    prompt = f"Risolvi {a}x + {b} = {c}"
+    resp = (
+        f"<THINK> Risolvo l'equazione lineare con SymPy. </THINK> "
+        f"<PYTHON> {bad_code} </PYTHON> <OBS> ERRORE: {r_bad.error} </OBS> "
+        f"<THINK> Errore di sintassi: in Python serve la moltiplicazione esplicita {a}*x. Correggo. </THINK> "
+        f"<PYTHON> {good_code} </PYTHON> <OBS> {r_good.output} </OBS> "
+        f"La soluzione è x = {r_good.output.strip('[]')}."
+    )
+    return {"prompt": prompt, "response": resp, "answerable": True, "source": "tir_python", "subsource": "tir_self_correct"}
+
+
 def sample_tir_math_sft_v13(rng: random.Random) -> dict[str, Any]:
-    """Sample a Tool-Integrated Reasoning example verified LIVE in `run_python_sandbox_v13`."""
+    """Sample a Tool-Integrated Reasoning example verified LIVE in `run_python_sandbox_v13` (incl. 2-step & self-correction!)."""
+    r_mode = rng.random()
+    if r_mode < 0.08:
+        return _sample_tir_multistep_sft(rng)
+    if r_mode < 0.15:
+        return _sample_tir_self_correction_sft(rng)
     kind = rng.choices(
         [
             "arith_exact", "eq_linear", "eq_quad", "eq_cubic", "eq_system",
