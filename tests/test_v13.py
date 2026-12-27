@@ -20,6 +20,7 @@ from neurosleep.v13.math_logic_pack_v13 import (
     build_curated_advanced_math_logic_docs_v13,
     sample_advanced_logic_and_proofs_v13,
     sample_advanced_tir_math_v13,
+    sample_deep_reasoning_sft_v13,
     sample_multiturn_math_python_sft_v13,
     sample_self_doubt_sft_v13,
 )
@@ -46,7 +47,7 @@ from neurosleep.v13.tokenizer_v13 import (
     THINK_ID,
     TokenizerV13,
 )
-from neurosleep.v13.train_v13 import train_dpo_v13, train_pretrain_v13, train_sft_v13
+from neurosleep.v13.train_v13 import train_dpo_v13, train_grpo_v13, train_pretrain_v13, train_sft_v13
 
 
 def test_tokenizer_v13_atomic_symbols_and_protocol() -> None:
@@ -185,12 +186,12 @@ def test_tir_math_conceptual_proofs_sft_and_dpo_v13() -> None:
 
     # 3. Stratified SFT balance & Python-Tool Protected DPO (>= 50% `<PYTHON>`)
     sft = build_stratified_sft_v13(total_rows=400, seed=13)
-    tir_frac = sum(r["source"] == "tir_python" for r in sft) / len(sft)
+    tir_frac = sum(r["source"] in ("tir_python", "deep_reasoning") for r in sft) / len(sft)
     conc_frac = sum(r["source"] == "math_conceptual" for r in sft) / len(sft)
     py_frac = sum(r["source"].startswith("python_") for r in sft) / len(sft)
-    assert 0.19 <= tir_frac <= 0.25, f"TIR frac drifted: {tir_frac:.2f}"
+    assert 0.24 <= tir_frac <= 0.32, f"TIR+Deep frac drifted: {tir_frac:.2f}"
     assert 0.08 <= conc_frac <= 0.13, f"Conceptual math frac drifted: {conc_frac:.2f}"
-    assert 0.10 <= py_frac <= 0.16, f"Python coding frac drifted: {py_frac:.2f}"
+    assert 0.09 <= py_frac <= 0.16, f"Python coding frac drifted: {py_frac:.2f}"
 
     dpo = build_dpo_pairs_v13(count=100, seed=13)
     assert sum("<PYTHON>" in p["chosen"] for p in dpo) / len(dpo) >= 0.48
@@ -240,11 +241,15 @@ def test_full_3_stage_v13_pipeline_muon_resume_and_offline_corpus(tmp_path) -> N
     rs2 = train_sft_v13(data_dir, out_dir / "llm_v13_sft.pt", out_dir, steps=3, micro_batch=2, grad_accum=1, lr=3e-4, n_latent=1, eval_every=2, device="cpu")
     assert rs2["resumed_from"] == 2 and rs2["steps"] == 3
 
-    # Stage 3: Short DPO
-    rd = train_dpo_v13(data_dir, out_dir / "llm_v13_sft_best.pt", out_dir, steps=2, micro_batch=2, grad_accum=1, lr=5e-5, device="cpu")
+    # Stage 3: Verified GRPO RL (`train_grpo_v13`)
+    rg = train_grpo_v13(data_dir, out_dir / "llm_v13_sft_best.pt", out_dir, steps=2, group_size=2, grpo_max_new=16, lr=1e-5, device="cpu")
+    assert rg["steps"] == 2 and (out_dir / "llm_v13_grpo.pt").exists()
+
+    # Stage 4: Short DPO
+    rd = train_dpo_v13(data_dir, out_dir / "llm_v13_grpo.pt", out_dir, steps=2, micro_batch=2, grad_accum=1, lr=5e-5, device="cpu")
     assert rd["steps"] == 2 and (out_dir / "llm_v13_dpo.pt").exists()
 
-    # Stage 4: Permanent Eval Gate (`eval_v13.py`) + Active Self-Doubt Recheck smoke!
+    # Stage 5: Permanent Eval Gate (`eval_v13.py`) + Active Self-Doubt & `think_more` smoke!
     ev = run_eval_v13(data_dir, out_dir / "llm_v13_dpo.pt", out_path=out_dir / "eval_v13.json", max_new=8, device="cpu")
     assert (out_dir / "eval_v13.json").exists() and 0.0 <= ev["epistemic_auroc"] <= 1.0
 
@@ -253,7 +258,9 @@ def test_full_3_stage_v13_pipeline_muon_resume_and_offline_corpus(tmp_path) -> N
     model.load_state_dict(ck["model"])
     solver = AgenticSolverV13(model, tok, device="cpu", n_latent=1)
     res = solver.solve("Quanto fa 774*978?", max_new_per_turn=10, enable_self_doubt_recheck=True)
+    res_tm = solver.solve("Risolvi x^2-1=0", max_new_per_turn=10, think_more=True)
     assert isinstance(res.answer, str) and isinstance(res.uncertain, bool)
+    assert isinstance(res_tm.answer, str) and res_tm.self_checked is True
 
 
 def test_frontier720m_v13_fits_rtx3050_4gb_bf16() -> None:
@@ -384,3 +391,14 @@ def test_self_doubting_and_multiturn_math_python_v13() -> None:
     assert all(r["source"] == "multiturn_math_py" and "<TURN>" in r["prompt"] for r in mt_rows)
     assert any("def " in r["response"] and "if not xs" in r["response"] for r in mt_rows)
     assert any("<PYTHON>" in r["response"] for r in mt_rows)
+
+    # Deep multi-step structured `<THINK>` SFT examples (5+ reasoning steps, live sandbox verified!)
+    deep_rows = [sample_deep_reasoning_sft_v13(rng) for _ in range(25)]
+    assert all(r["source"] == "deep_reasoning" and len(r["response"]) > 350 for r in deep_rows)
+    assert any("1." in r["response"] and "5." in r["response"] for r in deep_rows)
+    for r in deep_rows:
+        py_bs = re.findall(r"<PYTHON>\s*(.*?)\s*</PYTHON>", r["response"], re.S)
+        obs_bs = re.findall(r"<OBS>\s*(.*?)\s*</OBS>", r["response"], re.S)
+        for pb, ob in zip(py_bs, obs_bs):
+            sb = run_python_sandbox_v13(pb)
+            assert sb.ok and sb.output == ob.strip()

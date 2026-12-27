@@ -23,7 +23,9 @@ import torch
 import torch.nn.functional as F
 
 from neurosleep.v12.train_v12 import HybridMuonAdamWV12, _build_adamw, _enable_fast_math, _wsd_lr
+from neurosleep.v13.agentic_v13 import AgenticSolverV13
 from neurosleep.v13.llm_v13 import LLM_PRESETS_V13, LLMConfigV13, NeuroSleepLLMv13
+from neurosleep.v13.python_sandbox_v13 import run_python_sandbox_v13
 from neurosleep.v13.tir_math_v13 import build_dpo_pairs_v13
 from neurosleep.v13.tokenizer_v13 import BOS_ID, END_ID, PAD_ID, TokenizerV13
 
@@ -286,7 +288,7 @@ def train_sft_v13(
         seqs, masks, p_last = [], [], []
         for p_ids, r_ids in zip(p_raw, r_raw):
             p_clean = ([BOS_ID] + p_ids)[:1024]
-            r_clean = (r_ids + [END_ID])[:512]
+            r_clean = (r_ids + [END_ID])[:1024]
             seqs.append(p_clean + r_clean)
             masks.append([0] * len(p_clean) + [1] * len(r_clean))
             p_last.append(len(p_clean) - 1)
@@ -382,7 +384,169 @@ def train_sft_v13(
 
 
 # ---------------------------------------------------------------------------
-# Stage 13.3: Short Python-Tool Protected DPO
+# Stage 13.3: Verified GRPO (DeepSeek-R1-Style RL with Live Python/SymPy Sandbox Rewards!)
+# ---------------------------------------------------------------------------
+
+def _sample_grpo_verifiable_task_v13(rng: random.Random) -> dict[str, Any]:
+    """Generate a verifiable math/C.E./logic task where the sandbox checks exact correctness objectively."""
+    kind = rng.choice(["big_mul", "quad_eq", "fratta_ce", "ineq_quad", "deriv_ln", "count_sym", "impossible_tri"])
+    if kind == "big_mul":
+        a, b = rng.randint(120, 999), rng.randint(120, 999)
+        return {"prompt": f"Quanto fa {a}*{b}?", "expected": [str(a * b)], "require_ce": False, "require_py": True}
+    if kind == "quad_eq":
+        r = rng.randint(2, 12)
+        return {"prompt": f"Risolvi x^2 - {r*r} = 0", "expected": [f"-{r}", str(r)], "require_ce": False, "require_py": True}
+    if kind == "fratta_ce":
+        b = rng.randint(2, 9)
+        return {"prompt": f"Risolvi (x^2 - {b*b}) / (x - {b}) = 0 indicando le C.E.", "expected": [f"-{b}"], "require_ce": True, "require_py": True}
+    if kind == "ineq_quad":
+        r = rng.randint(2, 10)
+        return {"prompt": f"Risolvi la disequazione x^2 > {r*r}", "expected": [f"-{r}", str(r)], "require_ce": False, "require_py": True}
+    if kind == "deriv_ln":
+        k = rng.randint(2, 9)
+        return {"prompt": f"Calcola la derivata di {k}*ln(x)", "expected": [f"{k}/x"], "require_ce": False, "require_py": True}
+    if kind == "count_sym":
+        cnt = rng.randint(6, 20)
+        s = "+" * cnt
+        return {"prompt": f"conta i simboli: {s}", "expected": [str(cnt)], "require_ce": False, "require_py": True}
+    a, b = rng.randint(2, 5), rng.randint(2, 5)
+    c = a + b + rng.randint(2, 6)
+    return {
+        "prompt": f"Calcola l'area di un triangolo con lati {a} cm, {b} cm e {c} cm.",
+        "expected": ["impossibil", "disuguaglianza", "non esiste"],
+        "require_ce": False,
+        "require_py": False,
+    }
+
+
+def _score_grpo_rollout_v13(res, task: dict[str, Any]) -> float:
+    """Pure verifiable reward in `[0.0, 1.0]` — rewards truth, clean `<THINK>`, valid `<PYTHON>` & C.E., NEVER a fixed thought length!"""
+    reward = 0.0
+    raw = res.raw_trace
+    ans_low = res.answer.lower()
+    obs_all = " ".join(tc.output for tc in res.tool_calls if tc.ok)
+
+    # 1. Ground-truth exactness (`+0.55`)
+    if task["require_py"]:
+        hit = all((exp in res.answer or exp in obs_all) for exp in task["expected"])
+    else:
+        hit = any(exp in ans_low for exp in task["expected"])
+    if hit:
+        reward += 0.55
+
+    # 2. Well-formed `<THINK>...</THINK>` (`+0.15`, model freely decides length!)
+    if "<THINK>" in raw and "</THINK>" in raw and len(res.thought) >= 6:
+        reward += 0.15
+
+    # 3. Clean tool discipline (`+0.15`): error-free `<PYTHON>` when math needed, zero unwanted tool on impossible/logic!
+    if task["require_py"]:
+        if res.tool_calls and all(tc.ok for tc in res.tool_calls):
+            reward += 0.15
+    else:
+        if len(res.tool_calls) == 0:
+            reward += 0.15
+
+    # 4. C.E. / domain rigor (`+0.15`)
+    if task["require_ce"]:
+        if "c.e." in ans_low or "condizioni di esistenza" in ans_low or "!=" in raw:
+            reward += 0.15
+    elif hit:
+        reward += 0.15
+    return reward
+
+
+def train_grpo_v13(
+    data_dir: Path,
+    sft_ckpt: Path,
+    out_dir: Path,
+    steps: int = 300,
+    group_size: int = 4,
+    grpo_max_new: int = 512,
+    lr: float = 1.5e-5,
+    kl_beta: float = 0.04,
+    seed: int = 13,
+    device: str | None = None,
+) -> dict[str, Any]:
+    """Verified GRPO RL stage: model freely expands `<THINK>` + calls live `<PYTHON>` sandbox, rewarded purely by verified correctness!"""
+    _enable_fast_math()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    use_cuda = dev.type == "cuda"
+    rng = random.Random(seed + 5500)
+
+    tok = TokenizerV13.load(data_dir / "tokenizer_v13.json")
+    ck = torch.load(sft_ckpt, map_location="cpu", weights_only=False)
+    cfg = LLMConfigV13(**ck["cfg"])
+    cfg.use_checkpoint = False
+    model = NeuroSleepLLMv13(cfg).to(dev)
+    model.load_state_dict(ck["model"])
+    ref_model = copy.deepcopy(model).eval()
+    for p in ref_model.parameters():
+        p.requires_grad_(False)
+
+    opt = _build_adamw(model, lr=lr, weight_decay=0.01, betas=(0.9, 0.98), use_cuda=use_cuda)
+    t0 = time.perf_counter()
+    curve: list[dict[str, float]] = []
+
+    for step in range(1, steps + 1):
+        cur_lr = _wsd_lr(step, steps, lr)
+        for g in opt.param_groups:
+            g["lr"] = cur_lr
+        task = _sample_grpo_verifiable_task_v13(rng)
+        model.eval()
+        solver = AgenticSolverV13(model, tok, device=dev, n_latent=int(ck.get("n_latent", 0)))
+        rollouts = [
+            solver.solve(task["prompt"], max_tool_calls=4, max_new_per_turn=grpo_max_new, temperature=0.75)
+            for _ in range(group_size)
+        ]
+        rewards = [_score_grpo_rollout_v13(r, task) for r in rollouts]
+        mean_r = sum(rewards) / max(1, len(rewards))
+        var_r = sum((r - mean_r) ** 2 for r in rewards) / max(1, len(rewards))
+        std_r = math.sqrt(var_r)
+
+        loss_val = 0.0
+        if std_r > 1e-5:
+            advs = [(r - mean_r) / (std_r + 1e-4) for r in rewards]
+            p_ids = ([BOS_ID] + tok.encode(f"<USER> {task['prompt']} <ASSISTANT>"))[:512]
+            p_t = torch.tensor([p_ids], dtype=torch.long, device=dev)
+            model.train()
+            opt.zero_grad(set_to_none=True)
+            tot_loss = torch.zeros((), device=dev, dtype=torch.float32)
+            valid_g = 0
+            for r_obj, adv in zip(rollouts, advs):
+                comp_ids = (tok.encode(r_obj.raw_trace) + [END_ID])[:grpo_max_new]
+                if not comp_ids:
+                    continue
+                c_t = torch.tensor([comp_ids], dtype=torch.long, device=dev)
+                with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_cuda):
+                    pi_lp, _ = model.sequence_logprob(p_t, c_t)
+                    with torch.no_grad():
+                        ref_lp, _ = ref_model.sequence_logprob(p_t, c_t)
+                    # Token-normalized policy gradient + non-negative KL penalty!
+                    n_tok = float(len(comp_ids))
+                    pg = -(adv * (pi_lp / n_tok))
+                    kl = kl_beta * ((pi_lp - ref_lp) / n_tok).pow(2)
+                    tot_loss = tot_loss + (pg + kl).mean()
+                    valid_g += 1
+            if valid_g > 0:
+                (tot_loss / valid_g).backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                opt.step()
+                loss_val = float((tot_loss / valid_g).item())
+
+        if step % max(1, min(25, steps)) == 0 or step == steps:
+            rec = dict(step=step, mean_reward=round(mean_r, 3), std_r=round(std_r, 3), loss=round(loss_val, 4), sec=round(time.perf_counter() - t0, 1))
+            curve.append(rec)
+            print(f"  [GRPO v13] step {step}/{steps} reward={mean_r:.3f} std={std_r:.3f} loss={loss_val:.4f}", flush=True)
+
+    torch.save(dict(stage="grpo_v13", cfg=cfg.to_dict(), model=model.state_dict(), step=steps, n_latent=ck.get("n_latent", 0)), out_dir / "llm_v13_grpo.pt")
+    rep = dict(stage="grpo_v13", steps=steps, group_size=group_size, curve=curve)
+    (out_dir / "grpo_v13_report.json").write_text(json.dumps(rep, indent=2), encoding="utf-8")
+    return rep
+
+
+# ---------------------------------------------------------------------------
+# Stage 13.4: Short Python-Tool Protected DPO
 # ---------------------------------------------------------------------------
 
 def train_dpo_v13(
@@ -462,7 +626,7 @@ def train_dpo_v13(
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="NeuroSleep v13-TIR Unified LLM Trainer")
-    ap.add_argument("--stage", choices=("pretrain", "sft", "dpo"), required=True)
+    ap.add_argument("--stage", choices=("pretrain", "sft", "grpo", "dpo"), required=True)
     ap.add_argument("--preset", choices=("local45m", "mid360m", "frontier720m"), default="frontier720m")
     ap.add_argument("--data", type=Path, default=Path("data_v13"))
     ap.add_argument("--out", type=Path, default=Path("runs/v13"))
@@ -475,6 +639,8 @@ def main() -> None:
     ap.add_argument("--optimizer", choices=("muon", "adamw"), default="muon")
     ap.add_argument("--eval-every", type=int, default=500)
     ap.add_argument("--n-latent", type=int, default=0)
+    ap.add_argument("--group-size", type=int, default=4)
+    ap.add_argument("--grpo-max-new", type=int, default=512)
     ap.add_argument("--fast-causal", action="store_true")
     ap.add_argument("--compile", action="store_true")
     ap.add_argument("--no-checkpoint", action="store_true")
@@ -485,8 +651,10 @@ def main() -> None:
         train_pretrain_v13(args.data, args.out, steps=args.steps, seq_len=args.seq_len, micro_batch=args.micro_batch, grad_accum=args.grad_accum, lr=args.lr, preset=args.preset, optimizer_name=args.optimizer, eval_every=args.eval_every, fast_causal=args.fast_causal, compile_model=args.compile, use_checkpoint=not args.no_checkpoint, resume=args.resume, device=args.device)
     elif args.stage == "sft":
         train_sft_v13(args.data, args.resume or (args.out / "llm_v13_pretrain.pt"), args.out, steps=args.steps, micro_batch=args.micro_batch, grad_accum=args.grad_accum, lr=args.lr, n_latent=args.n_latent, eval_every=args.eval_every, compile_model=args.compile, use_checkpoint=not args.no_checkpoint, device=args.device)
+    elif args.stage == "grpo":
+        train_grpo_v13(args.data, args.resume or (args.out / "llm_v13_sft_best.pt"), args.out, steps=args.steps, group_size=args.group_size, grpo_max_new=args.grpo_max_new, lr=args.lr, device=args.device)
     else:
-        train_dpo_v13(args.data, args.resume or (args.out / "llm_v13_sft.pt"), args.out, steps=args.steps, micro_batch=args.micro_batch, grad_accum=args.grad_accum, lr=args.lr, device=args.device)
+        train_dpo_v13(args.data, args.resume or (args.out / "llm_v13_grpo.pt"), args.out, steps=args.steps, micro_batch=args.micro_batch, grad_accum=args.grad_accum, lr=args.lr, device=args.device)
 
 
 if __name__ == "__main__":

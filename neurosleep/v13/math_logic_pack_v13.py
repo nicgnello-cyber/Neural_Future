@@ -616,3 +616,130 @@ def sample_multiturn_math_python_sft_v13(rng: random.Random) -> dict[str, Any]:
     )
     return {"prompt": prompt, "response": resp, "answerable": True, "source": "multiturn_math_py"}
 
+
+# ---------------------------------------------------------------------------
+# 6. Deep Multi-Step Reasoning SFT (5-8 Structured Steps for Complex Problems!)
+# ---------------------------------------------------------------------------
+
+def sample_deep_reasoning_sft_v13(rng: random.Random) -> dict[str, Any]:
+    """Deep, multi-step structured `<THINK>` chains (with C.E., doubt, verification & synthesis)
+    so the model learns the full dynamic thinking spectrum: 0 steps on simple chat -> 5-8+ steps on hard problems!"""
+    kind = rng.choice(["deep_ce_verify", "deep_func_study", "deep_zebra_logic", "deep_python_algo"])
+
+    if kind == "deep_ce_verify":
+        d = rng.randint(2, 6)
+        r_pos = d + rng.randint(1, 5)
+        p = r_pos * (r_pos - d)
+        c1 = f"cand = solve(Eq(x*(x - {d}), {p}), x); valid = [s for s in cand if s > {d}]; print('cand=', cand, 'valide=', valid)"
+        r1 = run_python_sandbox_v13(c1)
+        assert r1.ok
+        c2 = f"x_v = {r_pos}; simplify(ln(x_v) + ln(x_v - {d}) - ln({p})) == 0"
+        r2 = run_python_sandbox_v13(c2)
+        assert r2.ok
+        prompt = f"Risolvi con procedimento completo e verifica finale: ln(x) + ln(x - {d}) = ln({p})"
+        resp = (
+            "<THINK>\n"
+            f"1. Classificazione: equazione logaritmica con due logaritmi al primo membro e uno al secondo.\n"
+            f"2. Condizioni di Esistenza (C.E.): entrambi gli argomenti devono essere strettamente positivi: x > 0 e x - {d} > 0, quindi la C.E. complessiva è x > {d}.\n"
+            f"3. Impostazione algebrica: uso la proprietà ln(A) + ln(B) = ln(A*B), ottenendo ln(x*(x - {d})) = ln({p}), dunque x*(x - {d}) = {p}.\n"
+            f"4. Dubbio critico: unire due logaritmi allarga il dominio (anche due fattori negativi danno prodotto positivo!), quindi potrei trovare una radice estranea negativa da scartare.\n"
+            f"5. Delego a SymPy la risoluzione e il filtraggio rispetto alla C.E. x > {d}.\n"
+            "</THINK> "
+            f"<PYTHON> {c1} </PYTHON> <OBS> {r1.output} </OBS> "
+            "<THINK>\n"
+            f"6. Verifica per sostituzione: sostituisco x = {r_pos} nell'equazione originale per confermare al 100% che i due membri coincidano.\n"
+            "</THINK> "
+            f"<PYTHON> {c2} </PYTHON> <OBS> {r2.output} </OBS> "
+            f"**Condizioni di esistenza (C.E.):** `x > 0` e `x - {d} > 0`, quindi **`x > {d}`**.\n"
+            f"**Svolgimento:** applicando la proprietà della somma di logaritmi otteniamo `x(x - {d}) = {p}`. "
+            f"La risoluzione fornisce `{r1.output}`: la soluzione negativa viola la C.E. ed è scartata.\n"
+            f"**Verifica finale:** sostituendo `x = {r_pos}` nell'equazione originale otteniamo identità esatta (`{r2.output}`). "
+            f"L'unica soluzione accettabile è **`x = {r_pos}`**."
+        )
+        return {"prompt": prompt, "response": resp, "answerable": True, "source": "deep_reasoning"}
+
+    if kind == "deep_func_study":
+        k = rng.randint(1, 4)
+        c1 = (
+            f"f = x**3 - {3*k*k}*x; zeros = solve(Eq(f, 0), x); df = diff(f, x); d2f = diff(df, x); "
+            f"crit = solve(Eq(df, 0), x); "
+            f"cls = [(c, f.subs(x, c), 'max' if d2f.subs(x, c) < 0 else 'min') for c in crit]; "
+            f"print('zeri=', zeros, 'df=', df, 'd2f=', d2f, 'estremi=', cls)"
+        )
+        r1 = run_python_sandbox_v13(c1)
+        assert r1.ok
+        prompt = f"Esegui uno studio completo della funzione f(x) = x^3 - {3*k*k}*x (dominio, parità, zeri, derivata prima, massimi/minimi e concavità)."
+        resp = (
+            "<THINK>\n"
+            f"1. Dominio (C.E.): f(x) = x^3 - {3*k*k}*x è un polinomio, quindi è definita e derivabile su tutto R.\n"
+            f"2. Simmetria: controllo f(-x) = (-x)^3 - {3*k*k}*(-x) = -(x^3 - {3*k*k}*x) = -f(x), quindi la funzione è dispari (simmetrica rispetto all'origine).\n"
+            "3. Zeri: raccolgo x -> x*(x^2 - ...) = 0, quindi ha uno zero in x = 0 e due zeri simmetrici.\n"
+            "4. Monotonia ed estremi: calcolo f'(x) = 0 per i punti stazionari e f''(x) per distinguere massimi locali (f'' < 0), minimi locali (f'' > 0) e flessi (f'' = 0).\n"
+            "5. Calcolo tutti i valori esatti in SymPy per evitare errori di segno.\n"
+            "</THINK> "
+            f"<PYTHON> {c1} </PYTHON> <OBS> {r1.output} </OBS> "
+            f"**1. Dominio (C.E.):** tutto `R` (funzione polinomiale).\n"
+            f"**2. Simmetria:** funzione dispari (`f(-x) = -f(x)`), simmetrica rispetto all'origine.\n"
+            f"**3. Zeri, derivate ed estremi calcolati:** `{r1.output}`.\n"
+            f"**4. Concavità e flesso:** poiché `f''(x) = 6*x`, la funzione è concava verso il basso per `x < 0`, verso l'alto per `x > 0` e ha un punto di flesso nell'origine `(0, 0)`."
+        )
+        return {"prompt": prompt, "response": resp, "answerable": True, "source": "deep_reasoning"}
+
+    if kind == "deep_zebra_logic":
+        names = ["Anna", "Bruno", "Carla", "Dario"]
+        order = list(names)
+        rng.shuffle(order)
+        p0, p1, p2, p3 = order
+        code = (
+            f"[p for p in permutations({names!r}) "
+            f"if p[0] != {p1!r} and p[3] == {p3!r} and p.index({p1!r}) == p.index({p0!r}) + 1 and p.index({p2!r}) > p.index({p1!r})]"
+        )
+        r1 = run_python_sandbox_v13(code)
+        assert r1.ok
+        prompt = (
+            f"Risolvi passo per passo questo enigma logico: Anna, Bruno, Carla e Dario sono in fila dal 1° al 4° posto. "
+            f"Vincoli: (a) {p3} è 4°; (b) {p1} è immediatamente dopo {p0}; (c) {p2} viene dopo {p1}; (d) {p1} non è 1°. "
+            f"Determina l'ordine e verifica che la soluzione sia unica."
+        )
+        resp = (
+            "<THINK>\n"
+            f"1. Fissiamo subito la posizione certa dal vincolo (a): il 4° posto è occupato da {p3}.\n"
+            f"2. Restano i posti 1°, 2° e 3° per {p0}, {p1} e {p2}.\n"
+            f"3. Dal vincolo (b), {p0} e {p1} formano una coppia adiacente ({p0}, {p1}).\n"
+            f"4. Dal vincolo (c), {p2} deve trovarsi dopo {p1}: quindi l'unica collocazione possibile nei primi 3 posti è 1° {p0}, 2° {p1}, 3° {p2}.\n"
+            f"5. Controllo il vincolo (d): {p1} è 2°, quindi effettivamente non è 1°.\n"
+            "6. Dubbio sull'unicità: verifico su tutte le 24 permutazioni in Python che non esistano altre soluzioni.\n"
+            "</THINK> "
+            f"<PYTHON> {code} </PYTHON> <OBS> {r1.output} </OBS> "
+            f"Ragionamento e verifica esaustiva (`{r1.output}`) confermano che esiste **un'unica soluzione**: "
+            f"**1° {p0}, 2° {p1}, 3° {p2}, 4° {p3}**."
+        )
+        return {"prompt": prompt, "response": resp, "answerable": True, "source": "deep_reasoning"}
+
+    # deep_python_algo
+    prompt = (
+        "Scrivi una funzione Python `due_somma(numeri, target)` che restituisca gli indici `(i, j)` "
+        "di due elementi distinti la cui somma è `target` (oppure `None` se non esistono), "
+        "ragionando prima su complessità, struttura dati e casi limite."
+    )
+    resp = (
+        "<THINK>\n"
+        "1. Obiettivo: trovare due indici distinti i != j tali che numeri[i] + numeri[j] == target.\n"
+        "2. Prima idea (forza bruta): doppio ciclo for -> O(n^2), troppo lento su liste grandi.\n"
+        "3. Idea ottimale: scorro la lista una sola volta tenendo un dizionario `visti[valore] = indice`; per ogni elemento `x`, cerco `comp = target - x` in `visti` in O(1) medio -> complessità totale O(n) in tempo e O(n) in spazio.\n"
+        "4. Casi limite da verificare: (a) lista vuota o con 1 solo elemento -> restituisce None; (b) elemento uguale a target/2 (es. target=6 e c'è un solo 3) -> cercando `comp` PRIMA di inserire `x` in `visti`, non uso mai lo stesso indice due volte!; (c) numeri negativi o duplicati -> gestiti senza problemi.\n"
+        "5. Mini dry-run mentale: numeri=[2, 7, 11, 15], target=9 -> i=0 (x=2, comp=7 non in visti -> visti={2:0}); i=1 (x=7, comp=2 in visti! -> ritorna (0, 1)). Corretto!\n"
+        "</THINK> "
+        "```python\ndef due_somma(numeri, target):\n"
+        "    visti = {}\n"
+        "    for i, x in enumerate(numeri):\n"
+        "        comp = target - x\n"
+        "        if comp in visti:\n"
+        "            return (visti[comp], i)\n"
+        "        visti[x] = i\n"
+        "    return None\n```\n"
+        "La soluzione gira in tempo **O(n)** e spazio **O(n)**. Controllando `comp in visti` *prima* di salvare `visti[x] = i`, evitiamo di riutilizzare lo stesso elemento due volte e gestiamo correttamente anche liste vuote o numeri negativi."
+    )
+    return {"prompt": prompt, "response": resp, "answerable": True, "source": "deep_reasoning"}
+
+

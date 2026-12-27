@@ -36,6 +36,7 @@ from neurosleep.v12.reasoning_bridges_v12 import (
 )
 from neurosleep.v13.math_logic_pack_v13 import (
     build_curated_advanced_math_logic_docs_v13,
+    sample_deep_reasoning_sft_v13,
     sample_multiturn_math_python_sft_v13,
     sample_self_doubt_sft_v13,
 )
@@ -118,21 +119,24 @@ def build_stratified_sft_v13(
         {"prompt": "smettila di parlare di opere liriche e cambia argomento", "response": "Perfetto, chiudo subito quell'argomento. Di cosa vuoi parlare adesso?", "answerable": True, "source": "negation"},
     ]
 
-    n_tir = int(total_rows * 0.22)
+    n_tir = int(total_rows * 0.20)
+    n_deep = int(total_rows * 0.08)
     n_math_concept = int(total_rows * 0.10)
-    n_py = int(total_rows * 0.13)
-    n_mt = int(total_rows * 0.11)
+    n_py = int(total_rows * 0.12)
+    n_mt = int(total_rows * 0.10)
     n_mt_mp = int(total_rows * 0.05)
     n_doubt = int(total_rows * 0.06)
-    n_logic = int(total_rows * 0.07)
-    n_rag = int(total_rows * 0.08)
+    n_logic = int(total_rows * 0.06)
+    n_rag = int(total_rows * 0.07)
     n_ep_neg = int(total_rows * 0.05)
-    n_core = max(0, total_rows - n_tir - n_math_concept - n_py - n_mt - n_mt_mp - n_doubt - n_logic - n_rag - n_ep_neg)
+    n_core = max(0, total_rows - n_tir - n_deep - n_math_concept - n_py - n_mt - n_mt_mp - n_doubt - n_logic - n_rag - n_ep_neg)
 
     ext = list(external_human_rows or [])
     rows: list[dict[str, Any]] = []
     for _ in range(n_tir):
         rows.append(sample_tir_math_sft_v13(rng))
+    for _ in range(n_deep):
+        rows.append(sample_deep_reasoning_sft_v13(rng))
     for _ in range(n_math_concept):
         rows.append(sample_conceptual_math_proof_sft_v13(rng))
     for _ in range(n_py):

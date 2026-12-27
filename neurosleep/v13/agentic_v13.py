@@ -20,6 +20,7 @@ from neurosleep.v13.tokenizer_v13 import (
     ABSTAIN_ID,
     END_ID,
     END_PYTHON_ID,
+    END_THINK_ID,
     PYTHON_ID,
     TokenizerV13,
 )
@@ -80,18 +81,30 @@ class AgenticSolverV13:
         self,
         user_text: str,
         history: list[tuple[str, str]] | None = None,
-        max_tool_calls: int = 3,
-        max_new_per_turn: int = 192,
+        max_tool_calls: int = 6,
+        max_new_per_turn: int = 1536,
         temperature: float = 0.0,
         repetition_penalty: float = 1.08,
         epistemic_abstain_threshold: float = 0.35,
         self_doubt_threshold: float = 0.58,
         enable_self_doubt_recheck: bool = False,
+        think_more: bool = False,
         _in_recheck: bool = False,
     ) -> SolveResultV13:
         clean_user = user_text.strip()
         if not clean_user:
             return SolveResultV13("", "", 0.0, True)
+
+        if think_more and not _in_recheck:
+            return self._solve_think_more(
+                clean_user,
+                history=history,
+                max_tool_calls=max_tool_calls,
+                max_new_per_turn=max_new_per_turn,
+                repetition_penalty=repetition_penalty,
+                epistemic_abstain_threshold=epistemic_abstain_threshold,
+                self_doubt_threshold=self_doubt_threshold,
+            )
 
         hist_parts: list[str] = []
         if history:
@@ -102,7 +115,7 @@ class AgenticSolverV13:
         prefix_hist = (" ".join(hist_parts) + " ") if hist_parts else ""
         running_prompt = f"{prefix_hist}<USER> {clean_user} <ASSISTANT>"
 
-        max_prompt_toks = max(512, int(self.model.cfg.max_seq_len) - max_new_per_turn - 64)
+        max_prompt_toks = max(512, int(self.model.cfg.max_seq_len) - min(max_new_per_turn, 1024) - 64)
         p_ids = self.tok.encode(running_prompt, add_bos=True, add_end=False)
         if len(p_ids) > max_prompt_toks:
             p_ids = [p_ids[0]] + p_ids[-(max_prompt_toks - 1) :]
@@ -112,14 +125,16 @@ class AgenticSolverV13:
         last_ep = 1.0
         abstained = False
         cur_ids = list(p_ids)
+        did_budget_nudge = False
 
         for turn in range(max_tool_calls + 1):
+            stop_set = (END_ID, END_PYTHON_ID, END_THINK_ID) if (think_more and not did_budget_nudge and turn == 0) else (END_ID, END_PYTHON_ID)
             gen = self.model.generate(
                 cur_ids,
                 max_new=max_new_per_turn,
                 temperature=temperature,
                 repetition_penalty=repetition_penalty,
-                stop_tokens=(END_ID, END_PYTHON_ID),
+                stop_tokens=stop_set,
                 n_latent=(self.n_latent if turn == 0 else 0),
                 device=self.device,
             )
@@ -127,6 +142,16 @@ class AgenticSolverV13:
                 last_ep = float(gen["epistemic_prob"])
             tok_ids = gen["token_ids"]
             decoded_full = self.tok.decode(tok_ids, skip_special=False).strip()
+
+            # Optional Budget Forcing (ONLY when user explicitly turns on `think_more=True` and `</THINK>` closed too fast!)
+            if think_more and (not did_budget_nudge) and tok_ids and tok_ids[-1] == END_THINK_ID:
+                did_budget_nudge = True
+                if len(decoded_full) < 40:
+                    nudge = " Aspetta, ricontrollo C.E., segni, casi limite e verifico il risultato: "
+                    raw_parts.append(self.tok.decode(tok_ids[:-1], skip_special=False).strip() + nudge)
+                    cur_ids = cur_ids + tok_ids[:-1] + self.tok.encode(nudge, add_bos=False, add_end=False)
+                    continue
+
             raw_parts.append(decoded_full)
 
             if ABSTAIN_ID in tok_ids or (turn == 0 and last_ep < epistemic_abstain_threshold and PYTHON_ID not in tok_ids):
@@ -185,3 +210,55 @@ class AgenticSolverV13:
         thought_txt, stripped_all = strip_think_spans_v13(all_raw)
         final_txt = self.tok.decode(self.tok.encode(stripped_all, add_bos=False, add_end=False), skip_special=True).strip()
         return SolveResultV13(final_txt, all_raw, last_ep, abstained, tool_traces, thought=thought_txt)
+
+    @torch.no_grad()
+    def _solve_think_more(
+        self,
+        clean_user: str,
+        history: list[tuple[str, str]] | None = None,
+        max_tool_calls: int = 6,
+        max_new_per_turn: int = 1536,
+        repetition_penalty: float = 1.08,
+        epistemic_abstain_threshold: float = 0.35,
+        self_doubt_threshold: float = 0.58,
+        best_of: int = 3,
+    ) -> SolveResultV13:
+        """Optional Test-Time Compute (`Pensa di più`): Best-of-3 trajectories + verified `<PYTHON>` & majority voting!"""
+        temps = [0.0] + [0.55] * max(0, best_of - 1)
+        cands: list[SolveResultV13] = []
+        for t in temps:
+            cands.append(
+                self.solve(
+                    clean_user,
+                    history=history,
+                    max_tool_calls=max_tool_calls,
+                    max_new_per_turn=max_new_per_turn,
+                    temperature=t,
+                    repetition_penalty=repetition_penalty,
+                    epistemic_abstain_threshold=epistemic_abstain_threshold,
+                    self_doubt_threshold=self_doubt_threshold,
+                    enable_self_doubt_recheck=False,
+                    think_more=False,
+                    _in_recheck=True,
+                )
+            )
+
+        # Signature for majority consensus: prefer final verified sandbox `<OBS>` if present, else normalized answer
+        sigs: list[str] = []
+        for c in cands:
+            ok_obs = [tc.output.strip() for tc in c.tool_calls if tc.ok and tc.output.strip()]
+            sigs.append(ok_obs[-1] if ok_obs else re.sub(r"\s+", " ", c.answer.lower().strip())[:80])
+
+        best_idx = 0
+        best_score = -1e9
+        for i, c in enumerate(cands):
+            has_ok_py = any(tc.ok for tc in c.tool_calls)
+            has_err_py = any(not tc.ok for tc in c.tool_calls)
+            votes = sum(1 for s in sigs if s == sigs[i] and s)
+            score = (3.0 if has_ok_py else 0.0) - (1.5 if has_err_py else 0.0) + 1.5 * votes + (0.2 if c.thought else 0.0)
+            if score > best_score:
+                best_score = score
+                best_idx = i
+        winner = cands[best_idx]
+        winner.self_checked = True
+        return winner

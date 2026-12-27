@@ -340,7 +340,7 @@ class NeuroSleepLLMv13(nn.Module):
     def generate(
         self,
         prompt_ids: list[int],
-        max_new: int = 256,
+        max_new: int = 1536,
         temperature: float = 0.0,
         top_p: float = 0.9,
         repetition_penalty: float = 1.08,

@@ -55,15 +55,23 @@ python3 -u -m neurosleep.v13.train_v13 \
   --resume /workspace/runs/v13/llm_v13_pretrain.pt \
   --steps 8000 --micro-batch 8 --grad-accum 4 --lr 1.0e-4 --no-checkpoint
 
-# 3. Short Python-Tool & Self-Doubt Protected DPO (300 step, >= 50% coppie <PYTHON>!)
+# 3. Verified GRPO RL (DeepSeek-R1 style — libero di pensare quanto serve, premiato dalla sandbox SymPy/Python!)
+python3 -u -m neurosleep.v13.train_v13 \
+  --stage grpo --preset frontier720m \
+  --data /workspace/data_v13 --out /workspace/runs/v13 \
+  --resume /workspace/runs/v13/llm_v13_sft_best.pt \
+  --steps 300 --group-size 4 --grpo-max-new 768 --lr 1.5e-5
+
+# 4. Short Python-Tool & Self-Doubt Protected DPO (300 step, >= 50% coppie <PYTHON>!)
 python3 -u -m neurosleep.v13.train_v13 \
   --stage dpo --preset frontier720m \
   --data /workspace/data_v13 --out /workspace/runs/v13 \
-  --resume /workspace/runs/v13/llm_v13_sft_best.pt \
+  --resume /workspace/runs/v13/llm_v13_grpo.pt \
   --steps 300 --micro-batch 4 --grad-accum 4 --lr 3.0e-5
 
-# 4. Confronto Permanente SFT vs DPO (scegli sempre il checkpoint migliore!)
+# 5. Confronto Permanente SFT vs GRPO vs DPO (scegli sempre il checkpoint migliore!)
 python3 -u -m neurosleep.v13.eval_v13 --data /workspace/data_v13 --ckpt /workspace/runs/v13/llm_v13_sft_best.pt --out /workspace/runs/v13/eval_sft.json
+python3 -u -m neurosleep.v13.eval_v13 --data /workspace/data_v13 --ckpt /workspace/runs/v13/llm_v13_grpo.pt --out /workspace/runs/v13/eval_grpo.json
 python3 -u -m neurosleep.v13.eval_v13 --data /workspace/data_v13 --ckpt /workspace/runs/v13/llm_v13_dpo.pt --out /workspace/runs/v13/eval_dpo.json
 ```
 

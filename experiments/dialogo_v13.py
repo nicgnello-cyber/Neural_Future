@@ -75,6 +75,7 @@ def run_gui(solver: AgenticSolverV13) -> None:
     history: list[tuple[str, str]] = []
     use_mem_var = tk.BooleanVar(value=True)
     self_doubt_var = tk.BooleanVar(value=True)
+    think_more_var = tk.BooleanVar(value=False)
 
     def _append(txt: str, tag: str) -> None:
         chat.config(state=tk.NORMAL)
@@ -97,6 +98,7 @@ def run_gui(solver: AgenticSolverV13) -> None:
             q,
             history=history if use_mem else None,
             enable_self_doubt_recheck=bool(self_doubt_var.get()),
+            think_more=bool(think_more_var.get()),
         )
         if use_mem:
             history.append((q, r.answer))
@@ -110,6 +112,7 @@ def run_gui(solver: AgenticSolverV13) -> None:
             _append(f"  [Python/SymPy] {tc.code} -> {tc.output if tc.ok else 'ERR: ' + tc.error}\n", "meta")
         _append("\n", "meta")
 
+    tk.Checkbutton(frm, text="Pensa di più", variable=think_more_var).pack(side=tk.RIGHT, padx=(6, 0))
     tk.Checkbutton(frm, text="Auto-verifica", variable=self_doubt_var).pack(side=tk.RIGHT, padx=(6, 0))
     tk.Checkbutton(frm, text="Memoria multi-turno", variable=use_mem_var).pack(side=tk.RIGHT, padx=(6, 0))
     tk.Button(frm, text="Nuova Chat", command=_reset, width=11).pack(side=tk.RIGHT, padx=(6, 0))
