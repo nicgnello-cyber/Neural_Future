@@ -119,7 +119,7 @@ class HybridMuonAdamWV12:
                 continue
             low = name.lower()
             is_no_decay = (p.ndim < 2 or "norm" in low or "bias" in low or "emb" in low)
-            is_head_or_emb = ("emb" in low or "lm_head" in low or "copy_" in low or "epistemic" in low or "verifier" in low)
+            is_head_or_emb = ("emb" in low or "lm_head" in low or "copy_" in low or "epistemic" in low or "verifier" in low or "router" in low)
             if use_muon and p.ndim == 2 and (not is_no_decay) and (not is_head_or_emb) and min(p.shape) >= 8:
                 muon_params.append(p)
             elif is_no_decay:

@@ -124,21 +124,41 @@ def build_stratified_sft_v13(
         {"prompt": "smettila di parlare di opere liriche e cambia argomento", "response": "Perfetto, chiudo subito quell'argomento. Di cosa vuoi parlare adesso?", "answerable": True, "source": "negation"},
     ]
 
-    n_tir = int(total_rows * 0.19)
-    n_deep = int(total_rows * 0.07)
-    n_syn = int(total_rows * 0.08)
-    n_math_concept = int(total_rows * 0.09)
-    n_py = int(total_rows * 0.11)
-    n_mt = int(total_rows * 0.09)
-    n_mt_mp = int(total_rows * 0.05)
-    n_doubt = int(total_rows * 0.06)
-    n_logic = int(total_rows * 0.05)
-    n_rag = int(total_rows * 0.06)
-    n_ep_neg = int(total_rows * 0.04)
-    n_core = max(0, total_rows - n_tir - n_deep - n_syn - n_math_concept - n_py - n_mt - n_mt_mp - n_doubt - n_logic - n_rag - n_ep_neg)
-
     ext = list(external_human_rows or [])
+    if len(ext) >= 500:
+        # Cloud v13-Max SFT mix: give rich real Italian human/MMMLU/Evol-Instruct/Alpaca-GPT4 rows ~26% share!
+        n_ext = int(total_rows * 0.26)
+        n_tir = int(total_rows * 0.16)
+        n_deep = int(total_rows * 0.06)
+        n_syn = int(total_rows * 0.07)
+        n_math_concept = int(total_rows * 0.07)
+        n_py = int(total_rows * 0.10)
+        n_mt = int(total_rows * 0.06)
+        n_mt_mp = int(total_rows * 0.04)
+        n_doubt = int(total_rows * 0.05)
+        n_logic = int(total_rows * 0.04)
+        n_rag = int(total_rows * 0.04)
+        n_ep_neg = int(total_rows * 0.02)
+        n_core = max(0, total_rows - n_ext - n_tir - n_deep - n_syn - n_math_concept - n_py - n_mt - n_mt_mp - n_doubt - n_logic - n_rag - n_ep_neg)
+    else:
+        n_ext = 0
+        n_tir = int(total_rows * 0.19)
+        n_deep = int(total_rows * 0.07)
+        n_syn = int(total_rows * 0.08)
+        n_math_concept = int(total_rows * 0.09)
+        n_py = int(total_rows * 0.11)
+        n_mt = int(total_rows * 0.09)
+        n_mt_mp = int(total_rows * 0.05)
+        n_doubt = int(total_rows * 0.06)
+        n_logic = int(total_rows * 0.05)
+        n_rag = int(total_rows * 0.06)
+        n_ep_neg = int(total_rows * 0.04)
+        n_core = max(0, total_rows - n_tir - n_deep - n_syn - n_math_concept - n_py - n_mt - n_mt_mp - n_doubt - n_logic - n_rag - n_ep_neg)
+
     rows: list[dict[str, Any]] = []
+    if n_ext > 0:
+        for _ in range(n_ext):
+            rows.append(dict(rng.choice(ext)))
     for _ in range(n_tir):
         rows.append(sample_tir_math_sft_v13(rng))
     for _ in range(n_deep):

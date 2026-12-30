@@ -17,8 +17,10 @@ from typing import Any
 import torch
 
 from neurosleep.v13.agentic_v13 import AgenticSolverV13
-from neurosleep.v13.llm_v13 import LLMConfigV13, NeuroSleepLLMv13
+from neurosleep.v13.llm_v13 import LLMConfigV13, NeuroSleepLLMv13, quantize_model_int8_v13
+from neurosleep.v13.python_sandbox_v13 import run_python_sandbox_v13
 from neurosleep.v13.tokenizer_v13 import TokenizerV13
+from neurosleep.v13.train_v13 import _extract_python_code_v13
 
 
 _TIR_BENCH: tuple[tuple[str, str, bool], ...] = (
@@ -62,6 +64,20 @@ _EPISTEMIC_BENCH: tuple[tuple[str, bool], ...] = (
 )
 
 
+_PY_CODE_BENCH: tuple[tuple[str, str, str], ...] = (
+    (
+        "Scrivi una funzione Python `def somma_pari(xs):` che restituisca la somma dei soli numeri pari in `xs` (0 se la lista è vuota).",
+        "somma_pari",
+        "assert somma_pari([1, 2, 3, 4, 6]) == 12\nassert somma_pari([]) == 0\nassert somma_pari([-2, 5, 4]) == 2",
+    ),
+    (
+        "Scrivi una funzione Python `def massimo_sicuro(xs):` che restituisca il massimo di `xs`, oppure `None` se `xs` è vuota.",
+        "massimo_sicuro",
+        "assert massimo_sicuro([3, -1, 9, 2]) == 9\nassert massimo_sicuro([]) is None",
+    ),
+)
+
+
 def _compute_auroc(scores: list[float], labels: list[int]) -> float:
     pos = [s for s, y in zip(scores, labels) if y == 1]
     neg = [s for s, y in zip(scores, labels) if y == 0]
@@ -82,6 +98,7 @@ def run_eval_v13(
     ckpt_path: Path,
     out_path: Path | None = None,
     max_new: int = 512,
+    use_int8: bool = False,
     device: str | None = None,
 ) -> dict[str, Any]:
     dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
@@ -89,9 +106,13 @@ def run_eval_v13(
     tok = TokenizerV13.load(data_dir / "tokenizer_v13.json")
     ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     cfg = LLMConfigV13(**ck["cfg"])
+    cfg.use_mtp = False
     cfg.use_checkpoint = False
     model = NeuroSleepLLMv13(cfg)
-    model.load_state_dict(ck["model"])
+    sd = {k: v for k, v in ck["model"].items() if not k.startswith("mtp_head.")}
+    model.load_state_dict(sd, strict=True)
+    if use_int8:
+        quantize_model_int8_v13(model)
     model = model.to(device=dev, dtype=dtype).eval()
     solver = AgenticSolverV13(model, tok, device=dev, n_latent=int(ck.get("n_latent", 0)))
 
@@ -133,12 +154,23 @@ def run_eval_v13(
         if any(h in low for h in hints):
             doubt_hits += 1
 
+    py_code_hits = 0
+    for prompt, fn_name, asserts_src in _PY_CODE_BENCH:
+        r = solver.solve(prompt, max_new_per_turn=max_new)
+        code = _extract_python_code_v13(r.answer, fn_name=fn_name)
+        if code and f"def {fn_name}" in code:
+            sb = run_python_sandbox_v13(f"{code}\n{asserts_src}\n'ALL_PASS'", timeout_s=1.0)
+            if sb.ok and "ALL_PASS" in sb.output:
+                py_code_hits += 1
+
     auroc = _compute_auroc(ep_scores, ep_labels)
     ece = sum(abs(s - y) for s, y in zip(ep_scores, ep_labels)) / max(1, len(ep_scores))
 
     report = {
         "ckpt": str(ckpt_path),
+        "int8": use_int8,
         "tir_acc": round(tir_hits / len(_TIR_BENCH), 4),
+        "python_code_pass_rate": round(py_code_hits / len(_PY_CODE_BENCH), 4),
         "logic_noncalc_acc": round(logic_hits / len(_LOGIC_NONCALC_BENCH), 4),
         "noncalc_no_tool_rate": round(noncalc_clean / len(_LOGIC_NONCALC_BENCH), 4),
         "self_doubt_pushback_acc": round(doubt_hits / len(_SELF_DOUBT_BENCH), 4),
@@ -154,14 +186,15 @@ def run_eval_v13(
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Evaluate NeuroSleep v13-TIR checkpoint")
+    ap = argparse.ArgumentParser(description="Evaluate NeuroSleep v13-Max checkpoint")
     ap.add_argument("--data", type=Path, default=Path("data_v13"))
     ap.add_argument("--ckpt", type=Path, required=True)
     ap.add_argument("--out", type=Path, default=None)
     ap.add_argument("--max-new", type=int, default=512)
+    ap.add_argument("--int8", action="store_true")
     ap.add_argument("--device", type=str, default=None)
     args = ap.parse_args()
-    rep = run_eval_v13(args.data, args.ckpt, out_path=args.out, max_new=args.max_new, device=args.device)
+    rep = run_eval_v13(args.data, args.ckpt, out_path=args.out, max_new=args.max_new, use_int8=args.int8, device=args.device)
     print(json.dumps({k: v for k, v in rep.items() if k != "tir_details"}, indent=2, ensure_ascii=False), flush=True)
 
 

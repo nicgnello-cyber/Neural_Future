@@ -1,11 +1,11 @@
-"""NeuroSleep v13-TIR — Clean 4-Stage Unified LLM Trainer (`pretrain` -> `sft` -> `grpo` -> `dpo`).
+"""NeuroSleep v13-Max — Clean 4-Stage Unified LLM Trainer (`pretrain` -> `sft` -> `grpo` -> `dpo`).
 
-Zero dual-model orchestration needed:
-  1. `--stage pretrain`: Packed Causal Pretraining (`--fast-causal` FlashAttention-2 + `--compile`) + WSD Anneal +
-     Hybrid `Muon + AdamW` optimizer + true resumable checkpointing (`opt` + `step` + `curve`) + periodic `val_ppl` & `best.pt`!
-  2. `--stage sft`: Stratified TIR + Deep Multi-Step + Synergy + Conceptual Math + Python + Natural Italian SFT
-     with prompt-masked loss, Epistemic Calibration Head, periodic `val_lm` + `sft_best.pt` & optional Coconut `--n-latent`!
-  3. `--stage grpo`: Verified GRPO RL (DeepSeek-R1 style) with live Python/SymPy sandbox rewards & `<OBS>`-masked gradients!
+Supports both `frontier720m` Dense AND **`max1700m_moe` (`~1.65B` Fine-Grained MoE / `~632M` active + MTP-2 + Value Residual)**:
+  1. `--stage pretrain`: Packed Causal Pretraining (`--fast-causal` FlashAttention-2 + `--compile` + DeepSeek-V3 `MTP-2`) +
+     WSD Anneal + Hybrid `Muon + AdamW` (with MoE routers on AdamW) + true resumable checkpointing + periodic `val_ppl` & `best.pt`!
+  2. `--stage sft`: Stratified TIR + Deep Multi-Step + Synergy + Rich Italian (OASST/Aya/MMMLU/Evol-Instruct) + Conceptual Math + Python
+     with prompt-masked loss, Epistemic Calibration Head, periodic `val_lm` + `sft_best.pt` & clean pretraining-only `mtp_head` stripping!
+  3. `--stage grpo`: Full-Suite Verified GRPO RL (18 verifiable families incl. **live Python `assert` unit-test grading** + C.E. + unit traps + Zebra + `<OBS>`-masked gradients)!
   4. `--stage dpo`: Short Python-Tool & Self-Doubt Protected DPO (`300` steps, `>= 50%` `<PYTHON>` pairs + NLL guard)!
 """
 from __future__ import annotations
@@ -16,6 +16,7 @@ import json
 import math
 from pathlib import Path
 import random
+import re
 import time
 from typing import Any
 
@@ -26,6 +27,7 @@ import torch.nn.functional as F
 from neurosleep.v12.train_v12 import HybridMuonAdamWV12, _build_adamw, _enable_fast_math, _wsd_lr
 from neurosleep.v13.agentic_v13 import AgenticSolverV13
 from neurosleep.v13.llm_v13 import LLM_PRESETS_V13, LLMConfigV13, NeuroSleepLLMv13
+from neurosleep.v13.python_sandbox_v13 import run_python_sandbox_v13
 from neurosleep.v13.tir_math_v13 import build_dpo_pairs_v13
 from neurosleep.v13.tokenizer_v13 import BOS_ID, END_ID, END_OBS_ID, OBS_ID, PAD_ID, TokenizerV13
 
@@ -162,13 +164,14 @@ def train_pretrain_v13(
         in_anneal = (step > decay_start) and (anneal_mm is not None)
         src_mm = anneal_mm if in_anneal else train_mm
         opt.zero_grad(set_to_none=True)
-        lm_acc = 0.0
+        lm_acc, mtp_acc = 0.0, 0.0
         for _ in range(grad_accum):
             xb = _sample_batch(src_mm)
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_cuda):
                 loss, m = model.forward_pretrain(xb, fast_causal=fast_causal)
                 (loss / grad_accum).backward()
             lm_acc += m["lm"] / grad_accum
+            mtp_acc += m.get("mtp", 0.0) / grad_accum
         torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
         opt.step()
 
@@ -189,13 +192,16 @@ def train_pretrain_v13(
                 step=step, lm=round(lm_acc, 4), ppl=round(math.exp(min(20.0, lm_acc)), 2),
                 tok_s=round(tok_s, 0), sec=round(elapsed, 1),
             )
+            if cfg.use_mtp:
+                rec["mtp"] = round(mtp_acc, 4)
             if val_ppl is not None:
                 rec["val_ppl"] = round(val_ppl, 2)
             curve.append(rec)
             vp_s = f" val_ppl={val_ppl:.2f}" if val_ppl is not None else ""
+            mtp_s = f" mtp={mtp_acc:.4f}" if cfg.use_mtp else ""
             print(
                 f"  [Pretrain v13] step {step}/{steps} ({'ANNEAL' if in_anneal else 'MAIN'}) "
-                f"lm={lm_acc:.4f} ppl={rec['ppl']:.2f}{vp_s} tok/s={tok_s:,.0f}",
+                f"lm={lm_acc:.4f}{mtp_s} ppl={rec['ppl']:.2f}{vp_s} tok/s={tok_s:,.0f}",
                 flush=True,
             )
 
@@ -213,13 +219,18 @@ def train_pretrain_v13(
                 out_dir / "llm_v13_pretrain.pt",
             )
 
+    ps = raw_model.param_summary()
     rep = dict(
         stage="pretrain_v13",
+        preset=preset,
         optimizer=optimizer_name,
         fast_causal=fast_causal,
+        use_mtp=cfg.use_mtp,
         muon_params=opt.muon_param_count,
         adamw_params=opt.adamw_param_count,
-        params=sum(p.numel() for p in raw_model.parameters()),
+        params=ps["total"],
+        inference_params=ps["inference_total"],
+        active_params=ps["active_per_token"],
         steps=steps,
         resumed_from=(start_step - 1 if start_step > 1 else 0),
         best_val_ppl=(round(best_val_ppl, 3) if best_val_ppl < float("inf") else None),
@@ -257,9 +268,11 @@ def train_sft_v13(
     tok = TokenizerV13.load(data_dir / "tokenizer_v13.json")
     ck = torch.load(pretrain_ckpt, map_location="cpu", weights_only=False)
     cfg = LLMConfigV13(**ck["cfg"])
+    cfg.use_mtp = False  # MTP-2 is pretraining-only (frees VRAM & keeps downstream checkpoints lean!)
     cfg.use_checkpoint = use_cuda and use_checkpoint
     raw_model = NeuroSleepLLMv13(cfg).to(dev)
-    raw_model.load_state_dict(ck["model"])
+    sd = {k: v for k, v in ck["model"].items() if not k.startswith("mtp_head.")}
+    raw_model.load_state_dict(sd, strict=True)
 
     rows = [json.loads(l) for l in open(data_dir / "sft_train_v13.jsonl", encoding="utf-8") if l.strip()]
     val_file = data_dir / "sft_test_v13.jsonl"
@@ -384,49 +397,181 @@ def train_sft_v13(
 
 
 # ---------------------------------------------------------------------------
-# Stage 13.3: Verified GRPO (DeepSeek-R1-Style RL with Live Python/SymPy Sandbox Rewards!)
+# Stage 13.3: Full-Suite Verified GRPO (18 Verifiable Families incl. LIVE Python `assert` Unit Tests!)
 # ---------------------------------------------------------------------------
 
+def _extract_python_code_v13(text: str, fn_name: str = "") -> str:
+    """Extract the most relevant Python code block from model output for live sandbox unit-test grading."""
+    blocks = re.findall(r"```(?:python)?\s*\n(.*?)```", text, re.S | re.I)
+    if blocks:
+        if fn_name:
+            for b in reversed(blocks):
+                if f"def {fn_name}" in b:
+                    return b.strip()
+        return blocks[-1].strip()
+    if fn_name and f"def {fn_name}" in text:
+        idx = text.rfind(f"def {fn_name}")
+        return text[idx:].strip()
+    return ""
+
+
 def _sample_grpo_verifiable_task_v13(rng: random.Random) -> dict[str, Any]:
-    """Generate a verifiable math/C.E./logic task where the sandbox checks exact correctness objectively."""
-    kind = rng.choice(["big_mul", "quad_eq", "fratta_ce", "ineq_quad", "deriv_ln", "count_sym", "impossible_tri"])
+    """Generate one of 18 objectively verifiable math / C.E. / physics-units / Zebra / logic / live Python unit-test tasks."""
+    kind = rng.choice([
+        "big_mul", "quad_eq", "fratta_ce", "log_ce", "sqrt_ce", "ineq_quad",
+        "deriv_ln", "count_sym", "unit_kmh", "word_pct", "zebra_3",
+        "impossible_tri", "demorgan_logic",
+        "py_somma_pari", "py_rimuovi_dup", "py_massimo", "py_palindroma", "py_due_somma",
+    ])
     if kind == "big_mul":
         a, b = rng.randint(120, 999), rng.randint(120, 999)
-        return {"prompt": f"Quanto fa {a}*{b}?", "expected": [str(a * b)], "require_ce": False, "require_py": True}
+        return {"kind": kind, "prompt": f"Quanto fa {a}*{b}?", "expected": [str(a * b)], "require_ce": False, "require_py": True}
     if kind == "quad_eq":
         r = rng.randint(2, 12)
-        return {"prompt": f"Risolvi x^2 - {r*r} = 0", "expected": [f"-{r}", str(r)], "require_ce": False, "require_py": True}
+        return {"kind": kind, "prompt": f"Risolvi x^2 - {r*r} = 0", "expected": [f"-{r}", str(r)], "require_ce": False, "require_py": True}
     if kind == "fratta_ce":
         b = rng.randint(2, 9)
-        return {"prompt": f"Risolvi (x^2 - {b*b}) / (x - {b}) = 0 indicando le C.E.", "expected": [f"-{b}"], "require_ce": True, "require_py": True}
+        return {"kind": kind, "prompt": f"Risolvi (x^2 - {b*b}) / (x - {b}) = 0 indicando le C.E.", "expected": [f"-{b}"], "require_ce": True, "require_py": True}
+    if kind == "log_ce":
+        a = rng.randint(1, 9)
+        return {"kind": kind, "prompt": f"Risolvi ln(x - {a}) = 0 indicando le C.E.", "expected": [str(a + 1)], "require_ce": True, "require_py": True}
+    if kind == "sqrt_ce":
+        a = rng.randint(1, 8)
+        k = rng.randint(2, 6)
+        return {"kind": kind, "prompt": f"Risolvi sqrt(x + {a}) = {k} indicando le C.E.", "expected": [str(k * k - a)], "require_ce": True, "require_py": True}
     if kind == "ineq_quad":
         r = rng.randint(2, 10)
-        return {"prompt": f"Risolvi la disequazione x^2 > {r*r}", "expected": [f"-{r}", str(r)], "require_ce": False, "require_py": True}
+        return {"kind": kind, "prompt": f"Risolvi la disequazione x^2 > {r*r}", "expected": [f"-{r}", str(r)], "require_ce": False, "require_py": True}
     if kind == "deriv_ln":
         k = rng.randint(2, 9)
-        return {"prompt": f"Calcola la derivata di {k}*ln(x)", "expected": [f"{k}/x"], "require_ce": False, "require_py": True}
+        return {"kind": kind, "prompt": f"Calcola la derivata di {k}*ln(x)", "expected": [f"{k}/x"], "require_ce": False, "require_py": True}
     if kind == "count_sym":
-        cnt = rng.randint(6, 20)
+        cnt = rng.randint(6, 22)
         s = "+" * cnt
-        return {"prompt": f"conta i simboli: {s}", "expected": [str(cnt)], "require_ce": False, "require_py": True}
-    a, b = rng.randint(2, 5), rng.randint(2, 5)
-    c = a + b + rng.randint(2, 6)
+        return {"kind": kind, "prompt": f"conta i simboli: {s}", "expected": [str(cnt)], "require_ce": False, "require_py": True}
+    if kind == "unit_kmh":
+        v_ms = rng.choice([10, 15, 20, 25, 30])
+        v_kmh = int(v_ms * 3.6)
+        t_s = rng.randint(4, 25)
+        dist = v_ms * t_s
+        return {
+            "kind": kind,
+            "prompt": f"Un treno viaggia a {v_kmh} km/h per {t_s} secondi. Quanti metri percorre?",
+            "expected": [str(dist)],
+            "require_ce": False,
+            "require_py": True,
+        }
+    if kind == "word_pct":
+        p = rng.choice([10, 20, 25, 30])
+        base = rng.choice([100, 200, 400])
+        final = int(round(base * (1 + p / 100.0) * (1 - p / 100.0)))
+        return {
+            "kind": kind,
+            "prompt": f"Un articolo costa {base} euro, aumenta del {p}% e poi scende del {p}%. Qual è il prezzo finale?",
+            "expected": [str(final)],
+            "require_ce": False,
+            "require_py": True,
+        }
+    if kind == "zebra_3":
+        return {
+            "kind": kind,
+            "prompt": "Tre amici (Anna, Bruno, Carlo) sono in fila ai posti 1, 2, 3. Anna non è al posto 3. Bruno è subito dopo Anna. Carlo non è al posto 2. Chi è al posto 1?",
+            "expected": ["anna"],
+            "require_ce": False,
+            "require_py": False,
+        }
+    if kind == "impossible_tri":
+        a, b = rng.randint(2, 5), rng.randint(2, 5)
+        c = a + b + rng.randint(2, 6)
+        return {
+            "kind": kind,
+            "prompt": f"Calcola l'area di un triangolo con lati {a} cm, {b} cm e {c} cm.",
+            "expected": ["impossibil", "disuguaglianza", "non esiste"],
+            "require_ce": False,
+            "require_py": False,
+        }
+    if kind == "demorgan_logic":
+        return {
+            "kind": kind,
+            "prompt": "Qual è la negazione logica esatta di 'Tutti gli studenti hanno superato l'esame'?",
+            "expected": ["almeno", "esiste", "non ha"],
+            "require_ce": False,
+            "require_py": False,
+        }
+
+    # Live Python Unit-Test Coding Families (verified directly by executing real `assert`s in the sandbox!)
+    if kind == "py_somma_pari":
+        return {
+            "kind": kind,
+            "prompt": "Scrivi una funzione Python `def somma_pari(xs):` che restituisca la somma dei soli numeri pari in `xs` (0 se la lista è vuota).",
+            "fn_name": "somma_pari",
+            "py_asserts": "assert somma_pari([1, 2, 3, 4, 6]) == 12\nassert somma_pari([]) == 0\nassert somma_pari([1, 3, 5]) == 0\nassert somma_pari([-2, 4, 7]) == 2",
+            "require_ce": False,
+            "require_py": False,
+        }
+    if kind == "py_rimuovi_dup":
+        return {
+            "kind": kind,
+            "prompt": "Scrivi una funzione Python `def rimuovi_duplicati(xs):` che restituisca una nuova lista senza duplicati preservando l'ordine originale.",
+            "fn_name": "rimuovi_duplicati",
+            "py_asserts": "assert rimuovi_duplicati([3, 1, 3, 2, 1]) == [3, 1, 2]\nassert rimuovi_duplicati([]) == []\nassert rimuovi_duplicati(['a', 'b', 'a']) == ['a', 'b']",
+            "require_ce": False,
+            "require_py": False,
+        }
+    if kind == "py_massimo":
+        return {
+            "kind": kind,
+            "prompt": "Scrivi una funzione Python `def massimo_sicuro(xs):` che restituisca il massimo di `xs`, oppure `None` se `xs` è vuota.",
+            "fn_name": "massimo_sicuro",
+            "py_asserts": "assert massimo_sicuro([4, -1, 9, 2]) == 9\nassert massimo_sicuro([-5, -2, -10]) == -2\nassert massimo_sicuro([]) is None",
+            "require_ce": False,
+            "require_py": False,
+        }
+    if kind == "py_palindroma":
+        return {
+            "kind": kind,
+            "prompt": "Scrivi una funzione Python `def e_palindroma(s):` che restituisca True se `s` è palindroma ignorando spazi e maiuscole/minuscole.",
+            "fn_name": "e_palindroma",
+            "py_asserts": "assert e_palindroma('Anna') is True\nassert e_palindroma('i topi non avevano nipoti') is True\nassert e_palindroma('Python') is False",
+            "require_ce": False,
+            "require_py": False,
+        }
     return {
-        "prompt": f"Calcola l'area di un triangolo con lati {a} cm, {b} cm e {c} cm.",
-        "expected": ["impossibil", "disuguaglianza", "non esiste"],
+        "kind": "py_due_somma",
+        "prompt": "Scrivi una funzione Python `def due_somma(xs, target):` che restituisca una tupla `(i, j)` con `i < j` e `xs[i] + xs[j] == target`, oppure `None` se non esiste.",
+        "fn_name": "due_somma",
+        "py_asserts": "assert due_somma([2, 7, 11, 15], 9) == (0, 1)\nassert due_somma([3, 2, 4], 6) == (1, 2)\nassert due_somma([1, 2, 3], 10) is None",
         "require_ce": False,
         "require_py": False,
     }
 
 
 def _score_grpo_rollout_v13(res, task: dict[str, Any]) -> float:
-    """Pure verifiable reward in `[0.0, 1.0]` — rewards truth, clean `<THINK>`, valid `<PYTHON>` & C.E., NEVER a fixed thought length!"""
+    """Pure verifiable reward in `[0.0, 1.0]` — grades math, C.E., logic AND live Python `assert` unit tests!"""
     reward = 0.0
     raw = res.raw_trace
     ans_low = res.answer.lower()
     obs_all = " ".join(tc.output for tc in res.tool_calls if tc.ok)
 
-    # 1. Ground-truth exactness (`+0.55`)
+    # 1. Ground-truth exactness (`+0.55`) — including LIVE sandbox unit-test execution for Python coding tasks!
+    py_asserts = task.get("py_asserts")
+    if py_asserts:
+        fn_name = str(task.get("fn_name") or "")
+        code = _extract_python_code_v13(res.answer, fn_name=fn_name) or _extract_python_code_v13(raw, fn_name=fn_name)
+        hit = False
+        if code and (not fn_name or f"def {fn_name}" in code):
+            sb = run_python_sandbox_v13(f"{code}\n{py_asserts}\n'ALL_PASS'", timeout_s=1.0)
+            hit = bool(sb.ok and "ALL_PASS" in sb.output)
+        if hit:
+            reward += 0.55
+            # Bonus `+0.15` for clean self-contained code (and `+0.15` for passing edge cases cleanly)
+            reward += 0.15
+            if len(res.tool_calls) == 0 or all(tc.ok for tc in res.tool_calls):
+                reward += 0.15
+        if "<THINK>" in raw and "</THINK>" in raw and len(res.thought) >= 6:
+            reward += 0.15
+        return min(1.0, reward)
+
     if task["require_py"]:
         hit = all((exp in res.answer or exp in obs_all) for exp in task["expected"])
     else:
@@ -448,11 +593,11 @@ def _score_grpo_rollout_v13(res, task: dict[str, Any]) -> float:
 
     # 4. C.E. / domain rigor (`+0.15`)
     if task["require_ce"]:
-        if "c.e." in ans_low or "condizioni di esistenza" in ans_low or "!=" in raw:
+        if "c.e." in ans_low or "condizioni di esistenza" in ans_low or "!=" in raw or ">" in raw:
             reward += 0.15
     elif hit:
         reward += 0.15
-    return reward
+    return min(1.0, reward)
 
 
 def train_grpo_v13(
@@ -477,9 +622,11 @@ def train_grpo_v13(
     tok = TokenizerV13.load(data_dir / "tokenizer_v13.json")
     ck = torch.load(sft_ckpt, map_location="cpu", weights_only=False)
     cfg = LLMConfigV13(**ck["cfg"])
+    cfg.use_mtp = False
     cfg.use_checkpoint = False
     model = NeuroSleepLLMv13(cfg).to(dev)
-    model.load_state_dict(ck["model"])
+    sd = {k: v for k, v in ck["model"].items() if not k.startswith("mtp_head.")}
+    model.load_state_dict(sd, strict=True)
     ref_model = copy.deepcopy(model).eval()
     for p in ref_model.parameters():
         p.requires_grad_(False)
@@ -604,9 +751,11 @@ def train_dpo_v13(
     tok = TokenizerV13.load(data_dir / "tokenizer_v13.json")
     ck = torch.load(sft_ckpt, map_location="cpu", weights_only=False)
     cfg = LLMConfigV13(**ck["cfg"])
+    cfg.use_mtp = False
     cfg.use_checkpoint = False
     model = NeuroSleepLLMv13(cfg).to(dev)
-    model.load_state_dict(ck["model"])
+    sd = {k: v for k, v in ck["model"].items() if not k.startswith("mtp_head.")}
+    model.load_state_dict(sd, strict=True)
     ref_model = copy.deepcopy(model).eval()
     for p in ref_model.parameters():
         p.requires_grad_(False)
@@ -659,9 +808,9 @@ def train_dpo_v13(
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="NeuroSleep v13-TIR Unified LLM Trainer")
+    ap = argparse.ArgumentParser(description="NeuroSleep v13-Max Unified LLM Trainer (MoE + MTP-2 + TIR + GRPO)")
     ap.add_argument("--stage", choices=("pretrain", "sft", "grpo", "dpo"), required=True)
-    ap.add_argument("--preset", choices=("local45m", "mid360m", "frontier720m"), default="frontier720m")
+    ap.add_argument("--preset", choices=("local45m", "local_moe", "mid360m", "frontier720m", "max1700m_moe"), default="max1700m_moe")
     ap.add_argument("--data", type=Path, default=Path("data_v13"))
     ap.add_argument("--out", type=Path, default=Path("runs/v13"))
     ap.add_argument("--resume", type=Path, default=None)

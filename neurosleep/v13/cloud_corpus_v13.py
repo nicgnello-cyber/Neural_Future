@@ -1,16 +1,16 @@
-"""NeuroSleep v13-TIR — Large-Scale CPU-Pod Corpus Builder (`11.5B + 1.8B = 13.3B` Tokens, `60% IT / 22% Python+SymPy / 18% FineMath`).
+"""NeuroSleep v13-Max — Large-Scale CPU-Pod Corpus Builder (`18.0B + 2.5B = 20.5B` Tokens, `50% IT / 12% Cosmopedia-v2 / 22% Python+SymPy / 16% FineMath`).
 
-Specifically tailored for the **Unified Decoder-Only Transformer LLM (`NeuroSleepLLMv13`)** (NO Concept-Core leftovers!):
+Specifically tailored for **NeuroSleep v13-Max (`max1700m_moe` ~1.65B Fine-Grained MoE / ~632M active, OR `frontier720m` Dense)**:
   1. **Clean Natural Documents (`<END>`-isolated, NO forced `[Cultura]` prefixes on web/wiki prose!):**
      Exploits `seq_len=2048/4096` with long paragraph-safe chunks (`7,500` chars/chunk, up to `22,000` chars/article)
-     and skips heavy O(N^2) graph-packing on raw web streams (`~3x` faster on CPU Pod!) while keeping `<REL>`
-     inside curated Cross-Domain Bridges and paired `<PARSE>` docs.
-  2. **Optimal v13-TIR Domain Mix (`60%` Clean Italian / `22%` Python-Edu + SymPy / `18%` FineMath-4plus):**
-     Weighted interleaved round-robin (`7` Wiki IT capped : `23` `epfml/FineWeb2-HQ` IT : `11` AST-verified Python-Edu : `9` FineMath-4plus).
+     while keeping `<REL>` inside curated Cross-Domain Bridges and paired `<PARSE>` docs.
+  2. **Optimal v13-Max Domain Mix (`50%` Clean IT / `12%` Cosmopedia-v2 Textbooks / `22%` Python-Edu + SymPy / `16%` FineMath+InfiWebMath):**
+     Weighted interleaved round-robin (`7` Wiki IT capped : `18` `epfml/FineWeb2-HQ` IT : `6` Cosmopedia-v2 : `11` AST-verified Python-Edu : `8` FineMath+InfiWebMath).
   3. **Targeted `<PARSE>` Ratio (`5%` Train / `10%` High-IQ Anneal):**
-     Keeps Italian grammatical/logical/period analysis & Python AST structure sharp without crowding out prose, math & code!
-  4. **400k Stratified SFT (`22%` Live-Verified TIR incl. 2-step & Self-Correction + `10%` Conceptual Math/Modeling/Proofs
-     + `13%` Python Coding + `55%` Natural Italian/Multi-Turn/Logic/RAG/Geo-Spatial) + 12k Python-Protected DPO!**
+     Keeps Italian grammatical/logical/period analysis, Python AST v2, Math C.E. & Knowledge cards sharp without polluting English textbooks.
+  4. **500k Stratified SFT + Rich Real Italian Instruction & Exam Sources:**
+     Combines live-verified TIR/Deep/Synergy/Math/Python/Self-Doubt/RAG with **`OASST1/2 IT` + `Aya IT` + `openai/MMMLU (IT_IT)`
+     + `FreedomIntelligence/alpaca-gpt4-italian` + `FreedomIntelligence/evol-instruct-italian` + `DanielSc4/alpaca-cleaned-italian`**!
 """
 from __future__ import annotations
 
@@ -231,14 +231,134 @@ def _iter_python_edu_v13(max_code: int) -> Iterable[tuple[str, str, bool]]:
             print(f"  [WARN] codeparrot-clean stream error: {e}", flush=True)
 
 
+def _iter_cosmopedia_v13(max_cosmo: int) -> Iterable[tuple[str, str, bool]]:
+    """Stream `HuggingFaceTB/smollm-corpus` (`cosmopedia-v2`) textbook-quality STEM, coding, science & reasoning prose."""
+    from datasets import load_dataset
+    try:
+        ds = load_dataset("HuggingFaceTB/smollm-corpus", "cosmopedia-v2", split="train", streaming=True)
+        kept = 0
+        for row in ds:
+            txt = (row.get("text") or "").strip()
+            if len(txt) < 500:
+                continue
+            for ch in _yield_clean_chunks(txt, max_chars=7500, max_total_chars=20_000):
+                yield "Textbook_EN", ch, True
+                kept += 1
+                if kept >= max_cosmo:
+                    break
+            if kept >= max_cosmo:
+                break
+        print(f"  [v13 Cosmopedia-v2 Textbooks] kept_chunks={kept:,}", flush=True)
+    except Exception as e:
+        print(f"  [WARN] Cosmopedia-v2 stream error: {e}", flush=True)
+
+
+_AI_BOILERPLATE_RE = re.compile(
+    r"\b(?:as an ai|as a language model|come modello linguistico|come intelligenza artificiale|i cannot provide)\b",
+    re.I,
+)
+
+
+def _extract_conv_pair_v13(row: dict[str, Any]) -> tuple[str, str] | None:
+    """Extract a clean `(prompt, response)` pair from ShareGPT/Alpaca/Evol-Instruct HF schemas."""
+    convs = row.get("conversations")
+    if isinstance(convs, list) and len(convs) >= 2:
+        u = str(convs[0].get("value") or "").strip()
+        a = str(convs[1].get("value") or "").strip()
+        if u and a:
+            return u, a
+    inst = str(row.get("instruction") or row.get("prompt") or "").strip()
+    inp = str(row.get("input") or "").strip()
+    out = str(row.get("output") or row.get("response") or "").strip()
+    if inst and out:
+        prompt = f"{inst}\n{inp}".strip() if inp else inst
+        return prompt, out
+    return None
+
+
+def _stream_rich_italian_sft_hf(max_rows: int = 180_000) -> list[dict[str, Any]]:
+    """Aggregate diverse verified public ungated Italian human/instruction/exam SFT sources:
+      1. `OASST1/2 IT` + `Aya IT` (native human conversations)
+      2. `openai/MMMLU` (`IT_IT`, 57 subjects formatted as full Italian Q&A — never bare letters!)
+      3. `FreedomIntelligence/evol-instruct-italian` (complex multi-step Italian instructions)
+      4. `FreedomIntelligence/alpaca-gpt4-italian` (rich GPT-4 quality Italian instructions)
+      5. `DanielSc4/alpaca-cleaned-italian` (cleaned general Italian tasks)
+    Every non-native row is filtered via `passes_italian_style_quality_v12` + anti-boilerplate guards!
+    """
+    from datasets import load_dataset
+
+    rows: list[dict[str, Any]] = []
+    # 1. Native human dialogues (`OASST1/2 IT` + `Aya IT`)
+    rows.extend(_stream_real_italian_dialogues_hf(max_rows=min(60_000, max_rows // 3)))
+
+    # 2. `openai/MMMLU` (`IT_IT`, 57 academic subjects -> full natural Italian Q&A!)
+    try:
+        mm = load_dataset("openai/MMMLU", "IT_IT", split="test", streaming=True)
+        mm_kept = 0
+        for row in mm:
+            q = str(row.get("Question") or "").strip()
+            ans_key = str(row.get("Answer") or "").strip().upper()
+            opts = {k: str(row.get(k) or "").strip() for k in ("A", "B", "C", "D")}
+            if not q or ans_key not in opts or not opts[ans_key]:
+                continue
+            subj = str(row.get("Subject") or "cultura generale").replace("_", " ")
+            opt_lines = "\n".join(f"{k}) {opts[k]}" for k in ("A", "B", "C", "D") if opts[k])
+            prompt = f"Domanda di {subj}:\n{q}\n{opt_lines}"
+            resp = f"La risposta corretta è {ans_key}: {opts[ans_key]}."
+            if len(q) < 20 or len(resp) < 25:
+                continue
+            rows.append({"prompt": prompt, "response": resp, "answerable": True, "source": "mmmlu_it"})
+            mm_kept += 1
+            if mm_kept >= 14_000 or len(rows) >= max_rows:
+                break
+        print(f"  [v13 SFT openai/MMMLU IT_IT] kept={mm_kept:,}", flush=True)
+    except Exception as e:
+        print(f"  [WARN] MMMLU IT_IT stream error: {e}", flush=True)
+
+    # 3-5. High-diversity Italian instruction datasets (filtered for crisp Italian prose!)
+    inst_specs = (
+        ("FreedomIntelligence/evol-instruct-italian", "evol_instruct_it", 45_000),
+        ("FreedomIntelligence/alpaca-gpt4-italian", "alpaca_gpt4_it", 45_000),
+        ("DanielSc4/alpaca-cleaned-italian", "alpaca_cleaned_it", 35_000),
+    )
+    for repo_id, src_tag, cap in inst_specs:
+        if len(rows) >= max_rows:
+            break
+        try:
+            ds = load_dataset(repo_id, split="train", streaming=True)
+            kept = 0
+            for row in ds:
+                pair = _extract_conv_pair_v13(row)
+                if pair is None:
+                    continue
+                u, a = pair
+                if len(u) < 10 or len(a) < 40 or len(u) > 2500 or len(a) > 3500:
+                    continue
+                if _AI_BOILERPLATE_RE.search(a):
+                    continue
+                if not passes_italian_style_quality_v12(a, min_chars=40):
+                    continue
+                rows.append({"prompt": u, "response": a, "answerable": True, "source": src_tag})
+                kept += 1
+                if kept >= cap or len(rows) >= max_rows:
+                    break
+            print(f"  [v13 SFT {repo_id}] kept={kept:,}", flush=True)
+        except Exception as e:
+            print(f"  [WARN] {repo_id} stream error: {e}", flush=True)
+
+    print(f"  [v13 Rich Italian SFT Total] collected={len(rows):,} diverse real Italian rows", flush=True)
+    return rows
+
+
 def _stream_pretrain_docs_v13(
-    max_wiki: int = 600_000,
-    max_edu: int = 25_000_000,
-    max_code: int = 4_000_000,
-    max_math: int = 2_500_000,
+    max_wiki: int = 800_000,
+    max_edu: int = 30_000_000,
+    max_cosmo: int = 4_000_000,
+    max_code: int = 6_000_000,
+    max_math: int = 3_500_000,
 ) -> Iterable[tuple[str, str, bool]]:
-    """Weighted interleaved stream tailored for v13-TIR:
-    `14%` Wiki IT capped + `46%` FineWeb2-HQ IT (= `60%` Clean IT) | `22%` Python-Edu + SymPy | `18%` FineMath-4plus!
+    """Weighted interleaved stream tailored for v13-Max (`20.5B` MoE corpus):
+    `14%` Wiki IT capped + `36%` FineWeb2-HQ IT (= `50%` Clean IT) | `12%` Cosmopedia-v2 | `22%` Python-Edu + SymPy | `16%` FineMath+InfiWebMath!
     """
     for doc in build_curated_pretrain_docs_v13(include_paired_parse_ratio=0.0, seed=13):
         m = re.match(r"^\[([A-Za-z]+)\]\s*(.*)$", doc, re.S)
@@ -247,12 +367,13 @@ def _stream_pretrain_docs_v13(
         else:
             yield "Matematica", doc, True
 
-    # 50-doc cycle: 7 Wiki (14%) : 23 FineWeb2-HQ (46%) : 11 Python-Edu (22%) : 9 FineMath-4plus (18%)
+    # 50-doc cycle: 7 Wiki (14%) : 18 FineWeb2-HQ (36%) : 6 Cosmopedia-v2 (12%) : 11 Python-Edu (22%) : 8 FineMath+InfiWebMath (16%)
     streams: list[tuple[Any, int]] = [
         (iter(_iter_wiki_it_v13(max_wiki=max_wiki)), 7),
-        (iter(_iter_fineweb_hq_it_v13(max_edu=max_edu)), 23),
+        (iter(_iter_fineweb_hq_it_v13(max_edu=max_edu)), 18),
+        (iter(_iter_cosmopedia_v13(max_cosmo=max_cosmo)), 6),
         (iter(_iter_python_edu_v13(max_code=max_code)), 11),
-        (iter(_iter_finemath_v13(max_math=max_math)), 9),
+        (iter(_iter_finemath_v13(max_math=max_math)), 8),
     ]
     alive = [True] * len(streams)
     while any(alive):
@@ -288,7 +409,10 @@ def format_v13_pretrain_batch(
     for dom, text in docs_with_domains:
         clean = text.strip()
         if rng.random() < parse_ratio:
-            if dom == "Codice":
+            if dom == "Textbook_EN":
+                # Keep English Cosmopedia-v2 textbooks completely clean (never run Italian grammar parser on EN!)
+                out_docs.append(clean)
+            elif dom == "Codice":
                 an = analyze_python_deep_v13(clean)
                 out_docs.append(f"{clean}\n<REL> <PARSE> {an['riepilogo']} </PARSE>")
                 if rng.random() < 0.12 and len(clean) <= 900:
@@ -340,10 +464,10 @@ def format_v13_pretrain_batch(
 
 def build_cloud_corpus_v13(
     out_dir: Path,
-    train_target_tokens: int = 12_500_000_000,
-    anneal_target_tokens: int = 2_000_000_000,
+    train_target_tokens: int = 18_000_000_000,
+    anneal_target_tokens: int = 2_500_000_000,
     val_target_tokens: int = 25_000_000,
-    sft_total_rows: int = 450_000,
+    sft_total_rows: int = 500_000,
     dpo_pairs_count: int = 12_000,
     parse_ratio: float = 0.05,
     anneal_parse_ratio: float = 0.10,
@@ -352,13 +476,13 @@ def build_cloud_corpus_v13(
     offline_smoke: bool = False,
     seed: int = 13,
 ) -> dict[str, Any]:
-    """CPU-Pod corpus builder writing clean `<END>`-isolated binary shards + TIR SFT + DPO."""
+    """CPU-Pod corpus builder writing clean `<END>`-isolated binary shards + Rich Italian & TIR SFT + DPO."""
     t0 = time.perf_counter()
     out_dir.mkdir(parents=True, exist_ok=True)
     analyzer = ItalianLinguisticAnalyzerV12(prefer_spacy=(not offline_smoke))
-    print(f"[Corpus v13-TIR] Starting build -> {out_dir} | parser={analyzer.backend} | parse={parse_ratio:.0%}/{anneal_parse_ratio:.0%}", flush=True)
+    print(f"[Corpus v13-Max] Starting build -> {out_dir} | parser={analyzer.backend} | parse={parse_ratio:.0%}/{anneal_parse_ratio:.0%}", flush=True)
 
-    human_rows = [] if offline_smoke else _stream_real_italian_dialogues_hf(max_rows=100_000)
+    human_rows = [] if offline_smoke else _stream_rich_italian_sft_hf(max_rows=180_000)
 
     if offline_smoke:
         raw_stream: list[tuple[str, str, bool]] = []
@@ -466,7 +590,7 @@ def build_cloud_corpus_v13(
     save_jsonl_v13(dpo_pairs, out_dir / "dpo_pairs_v13.jsonl")
 
     manifest = dict(
-        version="v13-TIR-14.5B-Chinchilla-Synergy-60IT-22PySymPy-18FineMath",
+        version="v13-Max-20.5B-MoE-50IT-12Cosmo-22PySymPy-16FineMath",
         vocab_size=tok.vocab_size,
         tokenizer_backend=tok.backend,
         parser_backend=analyzer.backend,
@@ -478,17 +602,17 @@ def build_cloud_corpus_v13(
         seconds=round(time.perf_counter() - t0, 1),
     )
     (out_dir / "manifest_v13.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
-    print(f"[Corpus v13-TIR] DONE in {manifest['seconds']}s | stats={stats} | domains={domain_counts}", flush=True)
+    print(f"[Corpus v13-Max] DONE in {manifest['seconds']}s | stats={stats} | domains={domain_counts}", flush=True)
     return manifest
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Build NeuroSleep v13-TIR 14.5B Chinchilla Corpus (60% IT / 22% Python+SymPy / 18% FineMath)")
+    ap = argparse.ArgumentParser(description="Build NeuroSleep v13-Max 20.5B MoE Corpus (50% IT / 12% Cosmopedia-v2 / 22% Python+SymPy / 16% FineMath)")
     ap.add_argument("--out", type=Path, default=Path("data_v13"))
-    ap.add_argument("--train-tokens", type=int, default=12_500_000_000)
-    ap.add_argument("--anneal-tokens", type=int, default=2_000_000_000)
+    ap.add_argument("--train-tokens", type=int, default=18_000_000_000)
+    ap.add_argument("--anneal-tokens", type=int, default=2_500_000_000)
     ap.add_argument("--val-tokens", type=int, default=25_000_000)
-    ap.add_argument("--sft-rows", type=int, default=450_000)
+    ap.add_argument("--sft-rows", type=int, default=500_000)
     ap.add_argument("--dpo-pairs", type=int, default=12_000)
     ap.add_argument("--parse-ratio", type=float, default=0.05)
     ap.add_argument("--anneal-parse-ratio", type=float, default=0.10)

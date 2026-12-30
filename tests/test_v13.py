@@ -7,7 +7,7 @@ import re
 import numpy as np
 import torch
 
-from neurosleep.v13.agentic_v13 import AgenticSolverV13, strip_think_spans_v13
+from neurosleep.v13.agentic_v13 import AgenticSolverV13, SolveResultV13, strip_think_spans_v13
 from neurosleep.v13.cloud_corpus_v13 import build_cloud_corpus_v13, format_v13_pretrain_batch
 from neurosleep.v13.corpus_v13 import (
     build_curated_pretrain_docs_v13,
@@ -15,7 +15,13 @@ from neurosleep.v13.corpus_v13 import (
     save_jsonl_v13,
 )
 from neurosleep.v13.eval_v13 import run_eval_v13
-from neurosleep.v13.llm_v13 import LLM_PRESETS_V13, LLMConfigV13, NeuroSleepLLMv13
+from neurosleep.v13.llm_v13 import (
+    Int8LinearV13,
+    LLM_PRESETS_V13,
+    LLMConfigV13,
+    NeuroSleepLLMv13,
+    quantize_model_int8_v13,
+)
 from neurosleep.v13.math_logic_pack_v13 import (
     build_curated_advanced_math_logic_docs_v13,
     sample_advanced_logic_and_proofs_v13,
@@ -51,7 +57,14 @@ from neurosleep.v13.tokenizer_v13 import (
     THINK_ID,
     TokenizerV13,
 )
-from neurosleep.v13.train_v13 import train_dpo_v13, train_grpo_v13, train_pretrain_v13, train_sft_v13
+from neurosleep.v13.train_v13 import (
+    _sample_grpo_verifiable_task_v13,
+    _score_grpo_rollout_v13,
+    train_dpo_v13,
+    train_grpo_v13,
+    train_pretrain_v13,
+    train_sft_v13,
+)
 
 
 def test_tokenizer_v13_atomic_symbols_and_protocol() -> None:
@@ -274,12 +287,14 @@ def test_full_3_stage_v13_pipeline_muon_resume_and_offline_corpus(tmp_path) -> N
 
 
 def test_frontier720m_v13_fits_rtx3050_4gb_bf16() -> None:
-    """Verify exact ~730M param count of NeuroSleep v13-TIR AND < 2.0 GB BF16 VRAM on local RTX 3050 4 GB!"""
+    """Verify exact ~733M inference param count of NeuroSleep v13 dense AND < 2.0 GB BF16 VRAM on local RTX 3050 4 GB!"""
     cfg = LLMConfigV13(vocab_size=32768, **LLM_PRESETS_V13["frontier720m"])
     model = NeuroSleepLLMv13(cfg)
-    n_params = sum(p.numel() for p in model.parameters())
-    print(f"\n[v13-TIR SCALE] Unified LLM frontier720m = {n_params:,} (~{n_params/1e6:.1f}M params!)")
+    ps = model.param_summary()
+    n_params = ps["inference_total"]
+    print(f"\n[v13-Dense SCALE] frontier720m inference={n_params:,} (~{n_params/1e6:.1f}M) | +MTP={ps['total']:,}")
     assert 700_000_000 <= n_params <= 760_000_000, f"Unexpected param count: {n_params:,}"
+    model.drop_mtp_for_inference()
 
     if not torch.cuda.is_available():
         return
@@ -289,8 +304,8 @@ def test_frontier720m_v13_fits_rtx3050_4gb_bf16() -> None:
     with torch.no_grad():
         _ = model.generate([2, 4, 50, 51, 52, 5], max_new=12, n_latent=1, device="cuda")
     peak_gb = torch.cuda.max_memory_allocated() / 1e9
-    print(f"[RTX 3050 4GB BF16 INFERENCE] NeuroSleep v13-TIR ({n_params/1e6:.1f}M) peak_vram={peak_gb:.2f} GB (< 2.0 GB!)")
-    assert peak_gb < 2.0, f"v13-TIR exceeded safe 4 GB RTX 3050 margin: {peak_gb:.2f} GB!"
+    print(f"[RTX 3050 4GB BF16 INFERENCE] NeuroSleep v13 Dense ({n_params/1e6:.1f}M) peak_vram={peak_gb:.2f} GB (< 2.0 GB!)")
+    assert peak_gb < 2.0, f"v13-Dense exceeded safe 4 GB RTX 3050 margin: {peak_gb:.2f} GB!"
     del model
     torch.cuda.empty_cache()
 
@@ -439,3 +454,124 @@ def test_synergy_cross_pillar_pack_v13() -> None:
         "syn_hist_geo",
         "syn_compare",
     }, f"Missing synergy subfamilies: {seen_subs}"
+
+
+def test_v13_max_moe_mtp_resformer_int8_and_grpo_py_tests() -> None:
+    """Verify Fine-Grained MoE Aux-Loss-Free bias, MTP-2, Value Residual KV-cache, INT8 accuracy, Cosmopedia cleanliness & Python assert GRPO!"""
+    torch.manual_seed(2028)
+    cfg = LLMConfigV13(
+        vocab_size=256, width=64, n_layers=3, n_heads=4, n_kv_heads=2, ffn_dim=128,
+        n_routed_experts=4, moe_top_k=2, expert_ffn_dim=64, shared_ffn_dim=64,
+        max_seq_len=128, use_value_residual=True, use_mtp=True,
+    )
+    model = NeuroSleepLLMv13(cfg)
+    ps = model.param_summary()
+    assert ps["total"] > ps["inference_total"] > ps["active_per_token"] and ps["mtp"] > 0
+
+    # 1. Pretrain forward: MTP-2 loss + Value Residual grad + Aux-Loss-Free MoE expert_bias update!
+    model.train()
+    xb = torch.randint(10, 200, (2, 24))
+    bias_before = model.layers[0].ffn.expert_bias.clone()  # type: ignore[union-attr]
+    loss, m = model.forward_pretrain(xb, fast_causal=True)
+    assert "mtp" in m and m["mtp"] > 0.0
+    loss.backward()
+    assert model.mtp_head is not None and model.mtp_head.proj.weight.grad is not None
+    assert model.layers[1].attn.v_res_logit.grad is not None  # type: ignore[union-attr]
+    bias_after = model.layers[0].ffn.expert_bias  # type: ignore[union-attr]
+    assert not torch.equal(bias_before, bias_after), "Aux-Loss-Free MoE expert_bias did not update!"
+
+    # 2. Value Residual + MoE KV-cache incremental equivalence (< 1e-4)!
+    model.eval()
+    x_seq = torch.randint(10, 200, (1, 8))
+    with torch.no_grad():
+        h_full, _ = model.forward_hidden(x_seq)
+        _, kvs = model.forward_hidden(x_seq[:, :-1], pos_offset=0)
+        h_step, _ = model.forward_hidden(x_seq[:, -1:], past_kvs=kvs, pos_offset=x_seq.size(1) - 1)
+    assert float((h_full[:, -1:] - h_step).abs().max().item()) < 1e-4, "MoE+ResFormer KV-cache mismatch!"
+
+    # 3. Pure-PyTorch INT8 quantization accuracy (> 0.999 cosine similarity, preserves lm_head & router!)
+    with torch.no_grad():
+        ref_logits = model.lm_head(h_full).float()
+    model.drop_mtp_for_inference()
+    assert model.mtp_head is None
+    quantize_model_int8_v13(model)
+    assert isinstance(model.layers[0].attn.q_proj, Int8LinearV13)
+    assert isinstance(model.layers[0].ffn.router, torch.nn.Linear)  # type: ignore[union-attr]
+    assert isinstance(model.lm_head, torch.nn.Linear)
+    with torch.no_grad():
+        hq, _ = model.forward_hidden(x_seq)
+        q_logits = model.lm_head(hq).float()
+    cos_sim = float(torch.nn.functional.cosine_similarity(ref_logits.reshape(-1), q_logits.reshape(-1), dim=0).item())
+    assert cos_sim > 0.999, f"INT8 logit cosine similarity too low: {cos_sim:.5f}"
+
+    # 4. Cosmopedia-v2 English textbook cleanliness (never runs Italian grammar parser!)
+    from neurosleep.v12.linguistic_parser_v12 import ItalianLinguisticAnalyzerV12
+    an = ItalianLinguisticAnalyzerV12(prefer_spacy=False)
+    en_out, _ = format_v13_pretrain_batch(
+        [("Textbook_EN", "Newton's second law states that force equals mass times acceleration.")],
+        an, parse_ratio=1.0, seed=13,
+    )
+    assert "<PARSE>" not in en_out[0]
+
+    # 5. Rich Italian external SFT share (~26% when >= 500 external rows provided)
+    fake_ext = [{"prompt": f"Domanda {i}", "response": f"Risposta naturale numero {i}.", "answerable": True, "source": "mmmlu_it"} for i in range(600)]
+    sft_rich = build_stratified_sft_v13(total_rows=500, seed=13, external_human_rows=fake_ext)
+    ext_frac = sum(r["source"] == "mmmlu_it" for r in sft_rich) / len(sft_rich)
+    assert 0.24 <= ext_frac <= 0.34, f"Rich Italian external SFT share unexpected: {ext_frac:.2f}"
+
+    # 6. Full-Suite 18-family GRPO tasks + LIVE Python `assert` unit-test grading!
+    rng = random.Random(303)
+    seen_kinds = {_sample_grpo_verifiable_task_v13(rng)["kind"] for _ in range(300)}
+    assert {"fratta_ce", "log_ce", "sqrt_ce", "unit_kmh", "zebra_3", "py_somma_pari", "py_due_somma"}.issubset(seen_kinds)
+
+    py_task = {
+        "kind": "py_somma_pari",
+        "prompt": "Scrivi `def somma_pari(xs):`",
+        "fn_name": "somma_pari",
+        "py_asserts": "assert somma_pari([1, 2, 3, 4]) == 6\nassert somma_pari([]) == 0",
+        "require_ce": False,
+        "require_py": False,
+    }
+    good_res = SolveResultV13(
+        answer="Ecco la funzione:\n```python\ndef somma_pari(xs):\n    return sum(x for x in xs if x % 2 == 0)\n```",
+        thought="Sommo solo i numeri pari gestendo lista vuota.",
+        raw_trace="<THINK> Sommo solo i numeri pari gestendo lista vuota. </THINK> ```python\ndef somma_pari(xs):\n    return sum(x for x in xs if x % 2 == 0)\n```",
+        epistemic_prob=0.99, abstained=False, tool_calls=[],
+    )
+    bad_res = SolveResultV13(
+        answer="```python\ndef somma_pari(xs):\n    return sum(xs)\n```",
+        thought="Sommo tutto.",
+        raw_trace="<THINK> Sommo tutto. </THINK> ```python\ndef somma_pari(xs):\n    return sum(xs)\n```",
+        epistemic_prob=0.99, abstained=False, tool_calls=[],
+    )
+    assert _score_grpo_rollout_v13(good_res, py_task) >= 0.99
+    assert _score_grpo_rollout_v13(bad_res, py_task) <= 0.20
+
+
+def test_max1700m_moe_v13_fits_rtx3050_4gb_int8() -> None:
+    """Verify exact ~1.65B Fine-Grained MoE (~632M active) param counts AND < 2.4 GB INT8 VRAM on RTX 3050 4 GB!"""
+    cfg = LLMConfigV13(vocab_size=32768, **LLM_PRESETS_V13["max1700m_moe"])
+    model = NeuroSleepLLMv13(cfg)
+    ps = model.param_summary()
+    print(
+        f"\n[v13-Max MoE SCALE] total(+MTP)={ps['total']/1e9:.3f}B | "
+        f"inference={ps['inference_total']/1e9:.3f}B | active/token={ps['active_per_token']/1e6:.1f}M | MTP={ps['mtp']/1e6:.1f}M"
+    )
+    assert 1_550_000_000 <= ps["inference_total"] <= 1_750_000_000, f"Unexpected MoE inference params: {ps}"
+    assert 580_000_000 <= ps["active_per_token"] <= 690_000_000, f"Unexpected MoE active params: {ps}"
+
+    model.drop_mtp_for_inference()
+    quantize_model_int8_v13(model)
+
+    if not torch.cuda.is_available():
+        return
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+    model = model.to(device="cuda", dtype=torch.bfloat16).eval()
+    with torch.no_grad():
+        _ = model.generate([2, 4, 50, 51, 52, 5], max_new=12, n_latent=0, device="cuda")
+    peak_gb = torch.cuda.max_memory_allocated() / 1e9
+    print(f"[RTX 3050 4GB INT8 INFERENCE] NeuroSleep v13-Max MoE ({ps['inference_total']/1e9:.2f}B / {ps['active_per_token']/1e6:.0f}M active) peak_vram={peak_gb:.2f} GB (< 2.4 GB!)")
+    assert peak_gb < 2.4, f"v13-Max MoE INT8 exceeded safe 4 GB RTX 3050 margin: {peak_gb:.2f} GB!"
+    del model
+    torch.cuda.empty_cache()
