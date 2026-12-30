@@ -1,11 +1,12 @@
-"""NeuroSleep v13-TIR — Clean 3-Stage Unified LLM Trainer (`pretrain` -> `sft` -> `dpo`).
+"""NeuroSleep v13-TIR — Clean 4-Stage Unified LLM Trainer (`pretrain` -> `sft` -> `grpo` -> `dpo`).
 
 Zero dual-model orchestration needed:
-  1. `--stage pretrain`: Packed Causal Pretraining with `<END>` document isolation + WSD Anneal +
+  1. `--stage pretrain`: Packed Causal Pretraining (`--fast-causal` FlashAttention-2 + `--compile`) + WSD Anneal +
      Hybrid `Muon + AdamW` optimizer + true resumable checkpointing (`opt` + `step` + `curve`) + periodic `val_ppl` & `best.pt`!
-  2. `--stage sft`: Stratified TIR + Conceptual Math Proofs + Python + Natural Italian SFT with prompt-masked loss,
-     Epistemic Calibration Head & optional True Coconut continuous latent thoughts (`--n-latent 0..2`)!
-  3. `--stage dpo`: Short Python-Tool Protected DPO (`250-350` steps, `>= 50%` `<PYTHON>` pairs + NLL guard)!
+  2. `--stage sft`: Stratified TIR + Deep Multi-Step + Synergy + Conceptual Math + Python + Natural Italian SFT
+     with prompt-masked loss, Epistemic Calibration Head, periodic `val_lm` + `sft_best.pt` & optional Coconut `--n-latent`!
+  3. `--stage grpo`: Verified GRPO RL (DeepSeek-R1 style) with live Python/SymPy sandbox rewards & `<OBS>`-masked gradients!
+  4. `--stage dpo`: Short Python-Tool & Self-Doubt Protected DPO (`300` steps, `>= 50%` `<PYTHON>` pairs + NLL guard)!
 """
 from __future__ import annotations
 
@@ -25,9 +26,8 @@ import torch.nn.functional as F
 from neurosleep.v12.train_v12 import HybridMuonAdamWV12, _build_adamw, _enable_fast_math, _wsd_lr
 from neurosleep.v13.agentic_v13 import AgenticSolverV13
 from neurosleep.v13.llm_v13 import LLM_PRESETS_V13, LLMConfigV13, NeuroSleepLLMv13
-from neurosleep.v13.python_sandbox_v13 import run_python_sandbox_v13
 from neurosleep.v13.tir_math_v13 import build_dpo_pairs_v13
-from neurosleep.v13.tokenizer_v13 import BOS_ID, END_ID, PAD_ID, TokenizerV13
+from neurosleep.v13.tokenizer_v13 import BOS_ID, END_ID, END_OBS_ID, OBS_ID, PAD_ID, TokenizerV13
 
 
 def _to_long_tensor(arr: np.ndarray, dev: torch.device) -> torch.Tensor:
@@ -121,7 +121,7 @@ def train_pretrain_v13(
         if ck.get("stage") == "pretrain_v13" and int(ck.get("step", 0)) < steps:
             start_step = int(ck["step"]) + 1
             curve = list(ck.get("curve", []))
-            best_val_ppl = float(ck.get("best_val_ppl", float("inf")))
+            best_val_ppl = float(ck.get("best_val_ppl") or float("inf"))
             print(f"[Pretrain v13] Resuming from step {start_step}/{steps} (best_val_ppl={best_val_ppl:.2f})", flush=True)
 
     model = _maybe_compile(raw_model, compile_model, use_cuda)
@@ -514,16 +514,32 @@ def train_grpo_v13(
             tot_loss = torch.zeros((), device=dev, dtype=torch.float32)
             valid_g = 0
             for r_obj, adv in zip(rollouts, advs):
-                comp_ids = (tok.encode(r_obj.raw_trace) + [END_ID])[:grpo_max_new]
-                if not comp_ids:
+                max_comp = max(16, min(grpo_max_new, int(cfg.max_seq_len) - len(p_ids) - 2))
+                raw_comp = (tok.encode(r_obj.raw_trace) + [END_ID])[:max_comp]
+                if not raw_comp:
                     continue
-                c_t = torch.tensor([comp_ids], dtype=torch.long, device=dev)
+                # Mask sandbox-injected `<OBS>...</OBS>` spans so GRPO ONLY updates on model-generated tokens!
+                masked_comp: list[int] = []
+                in_obs = False
+                for tid in raw_comp:
+                    if tid == OBS_ID:
+                        in_obs = True
+                        masked_comp.append(PAD_ID)
+                    elif tid == END_OBS_ID:
+                        in_obs = False
+                        masked_comp.append(PAD_ID)
+                    else:
+                        masked_comp.append(PAD_ID if in_obs else tid)
+                n_model_tok = sum(1 for tid in masked_comp if tid != PAD_ID)
+                if n_model_tok == 0:
+                    continue
+                c_in = torch.tensor([raw_comp], dtype=torch.long, device=dev)
+                c_tgt = torch.tensor([masked_comp], dtype=torch.long, device=dev)
                 with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_cuda):
-                    pi_lp, _ = model.sequence_logprob(p_t, c_t)
+                    pi_lp = _masked_completion_logprob(model, p_t, c_in, c_tgt)
                     with torch.no_grad():
-                        ref_lp, _ = ref_model.sequence_logprob(p_t, c_t)
-                    # Token-normalized policy gradient + non-negative KL penalty!
-                    n_tok = float(len(comp_ids))
+                        ref_lp = _masked_completion_logprob(ref_model, p_t, c_in, c_tgt)
+                    n_tok = float(n_model_tok)
                     pg = -(adv * (pi_lp / n_tok))
                     kl = kl_beta * ((pi_lp - ref_lp) / n_tok).pow(2)
                     tot_loss = tot_loss + (pg + kl).mean()
@@ -543,6 +559,24 @@ def train_grpo_v13(
     rep = dict(stage="grpo_v13", steps=steps, group_size=group_size, curve=curve)
     (out_dir / "grpo_v13_report.json").write_text(json.dumps(rep, indent=2), encoding="utf-8")
     return rep
+
+
+def _masked_completion_logprob(
+    model: NeuroSleepLLMv13,
+    prompt_ids: torch.Tensor,
+    comp_input_ids: torch.Tensor,
+    comp_target_ids: torch.Tensor,
+) -> torch.Tensor:
+    """Sum log-probs over ONLY model-generated completion tokens (ignoring PAD_ID / `<OBS>...</OBS>` sandbox output!)."""
+    P = prompt_ids.size(1)
+    full = torch.cat((prompt_ids, comp_input_ids), dim=1)
+    h, _ = model.forward_hidden(input_ids=full[:, :-1])
+    logits = model.lm_head(h[:, P - 1 :, :]).float()
+    logp = F.log_softmax(logits, dim=-1)
+    mask = (comp_target_ids != PAD_ID).float()
+    safe_tgt = comp_target_ids.clamp(min=0)
+    tok_lp = logp.gather(-1, safe_tgt.unsqueeze(-1)).squeeze(-1) * mask
+    return tok_lp.sum(dim=1)
 
 
 # ---------------------------------------------------------------------------
@@ -597,9 +631,9 @@ def train_dpo_v13(
 
         for _ in range(grad_accum):
             batch = [pairs[rng.randrange(len(pairs))] for _ in range(micro_batch)]
-            p_t = _pad_2d([([BOS_ID] + tok.encode(f"<USER> {r['prompt']} <ASSISTANT>"))[:256] for r in batch], PAD_ID, dev)
-            c_t = _pad_2d([(tok.encode(r["chosen"]) + [END_ID])[:256] for r in batch], PAD_ID, dev)
-            r_t = _pad_2d([(tok.encode(r["rejected"]) + [END_ID])[:256] for r in batch], PAD_ID, dev)
+            p_t = _pad_2d([([BOS_ID] + tok.encode(f"<USER> {r['prompt']} <ASSISTANT>"))[:512] for r in batch], PAD_ID, dev)
+            c_t = _pad_2d([(tok.encode(r["chosen"]) + [END_ID])[:512] for r in batch], PAD_ID, dev)
+            r_t = _pad_2d([(tok.encode(r["rejected"]) + [END_ID])[:512] for r in batch], PAD_ID, dev)
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_cuda):
                 pi_c, nll_c = model.sequence_logprob(p_t, c_t)
                 pi_r, _ = model.sequence_logprob(p_t, r_t)

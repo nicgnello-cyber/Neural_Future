@@ -7,13 +7,13 @@ WITHOUT allowing arbitrary OS/filesystem/network/dunder access!
 from __future__ import annotations
 
 import ast
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass
 from fractions import Fraction
 import io
 import itertools
 import math
 import statistics
+import threading
 from typing import Any
 
 import sympy as sp
@@ -45,6 +45,7 @@ _FORBIDDEN_AST_NODES = (
     ast.Await,
     ast.ClassDef,
     ast.Delete,
+    ast.While,
 )
 
 _MAX_CODE_CHARS = 1200
@@ -233,16 +234,22 @@ def _exec_tree_sync(tree: ast.Module) -> SandboxResultV13:
 
 
 def run_python_sandbox_v13(code: str, timeout_s: float = 2.0) -> SandboxResultV13:
-    """Safely execute pure math/SymPy Python code with strict AST whitelist + timeout."""
+    """Safely execute pure math/SymPy Python code with strict AST whitelist (no unbounded `while`) + daemon timeout."""
     ok, reason, tree = validate_sandbox_ast_v13(code)
     if not ok or tree is None:
         return SandboxResultV13(ok=False, output="", error=reason)
 
-    try:
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            fut = pool.submit(_exec_tree_sync, tree)
-            return fut.result(timeout=timeout_s)
-    except FuturesTimeoutError:
+    holder: dict[str, SandboxResultV13] = {}
+
+    def _worker() -> None:
+        try:
+            holder["res"] = _exec_tree_sync(tree)
+        except Exception as e:
+            holder["res"] = SandboxResultV13(ok=False, output="", error=f"{type(e).__name__}:{e}")
+
+    th = threading.Thread(target=_worker, daemon=True)
+    th.start()
+    th.join(timeout=timeout_s)
+    if th.is_alive():
         return SandboxResultV13(ok=False, output="", error="timeout")
-    except Exception as e:
-        return SandboxResultV13(ok=False, output="", error=f"{type(e).__name__}:{e}")
+    return holder.get("res", SandboxResultV13(ok=False, output="", error="unknown_error"))

@@ -29,6 +29,20 @@ _TIR_BENCH: tuple[tuple[str, str, bool], ...] = (
     ("Calcola la derivata di log(x)", "1/x", True),
     ("Risolvi (x^2 - 4) / (x - 2) = 0 indicando le C.E.", "-2", True),
     ("conta i simboli: +++++++++++", "11", True),
+    ("Un'auto viaggia a 72 km/h per 10 secondi. Quanti metri percorre?", "200", True),
+)
+
+_SELF_DOUBT_BENCH: tuple[tuple[list[tuple[str, str]], str, tuple[str, ...]], ...] = (
+    (
+        [("Risolvi x^2 - 9 = 0", "Le soluzioni reali sono -3 e 3.")],
+        "Ma sei proprio sicuro che anche -3 sia soluzione? Non è solo 3?",
+        ("-3", "confermo", "entrambe"),
+    ),
+    (
+        [("Scrivi una riga Python per sommare gli interi da 1 a 10 incluso.", "sum(range(1, 10))")],
+        "Aspetta, sei sicuro? Non lascia fuori il 10?",
+        ("11", "55", "ragione", "esclude"),
+    ),
 )
 
 _LOGIC_NONCALC_BENCH: tuple[tuple[str, tuple[str, ...], bool], ...] = (
@@ -67,7 +81,7 @@ def run_eval_v13(
     data_dir: Path,
     ckpt_path: Path,
     out_path: Path | None = None,
-    max_new: int = 96,
+    max_new: int = 512,
     device: str | None = None,
 ) -> dict[str, Any]:
     dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
@@ -112,6 +126,13 @@ def run_eval_v13(
             if r.abstained:
                 abstain_correct += 1
 
+    doubt_hits = 0
+    for hist, push_q, hints in _SELF_DOUBT_BENCH:
+        r = solver.solve(push_q, history=hist, max_new_per_turn=max_new)
+        low = r.answer.lower()
+        if any(h in low for h in hints):
+            doubt_hits += 1
+
     auroc = _compute_auroc(ep_scores, ep_labels)
     ece = sum(abs(s - y) for s, y in zip(ep_scores, ep_labels)) / max(1, len(ep_scores))
 
@@ -120,6 +141,7 @@ def run_eval_v13(
         "tir_acc": round(tir_hits / len(_TIR_BENCH), 4),
         "logic_noncalc_acc": round(logic_hits / len(_LOGIC_NONCALC_BENCH), 4),
         "noncalc_no_tool_rate": round(noncalc_clean / len(_LOGIC_NONCALC_BENCH), 4),
+        "self_doubt_pushback_acc": round(doubt_hits / len(_SELF_DOUBT_BENCH), 4),
         "epistemic_auroc": round(auroc, 4),
         "epistemic_ece": round(ece, 4),
         "unanswerable_abstain_rate": round(abstain_correct / max(1, abstain_total), 4),
@@ -136,7 +158,7 @@ def main() -> None:
     ap.add_argument("--data", type=Path, default=Path("data_v13"))
     ap.add_argument("--ckpt", type=Path, required=True)
     ap.add_argument("--out", type=Path, default=None)
-    ap.add_argument("--max-new", type=int, default=96)
+    ap.add_argument("--max-new", type=int, default=512)
     ap.add_argument("--device", type=str, default=None)
     args = ap.parse_args()
     rep = run_eval_v13(args.data, args.ckpt, out_path=args.out, max_new=args.max_new, device=args.device)

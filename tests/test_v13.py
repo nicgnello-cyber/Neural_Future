@@ -30,6 +30,10 @@ from neurosleep.v13.structural_parse_v13 import (
     analyze_math_doc_v13,
     analyze_python_deep_v13,
 )
+from neurosleep.v13.synergy_v13 import (
+    build_curated_synergy_pretrain_docs_v13,
+    sample_synergy_sft_v13,
+)
 from neurosleep.v13.tir_math_v13 import (
     _sample_tir_ce_equations_ineq_sft,
     _sample_tir_multistep_sft,
@@ -80,6 +84,10 @@ def test_python_sandbox_v13_security_and_exact_sympy_math() -> None:
         assert not ok, f"Sandbox failed to reject dangerous code: {bad}"
         res = run_python_sandbox_v13(bad)
         assert not res.ok
+
+    # 3. Unbounded `while` loops MUST be blocked statically by AST (zero zombie threads / GIL starvation)!
+    t_res = run_python_sandbox_v13("x_i = 0\nwhile True:\n    x_i += 1", timeout_s=0.15)
+    assert (not t_res.ok) and "forbidden_node:While" in t_res.error
 
     # 2. Exact mathematical accuracy (100.00% on every single v11 failure case!)
     assert run_python_sandbox_v13("774 * 978").output == "756972"
@@ -187,11 +195,13 @@ def test_tir_math_conceptual_proofs_sft_and_dpo_v13() -> None:
     # 3. Stratified SFT balance & Python-Tool Protected DPO (>= 50% `<PYTHON>`)
     sft = build_stratified_sft_v13(total_rows=400, seed=13)
     tir_frac = sum(r["source"] in ("tir_python", "deep_reasoning") for r in sft) / len(sft)
+    syn_frac = sum(r["source"] == "synergy" for r in sft) / len(sft)
     conc_frac = sum(r["source"] == "math_conceptual" for r in sft) / len(sft)
     py_frac = sum(r["source"].startswith("python_") for r in sft) / len(sft)
-    assert 0.24 <= tir_frac <= 0.32, f"TIR+Deep frac drifted: {tir_frac:.2f}"
-    assert 0.08 <= conc_frac <= 0.13, f"Conceptual math frac drifted: {conc_frac:.2f}"
-    assert 0.09 <= py_frac <= 0.16, f"Python coding frac drifted: {py_frac:.2f}"
+    assert 0.23 <= tir_frac <= 0.30, f"TIR+Deep frac drifted: {tir_frac:.2f}"
+    assert 0.06 <= syn_frac <= 0.11, f"Synergy frac drifted: {syn_frac:.2f}"
+    assert 0.07 <= conc_frac <= 0.12, f"Conceptual math frac drifted: {conc_frac:.2f}"
+    assert 0.08 <= py_frac <= 0.15, f"Python coding frac drifted: {py_frac:.2f}"
 
     dpo = build_dpo_pairs_v13(count=100, seed=13)
     assert sum("<PYTHON>" in p["chosen"] for p in dpo) / len(dpo) >= 0.48
@@ -251,7 +261,7 @@ def test_full_3_stage_v13_pipeline_muon_resume_and_offline_corpus(tmp_path) -> N
 
     # Stage 5: Permanent Eval Gate (`eval_v13.py`) + Active Self-Doubt & `think_more` smoke!
     ev = run_eval_v13(data_dir, out_dir / "llm_v13_dpo.pt", out_path=out_dir / "eval_v13.json", max_new=8, device="cpu")
-    assert (out_dir / "eval_v13.json").exists() and 0.0 <= ev["epistemic_auroc"] <= 1.0
+    assert (out_dir / "eval_v13.json").exists() and 0.0 <= ev["epistemic_auroc"] <= 1.0 and "self_doubt_pushback_acc" in ev
 
     ck = torch.load(out_dir / "llm_v13_dpo.pt", map_location="cpu", weights_only=False)
     model = NeuroSleepLLMv13(LLMConfigV13(**ck["cfg"])).eval()
@@ -402,3 +412,30 @@ def test_self_doubting_and_multiturn_math_python_v13() -> None:
         for pb, ob in zip(py_bs, obs_bs):
             sb = run_python_sandbox_v13(pb)
             assert sb.ok and sb.output == ob.strip()
+
+
+def test_synergy_cross_pillar_pack_v13() -> None:
+    """Verify ALL 7 cross-pillar synergistic tasks (live SymPy/Python verified!) & curated synergy pretrain docs."""
+    sdocs = build_curated_synergy_pretrain_docs_v13()
+    assert len(sdocs) >= 4 and any("3,6" in d for d in sdocs) and any("De Morgan" in d for d in sdocs)
+
+    rng = random.Random(2027)
+    seen_subs: set[str] = set()
+    for _ in range(90):
+        row = sample_synergy_sft_v13(rng)
+        seen_subs.add(row["subsource"])
+        assert row["source"] == "synergy" and "<THINK>" in row["response"]
+        m_py = re.search(r"<PYTHON>\s*(.*?)\s*</PYTHON>", row["response"], re.S)
+        m_obs = re.search(r"<OBS>\s*(.*?)\s*</OBS>", row["response"], re.S)
+        if m_py and m_obs:
+            sb = run_python_sandbox_v13(m_py.group(1))
+            assert sb.ok and sb.output == m_obs.group(1).strip(), f"Synergy sandbox mismatch ({row['subsource']}): {m_py.group(1)}"
+    assert seen_subs == {
+        "syn_unit_trap",
+        "syn_sci_sim",
+        "syn_data_rag",
+        "syn_bool_demorgan",
+        "syn_unit_tests",
+        "syn_hist_geo",
+        "syn_compare",
+    }, f"Missing synergy subfamilies: {seen_subs}"

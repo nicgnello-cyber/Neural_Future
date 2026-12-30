@@ -51,7 +51,7 @@ from neurosleep.v13.structural_parse_v13 import (
     analyze_math_doc_v13,
     analyze_python_deep_v13,
 )
-from neurosleep.v13.tokenizer_v13 import END_ID, TokenizerV13
+from neurosleep.v13.tokenizer_v13 import TokenizerV13
 
 
 # ---------------------------------------------------------------------------
@@ -340,10 +340,10 @@ def format_v13_pretrain_batch(
 
 def build_cloud_corpus_v13(
     out_dir: Path,
-    train_target_tokens: int = 11_500_000_000,
-    anneal_target_tokens: int = 1_800_000_000,
+    train_target_tokens: int = 12_500_000_000,
+    anneal_target_tokens: int = 2_000_000_000,
     val_target_tokens: int = 25_000_000,
-    sft_total_rows: int = 400_000,
+    sft_total_rows: int = 450_000,
     dpo_pairs_count: int = 12_000,
     parse_ratio: float = 0.05,
     anneal_parse_ratio: float = 0.10,
@@ -411,7 +411,9 @@ def build_cloud_corpus_v13(
                 return
             formatted, new_sft = format_v13_pretrain_batch(win, analyzer, parse_ratio=ratio, seed=seed + stats["docs_seen"])
             stats["parsed_docs"] += sum("<PARSE>" in d for d in formatted)
-            mined_parse_sft.extend(new_sft)
+            # Cap mined SFT in RAM (prevents unbounded memory growth over 14.5B tokens!)
+            if len(mined_parse_sft) < 60_000 and new_sft:
+                mined_parse_sft.extend(new_sft[: max(0, 60_000 - len(mined_parse_sft))])
             enc_docs = tok.encode_batch(formatted, add_bos=False, add_end=True)
             flat_ids: list[int] = []
             val_ids: list[int] = []
@@ -464,7 +466,7 @@ def build_cloud_corpus_v13(
     save_jsonl_v13(dpo_pairs, out_dir / "dpo_pairs_v13.jsonl")
 
     manifest = dict(
-        version="v13-TIR-13.3B-60IT-22PySymPy-18FineMath",
+        version="v13-TIR-14.5B-Chinchilla-Synergy-60IT-22PySymPy-18FineMath",
         vocab_size=tok.vocab_size,
         tokenizer_backend=tok.backend,
         parser_backend=analyzer.backend,
@@ -481,12 +483,12 @@ def build_cloud_corpus_v13(
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Build NeuroSleep v13-TIR 13.3B Corpus (60% IT / 22% Python+SymPy / 18% FineMath)")
+    ap = argparse.ArgumentParser(description="Build NeuroSleep v13-TIR 14.5B Chinchilla Corpus (60% IT / 22% Python+SymPy / 18% FineMath)")
     ap.add_argument("--out", type=Path, default=Path("data_v13"))
-    ap.add_argument("--train-tokens", type=int, default=11_500_000_000)
-    ap.add_argument("--anneal-tokens", type=int, default=1_800_000_000)
+    ap.add_argument("--train-tokens", type=int, default=12_500_000_000)
+    ap.add_argument("--anneal-tokens", type=int, default=2_000_000_000)
     ap.add_argument("--val-tokens", type=int, default=25_000_000)
-    ap.add_argument("--sft-rows", type=int, default=400_000)
+    ap.add_argument("--sft-rows", type=int, default=450_000)
     ap.add_argument("--dpo-pairs", type=int, default=12_000)
     ap.add_argument("--parse-ratio", type=float, default=0.05)
     ap.add_argument("--anneal-parse-ratio", type=float, default=0.10)

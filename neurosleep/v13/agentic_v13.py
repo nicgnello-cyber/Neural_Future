@@ -26,6 +26,7 @@ from neurosleep.v13.tokenizer_v13 import (
 )
 
 _PY_SPAN_RE = re.compile(r"<PYTHON>\s*(.*?)\s*</PYTHON>", re.S)
+_OBS_SPAN_RE = re.compile(r"<OBS>\s*(.*?)\s*</OBS>", re.S)
 _THINK_SPAN_RE = re.compile(r"<THINK>\s*(.*?)\s*</THINK>", re.S)
 _NON_CALC_INTENT_RE = re.compile(
     r"\b(?:dimmi un numero|scegli un numero|numero a caso|numero qualsiasi|non risolvere|non calcolare)\b",
@@ -90,6 +91,7 @@ class AgenticSolverV13:
         enable_self_doubt_recheck: bool = False,
         think_more: bool = False,
         _in_recheck: bool = False,
+        _budget_forcing: bool = False,
     ) -> SolveResultV13:
         clean_user = user_text.strip()
         if not clean_user:
@@ -128,7 +130,7 @@ class AgenticSolverV13:
         did_budget_nudge = False
 
         for turn in range(max_tool_calls + 1):
-            stop_set = (END_ID, END_PYTHON_ID, END_THINK_ID) if (think_more and not did_budget_nudge and turn == 0) else (END_ID, END_PYTHON_ID)
+            stop_set = (END_ID, END_PYTHON_ID, END_THINK_ID) if (_budget_forcing and not did_budget_nudge and turn == 0) else (END_ID, END_PYTHON_ID)
             gen = self.model.generate(
                 cur_ids,
                 max_new=max_new_per_turn,
@@ -144,7 +146,7 @@ class AgenticSolverV13:
             decoded_full = self.tok.decode(tok_ids, skip_special=False).strip()
 
             # Optional Budget Forcing (ONLY when user explicitly turns on `think_more=True` and `</THINK>` closed too fast!)
-            if think_more and (not did_budget_nudge) and tok_ids and tok_ids[-1] == END_THINK_ID:
+            if _budget_forcing and (not did_budget_nudge) and tok_ids and tok_ids[-1] == END_THINK_ID:
                 did_budget_nudge = True
                 if len(decoded_full) < 40:
                     nudge = " Aspetta, ricontrollo C.E., segni, casi limite e verifico il risultato: "
@@ -208,6 +210,7 @@ class AgenticSolverV13:
 
         all_raw = " ".join(raw_parts)
         thought_txt, stripped_all = strip_think_spans_v13(all_raw)
+        stripped_all = _OBS_SPAN_RE.sub(" ", _PY_SPAN_RE.sub(" ", stripped_all))
         final_txt = self.tok.decode(self.tok.encode(stripped_all, add_bos=False, add_end=False), skip_special=True).strip()
         return SolveResultV13(final_txt, all_raw, last_ep, abstained, tool_traces, thought=thought_txt)
 
@@ -223,10 +226,10 @@ class AgenticSolverV13:
         self_doubt_threshold: float = 0.58,
         best_of: int = 3,
     ) -> SolveResultV13:
-        """Optional Test-Time Compute (`Pensa di più`): Best-of-3 trajectories + verified `<PYTHON>` & majority voting!"""
+        """Optional Test-Time Compute (`Pensa di più`): Budget Forcing + Best-of-3 verified `<PYTHON>` & majority voting!"""
         temps = [0.0] + [0.55] * max(0, best_of - 1)
         cands: list[SolveResultV13] = []
-        for t in temps:
+        for idx, t in enumerate(temps):
             cands.append(
                 self.solve(
                     clean_user,
@@ -240,6 +243,7 @@ class AgenticSolverV13:
                     enable_self_doubt_recheck=False,
                     think_more=False,
                     _in_recheck=True,
+                    _budget_forcing=(idx == 0),
                 )
             )
 

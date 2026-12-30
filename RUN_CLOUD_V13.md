@@ -15,13 +15,13 @@ cd Neural_Future
 PIP_BREAK_SYSTEM_PACKAGES=1 pip install -q tokenizers==0.21.4 datasets numpy spacy sympy
 python3 -m spacy download it_core_news_lg
 
-# Costruisce corpus 11,5B train (5% <PARSE>) + 1,8B High-IQ Anneal (10% <PARSE>) + 400k SFT TIR + 12k DPO!
-# Mix ottimizzato v13-TIR: 60% Italiano pulito (FineWeb2-HQ + Wiki cappata) / 22% Python+SymPy / 18% FineMath-4plus!
+# Costruisce corpus Chinchilla-esatto 12,5B train (5% <PARSE>) + 2,0B High-IQ Anneal (10% <PARSE>) = 14,5B + 450k SFT TIR/Synergy + 12k DPO!
+# Mix ottimizzato v13-TIR: 60% Italiano pulito (FineWeb2-HQ + Wiki cappata) / 22% Python+SymPy / 18% FineMath+InfiWebMath!
 python3 -u -m neurosleep.v13.cloud_corpus_v13 \
   --out /workspace/data_v13 \
-  --train-tokens 11500000000 \
-  --anneal-tokens 1800000000 \
-  --sft-rows 400000 \
+  --train-tokens 12500000000 \
+  --anneal-tokens 2000000000 \
+  --sft-rows 450000 \
   --dpo-pairs 12000 \
   --parse-ratio 0.05 \
   --anneal-parse-ratio 0.10
@@ -42,11 +42,11 @@ export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export TOKENIZERS_PARALLELISM=true
 
 # 1. Pretrain Causal LLM (~732,9M, seq-len 2048, 262.144 tok/step, Muon+AdamW, --compile + --fast-causal FlashAttention-2!)
-#    --steps 50000 = 13,11B token (epoca piena 9 pilastri!) | --steps 27000 = ~7,1B token (budget ~$35-50 con --compile!)
+#    --steps 55000 = 14,42B token (epoca piena 20x Chinchilla!) | --steps 27000 = ~7,1B token (budget ~$35-50 con --compile!)
 python3 -u -m neurosleep.v13.train_v13 \
   --stage pretrain --preset frontier720m --optimizer muon --eval-every 500 --fast-causal --compile \
   --data /workspace/data_v13 --out /workspace/runs/v13 \
-  --steps 50000 --seq-len 2048 --micro-batch 16 --grad-accum 8 --lr 3.0e-4 --no-checkpoint
+  --steps 55000 --seq-len 2048 --micro-batch 16 --grad-accum 8 --lr 3.0e-4 --no-checkpoint
 
 # 2. Stratified SFT (400k: TIR + C.E. + Self-Doubt + Multi-Turn Math/Python + Prove + Logica + RAG + val_loss + sft_best.pt!)
 python3 -u -m neurosleep.v13.train_v13 \

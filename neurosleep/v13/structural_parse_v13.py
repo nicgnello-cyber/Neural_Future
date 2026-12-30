@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import ast
 import re
-from typing import Any
 
 from neurosleep.v12.python_code_v12 import analyze_python_ast_v12, strip_license_header_v12
 
