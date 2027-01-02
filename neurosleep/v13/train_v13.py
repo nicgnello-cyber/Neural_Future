@@ -28,6 +28,7 @@ from neurosleep.v12.train_v12 import HybridMuonAdamWV12, _build_adamw, _enable_f
 from neurosleep.v13.agentic_v13 import AgenticSolverV13
 from neurosleep.v13.llm_v13 import LLM_PRESETS_V13, LLMConfigV13, NeuroSleepLLMv13
 from neurosleep.v13.python_sandbox_v13 import run_python_sandbox_v13
+from neurosleep.v13.stats_corpus_v13 import calibrate_epistemic_conformal_v13
 from neurosleep.v13.tir_math_v13 import build_dpo_pairs_v13
 from neurosleep.v13.tokenizer_v13 import BOS_ID, END_ID, END_OBS_ID, OBS_ID, PAD_ID, TokenizerV13
 
@@ -50,6 +51,43 @@ def _pad_2d(seqs: list[list[int]], pad_val: int, dev: torch.device) -> torch.Ten
 
 def _unwrap_model(m: torch.nn.Module) -> torch.nn.Module:
     return getattr(m, "_orig_mod", m)
+
+
+class ModelEMAV13:
+    """CPU-offloaded Exponential Moving Average (EMA) of model weights — ZERO extra GPU VRAM!
+
+    Reduces stochastic gradient estimator variance during Anneal & SFT and yields lower `val_ppl` for free.
+    """
+
+    def __init__(self, model: torch.nn.Module, decay: float = 0.995):
+        self.decay = decay
+        self.n_updates = 0
+        self.shadow: dict[str, torch.Tensor] = {}
+
+    @torch.no_grad()
+    def update(self, model: torch.nn.Module) -> None:
+        raw = _unwrap_model(model)
+        self.n_updates += 1
+        # Bias-corrected effective decay during early warmup steps
+        eff_decay = min(self.decay, (1.0 + self.n_updates) / (10.0 + self.n_updates))
+        for k, v in raw.state_dict().items():
+            if not v.is_floating_point():
+                self.shadow[k] = v.detach().cpu().clone()
+            elif k not in self.shadow:
+                self.shadow[k] = v.detach().float().cpu().clone()
+            else:
+                self.shadow[k].mul_(eff_decay).add_(v.detach().float().cpu(), alpha=(1.0 - eff_decay))
+
+    @torch.no_grad()
+    def state_dict_like(self, model: torch.nn.Module) -> dict[str, torch.Tensor]:
+        raw = _unwrap_model(model)
+        out: dict[str, torch.Tensor] = {}
+        for k, v in raw.state_dict().items():
+            if k in self.shadow:
+                out[k] = self.shadow[k].to(dtype=v.dtype)
+            else:
+                out[k] = v.detach().cpu().clone()
+        return out
 
 
 def _maybe_compile(model: torch.nn.Module, enable_compile: bool, use_cuda: bool) -> torch.nn.Module:
@@ -77,6 +115,8 @@ def train_pretrain_v13(
     preset: str = "frontier720m",
     optimizer_name: str = "muon",
     eval_every: int = 500,
+    selective_ratio: float = 1.0,
+    ema_decay: float = 0.995,
     fast_causal: bool = False,
     compile_model: bool = False,
     use_checkpoint: bool = False,
@@ -153,6 +193,9 @@ def train_pretrain_v13(
 
     t0 = time.perf_counter()
     decay_start = int(steps * 0.80)
+    ema_start = max(1, int(steps * 0.75))
+    ema_every = max(1, min(10, steps // 20)) if steps >= 20 else 1
+    ema = ModelEMAV13(raw_model, decay=ema_decay) if ema_decay > 0.0 else None
     log_every = max(1, min(100, steps))
     ckpt_every = max(1, min(500, steps))
     val_cadence = max(1, min(eval_every, steps))
@@ -168,12 +211,14 @@ def train_pretrain_v13(
         for _ in range(grad_accum):
             xb = _sample_batch(src_mm)
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_cuda):
-                loss, m = model.forward_pretrain(xb, fast_causal=fast_causal)
+                loss, m = model.forward_pretrain(xb, fast_causal=fast_causal, selective_ratio=selective_ratio)
                 (loss / grad_accum).backward()
             lm_acc += m["lm"] / grad_accum
             mtp_acc += m.get("mtp", 0.0) / grad_accum
         torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
         opt.step()
+        if ema is not None and step >= ema_start and (step % ema_every == 0 or step == steps):
+            ema.update(raw_model)
 
         val_ppl: float | None = None
         if step % val_cadence == 0 or step == steps:
@@ -219,12 +264,34 @@ def train_pretrain_v13(
                 out_dir / "llm_v13_pretrain.pt",
             )
 
+    ema_val_ppl: float | None = None
+    ema_won = False
+    if ema is not None and ema.n_updates > 0 and val_mm is not None:
+        raw_backup = {k: v.detach().cpu().clone() for k, v in raw_model.state_dict().items()}
+        ema_sd = ema.state_dict_like(raw_model)
+        raw_model.load_state_dict(ema_sd, strict=True)
+        ema_val_ppl = _eval_val()
+        if ema_val_ppl is not None and ema_val_ppl < best_val_ppl:
+            best_val_ppl = ema_val_ppl
+            ema_won = True
+            torch.save(
+                dict(stage="pretrain_v13", cfg=cfg.to_dict(), model=ema_sd, step=steps, best_val_ppl=round(best_val_ppl, 3), ema=True),
+                out_dir / "llm_v13_pretrain_best.pt",
+            )
+            print(f"  [Pretrain v13 EMA] NEW BEST val_ppl={ema_val_ppl:.2f} -> saved to llm_v13_pretrain_best.pt!", flush=True)
+        else:
+            raw_model.load_state_dict(raw_backup, strict=True)
+
     ps = raw_model.param_summary()
     rep = dict(
         stage="pretrain_v13",
         preset=preset,
         optimizer=optimizer_name,
         fast_causal=fast_causal,
+        selective_ratio=selective_ratio,
+        ema_decay=ema_decay,
+        ema_val_ppl=(round(ema_val_ppl, 3) if ema_val_ppl is not None else None),
+        ema_won=ema_won,
         use_mtp=cfg.use_mtp,
         muon_params=opt.muon_param_count,
         adamw_params=opt.adamw_param_count,
@@ -331,6 +398,8 @@ def train_sft_v13(
 
     t0 = time.perf_counter()
     val_cadence = max(1, min(eval_every, steps))
+    ema_sft = ModelEMAV13(raw_model, decay=0.99)
+    ema_every = max(1, min(10, steps // 20)) if steps >= 20 else 1
     model.train()
 
     for step in range(start_step, steps + 1):
@@ -351,6 +420,8 @@ def train_sft_v13(
 
         torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
         opt.step()
+        if step % ema_every == 0 or step == steps:
+            ema_sft.update(raw_model)
 
         sft_val: float | None = None
         if step % val_cadence == 0 or step == steps:
@@ -384,12 +455,63 @@ def train_sft_v13(
                 out_dir / "llm_v13_sft.pt",
             )
 
+    # Compare SFT EMA vs raw on validation split (save EMA if strictly better!)
+    ema_sft_val: float | None = None
+    ema_sft_won = False
+    if ema_sft.n_updates > 0 and val_rows:
+        raw_backup = {k: v.detach().cpu().clone() for k, v in raw_model.state_dict().items()}
+        ema_sd = ema_sft.state_dict_like(raw_model)
+        raw_model.load_state_dict(ema_sd, strict=True)
+        ema_sft_val = _eval_sft_val()
+        if ema_sft_val is not None and ema_sft_val < best_val_lm:
+            best_val_lm = ema_sft_val
+            ema_sft_won = True
+        else:
+            raw_model.load_state_dict(raw_backup, strict=True)
+
+    # Post-hoc Temperature Scaling + Split Conformal Calibration on held-out SFT validation split!
+    calibration: dict[str, Any] | None = None
+    if val_rows:
+        raw_model.eval()
+        cal_logits: list[float] = []
+        cal_labels: list[int] = []
+        cal_sample = val_rows[: min(len(val_rows), 256)]
+        with torch.no_grad():
+            for i in range(0, len(cal_sample), micro_batch):
+                vb = cal_sample[i : i + micro_batch]
+                ft, _mt, pt, _et = _collate(vb)
+                with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_cuda):
+                    h, _ = raw_model.forward_hidden(input_ids=ft[:, :-1])
+                    p_h = h[torch.arange(ft.size(0), device=dev), pt.clamp(max=h.size(1) - 1)]
+                    lg = raw_model._epistemic_logit(p_h).cpu().tolist()
+                cal_logits.extend(float(x) for x in lg)
+                cal_labels.extend(1 if r.get("answerable", True) else 0 for r in vb)
+        calibration = calibrate_epistemic_conformal_v13(cal_logits, cal_labels, alpha=0.05)
+        print(
+            f"  [SFT v13 Calibration] temp={calibration['ep_temp']} bias={calibration['ep_bias']} "
+            f"conformal_thr={calibration['conformal_threshold']} ECE: {calibration.get('ece_before')} -> {calibration.get('ece_after')}",
+            flush=True,
+        )
+        # Attach calibration cleanly to saved SFT checkpoints
+        for p_ck in (out_dir / "llm_v13_sft.pt", out_dir / "llm_v13_sft_best.pt"):
+            if p_ck.exists():
+                d_ck = torch.load(p_ck, map_location="cpu", weights_only=False)
+                if ema_sft_won and p_ck.name == "llm_v13_sft_best.pt":
+                    d_ck["model"] = ema_sft.state_dict_like(raw_model)
+                    d_ck["best_val_lm"] = round(best_val_lm, 4)
+                    d_ck["ema"] = True
+                d_ck["calibration"] = calibration
+                torch.save(d_ck, p_ck)
+
     rep = dict(
         stage="sft_v13",
         steps=steps,
         resumed_from=(start_step - 1 if start_step > 1 else 0),
         n_latent=n_latent,
         best_val_lm=(round(best_val_lm, 4) if best_val_lm < float("inf") else None),
+        ema_val_lm=(round(ema_sft_val, 4) if ema_sft_val is not None else None),
+        ema_won=ema_sft_won,
+        calibration=calibration,
         curve=curve,
     )
     (out_dir / "sft_v13_report.json").write_text(json.dumps(rep, indent=2), encoding="utf-8")
@@ -702,7 +824,17 @@ def train_grpo_v13(
             curve.append(rec)
             print(f"  [GRPO v13] step {step}/{steps} reward={mean_r:.3f} std={std_r:.3f} loss={loss_val:.4f}", flush=True)
 
-    torch.save(dict(stage="grpo_v13", cfg=cfg.to_dict(), model=model.state_dict(), step=steps, n_latent=ck.get("n_latent", 0)), out_dir / "llm_v13_grpo.pt")
+    torch.save(
+        dict(
+            stage="grpo_v13",
+            cfg=cfg.to_dict(),
+            model=model.state_dict(),
+            step=steps,
+            n_latent=ck.get("n_latent", 0),
+            calibration=ck.get("calibration"),
+        ),
+        out_dir / "llm_v13_grpo.pt",
+    )
     rep = dict(stage="grpo_v13", steps=steps, group_size=group_size, curve=curve)
     (out_dir / "grpo_v13_report.json").write_text(json.dumps(rep, indent=2), encoding="utf-8")
     return rep
@@ -801,7 +933,17 @@ def train_dpo_v13(
         if step % max(1, min(50, steps)) == 0 or step == steps:
             curve.append(dict(step=step, dpo_loss=round(loss_acc, 4), pref_acc=round(acc_acc, 3), sec=round(time.perf_counter() - t0, 1)))
 
-    torch.save(dict(stage="dpo_v13", cfg=cfg.to_dict(), model=model.state_dict(), step=steps, n_latent=ck.get("n_latent", 0)), out_dir / "llm_v13_dpo.pt")
+    torch.save(
+        dict(
+            stage="dpo_v13",
+            cfg=cfg.to_dict(),
+            model=model.state_dict(),
+            step=steps,
+            n_latent=ck.get("n_latent", 0),
+            calibration=ck.get("calibration"),
+        ),
+        out_dir / "llm_v13_dpo.pt",
+    )
     rep = dict(stage="dpo_v13", steps=steps, curve=curve)
     (out_dir / "dpo_v13_report.json").write_text(json.dumps(rep, indent=2), encoding="utf-8")
     return rep
@@ -821,6 +963,8 @@ def main() -> None:
     ap.add_argument("--lr", type=float, default=3.0e-4)
     ap.add_argument("--optimizer", choices=("muon", "adamw"), default="muon")
     ap.add_argument("--eval-every", type=int, default=500)
+    ap.add_argument("--selective-ratio", type=float, default=0.75, help="Goldilocks/RHO-1 selective token ratio in pretrain (1.0 = uniform)")
+    ap.add_argument("--ema-decay", type=float, default=0.995, help="CPU-offloaded Weight EMA decay during Anneal/SFT (0.0 disables)")
     ap.add_argument("--n-latent", type=int, default=0)
     ap.add_argument("--group-size", type=int, default=4)
     ap.add_argument("--grpo-max-new", type=int, default=512)
@@ -831,7 +975,7 @@ def main() -> None:
     args = ap.parse_args()
 
     if args.stage == "pretrain":
-        train_pretrain_v13(args.data, args.out, steps=args.steps, seq_len=args.seq_len, micro_batch=args.micro_batch, grad_accum=args.grad_accum, lr=args.lr, preset=args.preset, optimizer_name=args.optimizer, eval_every=args.eval_every, fast_causal=args.fast_causal, compile_model=args.compile, use_checkpoint=not args.no_checkpoint, resume=args.resume, device=args.device)
+        train_pretrain_v13(args.data, args.out, steps=args.steps, seq_len=args.seq_len, micro_batch=args.micro_batch, grad_accum=args.grad_accum, lr=args.lr, preset=args.preset, optimizer_name=args.optimizer, eval_every=args.eval_every, selective_ratio=args.selective_ratio, ema_decay=args.ema_decay, fast_causal=args.fast_causal, compile_model=args.compile, use_checkpoint=not args.no_checkpoint, resume=args.resume, device=args.device)
     elif args.stage == "sft":
         train_sft_v13(args.data, args.resume or (args.out / "llm_v13_pretrain.pt"), args.out, steps=args.steps, micro_batch=args.micro_batch, grad_accum=args.grad_accum, lr=args.lr, n_latent=args.n_latent, eval_every=args.eval_every, compile_model=args.compile, use_checkpoint=not args.no_checkpoint, device=args.device)
     elif args.stage == "grpo":

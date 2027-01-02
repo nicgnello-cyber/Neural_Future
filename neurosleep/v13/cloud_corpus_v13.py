@@ -46,6 +46,11 @@ from neurosleep.v13.corpus_v13 import (
     build_stratified_sft_v13,
     save_jsonl_v13,
 )
+from neurosleep.v13.stats_corpus_v13 import (
+    DSIRImportanceResamplerV13,
+    GoldilocksEntropyFilterV13,
+    MinHashDeduplicatorV13,
+)
 from neurosleep.v13.structural_parse_v13 import (
     analyze_knowledge_doc_v13,
     analyze_math_doc_v13,
@@ -473,20 +478,32 @@ def build_cloud_corpus_v13(
     anneal_parse_ratio: float = 0.10,
     vocab_size: int = 32768,
     batch_docs: int = 8_000,
+    enable_stats_filter: bool | None = None,
     offline_smoke: bool = False,
     seed: int = 13,
 ) -> dict[str, Any]:
-    """CPU-Pod corpus builder writing clean `<END>`-isolated binary shards + Rich Italian & TIR SFT + DPO."""
+    """CPU-Pod corpus builder writing clean `<END>`-isolated binary shards + Statistical Filters (Entropy/MinHash/DSIR) + Rich Italian & TIR SFT + DPO."""
     t0 = time.perf_counter()
     out_dir.mkdir(parents=True, exist_ok=True)
     analyzer = ItalianLinguisticAnalyzerV12(prefer_spacy=(not offline_smoke))
-    print(f"[Corpus v13-Max] Starting build -> {out_dir} | parser={analyzer.backend} | parse={parse_ratio:.0%}/{anneal_parse_ratio:.0%}", flush=True)
+    use_stats = (not offline_smoke) if enable_stats_filter is None else bool(enable_stats_filter)
+    print(
+        f"[Corpus v13-Max] Starting build -> {out_dir} | parser={analyzer.backend} "
+        f"| stats_filter={use_stats} | parse={parse_ratio:.0%}/{anneal_parse_ratio:.0%}",
+        flush=True,
+    )
+
+    curated_gold = build_curated_pretrain_docs_v13(include_paired_parse_ratio=0.0, seed=seed)
+    n_curated_gold = len(curated_gold)
+    entropy_filter = GoldilocksEntropyFilterV13()
+    minhash_dedup = MinHashDeduplicatorV13(seed=seed)
+    dsir_resampler = DSIRImportanceResamplerV13(gold_docs=curated_gold, seed=seed)
 
     human_rows = [] if offline_smoke else _stream_rich_italian_sft_hf(max_rows=180_000)
 
     if offline_smoke:
         raw_stream: list[tuple[str, str, bool]] = []
-        for doc in build_curated_pretrain_docs_v13(include_paired_parse_ratio=0.0, seed=seed) * 10:
+        for doc in curated_gold * 10:
             m = re.match(r"^\[([A-Za-z]+)\]\s*(.*)$", doc, re.S)
             dom, body = (m.group(1), m.group(2)) if m else ("Matematica", doc)
             raw_stream.append((dom, body, True))
@@ -556,7 +573,20 @@ def build_cloud_corpus_v13(
                 stats[key] += len(flat_ids)
             win.clear()
 
+        raw_seen = 0
         for dom, txt, is_hq in _all_items():
+            raw_seen += 1
+            # Apply Goldilocks Entropy + MinHash LSH Dedup + DSIR Importance Resampling on web/external streams (always keep curated gold!)
+            if use_stats and raw_seen > n_curated_gold:
+                is_code = (dom == "Codice")
+                if not entropy_filter.allow(txt, is_code=is_code):
+                    continue
+                if not minhash_dedup.allow(txt):
+                    continue
+                if dom not in ("Codice", "Matematica"):
+                    if not dsir_resampler.allow(txt):
+                        continue
+
             stats["docs_seen"] += 1
             domain_counts[dom] = domain_counts.get(dom, 0) + 1
             if stats["train_tokens"] < train_target_tokens:
@@ -570,8 +600,11 @@ def build_cloud_corpus_v13(
             if stats["docs_seen"] % 50_000 == 0:
                 dt = max(1.0, time.perf_counter() - t0)
                 print(
-                    f"  [Corpus v13-TIR] docs={stats['docs_seen']:,} | train={stats['train_tokens']/1e9:.2f}B/{train_target_tokens/1e9:.2f}B "
-                    f"| anneal={stats['anneal_tokens']/1e9:.2f}B/{anneal_target_tokens/1e9:.2f}B | {stats['train_tokens']/dt:,.0f} tok/s",
+                    f"  [Corpus v13-Max] kept={stats['docs_seen']:,} (raw={raw_seen:,}) | "
+                    f"train={stats['train_tokens']/1e9:.2f}B/{train_target_tokens/1e9:.2f}B "
+                    f"| anneal={stats['anneal_tokens']/1e9:.2f}B/{anneal_target_tokens/1e9:.2f}B "
+                    f"| ent_drop={entropy_filter.stats()['drop_rate']:.1%} dup={minhash_dedup.stats()['dup_rate']:.1%} "
+                    f"dsir_drop={dsir_resampler.stats()['drop_rate']:.1%} | {stats['train_tokens']/dt:,.0f} tok/s",
                     flush=True,
                 )
             if stats["train_tokens"] >= train_target_tokens and stats["anneal_tokens"] >= anneal_target_tokens:
@@ -590,11 +623,17 @@ def build_cloud_corpus_v13(
     save_jsonl_v13(dpo_pairs, out_dir / "dpo_pairs_v13.jsonl")
 
     manifest = dict(
-        version="v13-Max-20.5B-MoE-50IT-12Cosmo-22PySymPy-16FineMath",
+        version="v13-Max-20.5B-MoE-StatsCurated-50IT-12Cosmo-22PySymPy-16FineMath",
         vocab_size=tok.vocab_size,
         tokenizer_backend=tok.backend,
         parser_backend=analyzer.backend,
         stats=stats,
+        statistical_filters=dict(
+            enabled=use_stats,
+            entropy=entropy_filter.stats(),
+            minhash_lsh=minhash_dedup.stats(),
+            dsir=dsir_resampler.stats(),
+        ),
         domain_counts=domain_counts,
         sft_train_count=len(sft_train),
         sft_test_count=len(sft_test),
@@ -616,6 +655,7 @@ def main() -> None:
     ap.add_argument("--dpo-pairs", type=int, default=12_000)
     ap.add_argument("--parse-ratio", type=float, default=0.05)
     ap.add_argument("--anneal-parse-ratio", type=float, default=0.10)
+    ap.add_argument("--no-stats-filter", action="store_true", help="Disable Entropy/MinHash/DSIR statistical filtering")
     ap.add_argument("--offline-smoke", action="store_true")
     args = ap.parse_args()
     build_cloud_corpus_v13(
@@ -627,6 +667,7 @@ def main() -> None:
         dpo_pairs_count=args.dpo_pairs,
         parse_ratio=args.parse_ratio,
         anneal_parse_ratio=args.anneal_parse_ratio,
+        enable_stats_filter=(False if args.no_stats_filter else None),
         offline_smoke=args.offline_smoke,
     )
 

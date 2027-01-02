@@ -4,7 +4,10 @@
 > - **Fine-Grained MoE (`max1700m_moe`, DeepSeek-V3 / Qwen3-MoE style):** `1` Shared Expert + `8` Routed Experts (`Top-2`) con **Aux-Loss-Free Dynamic Bias Balancing** -> **`~1,65B` parametri di memoria/conoscenza** al costo computazionale di un modello denso da **`~632M`**!
 > - **Multi-Token Prediction (`MTP-2`) + Value Residual (`ResFormer`):** testa `t+2` attiva SOLO in pretraining (`0` VRAM in inferenza!) + residui dei `Value` dallo strato 0 per perplessità più bassa e fedeltà al prompt.
 > - **Pure-PyTorch Weight-Only `INT8` automatico:** in locale su **RTX 3050 4 GB** il modello completo da `~1,65B` gira comodamente sotto i **`~2,0 GB` di VRAM** (con zero librerie esterne!).
-> - **Corpus `20,5B` token + `500k` SFT ricchissimo:** `50%` Italiano pulito (`FineWeb2-HQ` + Wiki cappata) + `12%` **`Cosmopedia-v2`** (manuali STEM/scienza/ragionamento) + `22%` Python+SymPy + `16%` FineMath+InfiWebMath, più **`OASST1/2 IT`, `Aya IT`, `openai/MMMLU (IT_IT)`, `alpaca-gpt4-italian`, `evol-instruct-italian`, `alpaca-cleaned-italian`**!
+> - **Corpus `20,5B` token + `500k` SFT ricchissimo + Motore Statistico di Qualità:**
+>   - `50%` Italiano pulito (`FineWeb2-HQ` + Wiki cappata) + `12%` **`Cosmopedia-v2`** + `22%` Python+SymPy + `16%` FineMath+InfiWebMath, filtrati in streaming da **Goldilocks Shannon Entropy**, **MinHash LSH** (elimina quasi-duplicati web) e **DSIR Importance Resampling** (`log p_gold / p_bg`).
+>   - SFT con **`OASST1/2 IT`, `Aya IT`, `openai/MMMLU (IT_IT)`, `alpaca-gpt4-italian`, `evol-instruct-italian`, `alpaca-cleaned-italian`** + TIR, C.E., Self-Doubt e Synergy!
+> - **Statistica dentro Training & Inferenza:** **Selective Token Weighting** (`--selective-ratio 0.75`, stile RHO-1/Goldilocks), **CPU-offloaded Weight EMA** (`--ema-decay 0.995`, zero VRAM extra!), **Split Conformal Epistemic Calibration** (garanzia statistica su `<ABSTAIN>`) e **Bayesian Self-Consistency** in `Pensa di più`!
 > - **Full-Suite GRPO RL (18 famiglie verificabili):** include **esecuzione live di unit test `assert` Python nella sandbox** oltre a matematica, C.E., conversioni di unità (`km/h -> m/s`), puzzle logici e trappole!
 
 ---
@@ -44,10 +47,11 @@ PIP_BREAK_SYSTEM_PACKAGES=1 pip install -q tokenizers==0.21.4 sympy
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export TOKENIZERS_PARALLELISM=true
 
-# 1. Pretrain Causal MoE LLM (~1.65B totali / ~632M attivi, MTP-2, Value Residual, Muon+AdamW, --fast-causal --compile!)
+# 1. Pretrain Causal MoE LLM (~1.63B totali / ~634M attivi, MTP-2, Value Residual, Selective Token Loss 0.75, Weight EMA, Muon+AdamW, --fast-causal --compile!)
 #    --steps 78000 = 20,4B token (full) | --steps 40000 = 10,5B token (budget)
 python3 -u -m neurosleep.v13.train_v13 \
-  --stage pretrain --preset max1700m_moe --optimizer muon --eval-every 500 --fast-causal --compile \
+  --stage pretrain --preset max1700m_moe --optimizer muon --eval-every 500 \
+  --selective-ratio 0.75 --ema-decay 0.995 --fast-causal --compile \
   --data /workspace/data_v13 --out /workspace/runs/v13 \
   --steps 78000 --seq-len 2048 --micro-batch 16 --grad-accum 8 --lr 3.0e-4 --no-checkpoint
 

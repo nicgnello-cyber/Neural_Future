@@ -50,8 +50,9 @@ def load_solver_v13(
         else f"{ps['inference_total']/1e6:.0f}M Dense"
     )
     prec_tag = "INT8" if quantized else ("BF16" if dev.type == "cuda" else "FP32")
-    label = f"NeuroSleep v13-Max [{arch_tag} | {prec_tag}]"
-    return AgenticSolverV13(model, tok, device=dev, n_latent=int(ck.get("n_latent", 0))), label
+    cal_tag = " | Conformal" if ck.get("calibration") else ""
+    label = f"NeuroSleep v13-Max [{arch_tag} | {prec_tag}{cal_tag}]"
+    return AgenticSolverV13(model, tok, device=dev, n_latent=int(ck.get("n_latent", 0)), calibration=ck.get("calibration")), label
 
 
 def run_cli(solver: AgenticSolverV13) -> None:

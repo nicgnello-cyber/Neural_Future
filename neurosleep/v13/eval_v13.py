@@ -114,7 +114,8 @@ def run_eval_v13(
     if use_int8:
         quantize_model_int8_v13(model)
     model = model.to(device=dev, dtype=dtype).eval()
-    solver = AgenticSolverV13(model, tok, device=dev, n_latent=int(ck.get("n_latent", 0)))
+    calibration = ck.get("calibration")
+    solver = AgenticSolverV13(model, tok, device=dev, n_latent=int(ck.get("n_latent", 0)), calibration=calibration)
 
     tir_hits = 0
     tir_details = []
@@ -169,6 +170,7 @@ def run_eval_v13(
     report = {
         "ckpt": str(ckpt_path),
         "int8": use_int8,
+        "calibration": calibration,
         "tir_acc": round(tir_hits / len(_TIR_BENCH), 4),
         "python_code_pass_rate": round(py_code_hits / len(_PY_CODE_BENCH), 4),
         "logic_noncalc_acc": round(logic_hits / len(_LOGIC_NONCALC_BENCH), 4),

@@ -31,6 +31,13 @@ from neurosleep.v13.math_logic_pack_v13 import (
     sample_self_doubt_sft_v13,
 )
 from neurosleep.v13.python_sandbox_v13 import run_python_sandbox_v13, validate_sandbox_ast_v13
+from neurosleep.v13.stats_corpus_v13 import (
+    DSIRImportanceResamplerV13,
+    GoldilocksEntropyFilterV13,
+    MinHashDeduplicatorV13,
+    apply_epistemic_calibration_v13,
+    calibrate_epistemic_conformal_v13,
+)
 from neurosleep.v13.structural_parse_v13 import (
     analyze_knowledge_doc_v13,
     analyze_math_doc_v13,
@@ -58,6 +65,7 @@ from neurosleep.v13.tokenizer_v13 import (
     TokenizerV13,
 )
 from neurosleep.v13.train_v13 import (
+    ModelEMAV13,
     _sample_grpo_verifiable_task_v13,
     _score_grpo_rollout_v13,
     train_dpo_v13,
@@ -244,12 +252,14 @@ def test_full_3_stage_v13_pipeline_muon_resume_and_offline_corpus(tmp_path) -> N
     tok = TokenizerV13.load(data_dir / "tokenizer_v13.json")
     tiny_cfg = LLMConfigV13(vocab_size=tok.vocab_size, width=64, n_layers=2, n_heads=4, n_kv_heads=2, ffn_dim=128, max_seq_len=256)
 
-    # Stage 1: Muon Pretrain with fast_causal (steps 1..2 -> resume -> steps 3..4 + val_ppl + best.pt!)
+    # Stage 1: Muon Pretrain with fast_causal + Selective Token Weighting + Weight EMA (steps 1..2 -> resume -> steps 3..4 + val_ppl + best.pt!)
     r1 = train_pretrain_v13(
         data_dir, out_dir, steps=2, seq_len=32, micro_batch=2, grad_accum=1,
-        lr=3e-4, optimizer_name="muon", eval_every=2, fast_causal=True, cfg_override=tiny_cfg, device="cpu",
+        lr=3e-4, optimizer_name="muon", eval_every=2, selective_ratio=0.75, ema_decay=0.95,
+        fast_causal=True, cfg_override=tiny_cfg, device="cpu",
     )
     assert r1["optimizer"] == "muon" and r1["fast_causal"] is True and r1["muon_params"] > 0 and r1["best_val_ppl"] is not None
+    assert r1["ema_val_ppl"] is not None and r1["selective_ratio"] == 0.75
     assert (out_dir / "llm_v13_pretrain_best.pt").exists()
     r2 = train_pretrain_v13(
         data_dir, out_dir, steps=4, seq_len=32, micro_batch=2, grad_accum=1,
@@ -258,9 +268,9 @@ def test_full_3_stage_v13_pipeline_muon_resume_and_offline_corpus(tmp_path) -> N
     )
     assert r2["resumed_from"] == 2 and r2["steps"] == 4
 
-    # Stage 2: SFT (with Coconut latent step n_latent=1 + val_lm + sft_best.pt + true SFT resume!)
+    # Stage 2: SFT (with Coconut latent step n_latent=1 + val_lm + Weight EMA + Split Conformal Calibration + true SFT resume!)
     rs1 = train_sft_v13(data_dir, out_dir / "llm_v13_pretrain.pt", out_dir, steps=2, micro_batch=2, grad_accum=1, lr=3e-4, n_latent=1, eval_every=2, device="cpu")
-    assert rs1["steps"] == 2 and rs1["best_val_lm"] is not None and (out_dir / "llm_v13_sft_best.pt").exists()
+    assert rs1["steps"] == 2 and rs1["best_val_lm"] is not None and rs1["calibration"] is not None and (out_dir / "llm_v13_sft_best.pt").exists()
     rs2 = train_sft_v13(data_dir, out_dir / "llm_v13_sft.pt", out_dir, steps=3, micro_batch=2, grad_accum=1, lr=3e-4, n_latent=1, eval_every=2, device="cpu")
     assert rs2["resumed_from"] == 2 and rs2["steps"] == 3
 
@@ -268,18 +278,20 @@ def test_full_3_stage_v13_pipeline_muon_resume_and_offline_corpus(tmp_path) -> N
     rg = train_grpo_v13(data_dir, out_dir / "llm_v13_sft_best.pt", out_dir, steps=2, group_size=2, grpo_max_new=16, lr=1e-5, device="cpu")
     assert rg["steps"] == 2 and (out_dir / "llm_v13_grpo.pt").exists()
 
-    # Stage 4: Short DPO
+    # Stage 4: Short DPO (must preserve Conformal calibration!)
     rd = train_dpo_v13(data_dir, out_dir / "llm_v13_grpo.pt", out_dir, steps=2, micro_batch=2, grad_accum=1, lr=5e-5, device="cpu")
     assert rd["steps"] == 2 and (out_dir / "llm_v13_dpo.pt").exists()
 
     # Stage 5: Permanent Eval Gate (`eval_v13.py`) + Active Self-Doubt & `think_more` smoke!
     ev = run_eval_v13(data_dir, out_dir / "llm_v13_dpo.pt", out_path=out_dir / "eval_v13.json", max_new=8, device="cpu")
     assert (out_dir / "eval_v13.json").exists() and 0.0 <= ev["epistemic_auroc"] <= 1.0 and "self_doubt_pushback_acc" in ev
+    assert ev["calibration"] is not None and "conformal_threshold" in ev["calibration"]
 
     ck = torch.load(out_dir / "llm_v13_dpo.pt", map_location="cpu", weights_only=False)
+    assert ck.get("calibration") is not None
     model = NeuroSleepLLMv13(LLMConfigV13(**ck["cfg"])).eval()
     model.load_state_dict(ck["model"])
-    solver = AgenticSolverV13(model, tok, device="cpu", n_latent=1)
+    solver = AgenticSolverV13(model, tok, device="cpu", n_latent=1, calibration=ck.get("calibration"))
     res = solver.solve("Quanto fa 774*978?", max_new_per_turn=10, enable_self_doubt_recheck=True)
     res_tm = solver.solve("Risolvi x^2-1=0", max_new_per_turn=10, think_more=True)
     assert isinstance(res.answer, str) and isinstance(res.uncertain, bool)
@@ -575,3 +587,82 @@ def test_max1700m_moe_v13_fits_rtx3050_4gb_int8() -> None:
     assert peak_gb < 2.4, f"v13-Max MoE INT8 exceeded safe 4 GB RTX 3050 margin: {peak_gb:.2f} GB!"
     del model
     torch.cuda.empty_cache()
+
+
+def test_statistical_quality_layer_entropy_minhash_dsir_ema_and_conformal_v13() -> None:
+    """Verify ALL 4 statistical upgrades: Goldilocks Entropy, MinHash LSH, DSIR Importance Resampling,
+    Selective Token Weighting, Weight EMA & Split Conformal Temperature Calibration!
+    """
+    # 1. Goldilocks Shannon Entropy & 3-gram diversity filter
+    ef = GoldilocksEntropyFilterV13()
+    good_it = (
+        "La seconda legge della dinamica di Newton stabilisce che la forza risultante applicata a un corpo "
+        "è uguale al prodotto della sua massa per l'accelerazione. In chimica la conservazione della massa "
+        "impone che il numero di atomi di ciascun elemento resti invariato tra reagenti e prodotti."
+    )
+    spam_rep = "offerta speciale clicca subito " * 40
+    # Synthesize extreme high-entropy random symbol noise (> 5.8 bits/char)
+    rng = random.Random(42)
+    alphabet = [chr(c) for c in range(33, 127)] + [chr(c) for c in range(161, 255)]
+    gibberish = "".join(rng.choice(alphabet) for _ in range(800))
+    assert ef.allow(good_it, is_code=False) is True
+    assert ef.allow(spam_rep, is_code=False) is False
+    assert ef.allow(gibberish, is_code=False) is False
+
+    # 2. Probabilistic MinHash LSH near-duplicate detection
+    mh = MinHashDeduplicatorV13(seed=13)
+    base_doc = (
+        "Nel 1861 il Regno di Sardegna completò il processo del Risorgimento portando all'Unità d'Italia "
+        "sotto la guida politica di Camillo Benso di Cavour e l'impresa militare di Giuseppe Garibaldi in Sicilia."
+    )
+    near_dup = base_doc.replace("Sicilia", "Sicilia meridionale")
+    other_doc = (
+        "La fotosintesi clorofilliana converte anidride carbonica e acqua in glucosio e ossigeno grazie "
+        "all'energia luminosa assorbita dai cloroplasti delle cellule vegetali."
+    )
+    assert mh.allow(base_doc) is True
+    assert mh.allow(base_doc) is False, "Exact duplicate missed by MinHash LSH!"
+    assert mh.allow(near_dup) is False, "Near-duplicate missed by MinHash LSH!"
+    assert mh.allow(other_doc) is True
+
+    # 3. DSIR Importance Resampling (scores high-IQ science/math higher than unrelated web fluff!)
+    gold_docs = build_curated_pretrain_docs_v13(include_paired_parse_ratio=0.0, seed=13)
+    dsir = DSIRImportanceResamplerV13(gold_docs=gold_docs, seed=13)
+    fluff = "ciao amici oggi vlog shopping scarpe scontate coupon unboxing super offerta lampo codice sconto " * 4
+    # Seed background with web-like mix
+    for _ in range(30):
+        dsir.log_importance(fluff, update_bg=True)
+    w_good = dsir.log_importance(good_it, update_bg=False)
+    w_fluff = dsir.log_importance(fluff, update_bg=False)
+    assert w_good > w_fluff, f"DSIR failed to prefer high-IQ prose over web fluff: {w_good:.4f} vs {w_fluff:.4f}"
+
+    # 4. Goldilocks Selective Token Weighting + Weight EMA
+    torch.manual_seed(99)
+    cfg = LLMConfigV13(vocab_size=256, width=64, n_layers=2, n_heads=4, n_kv_heads=2, ffn_dim=128, max_seq_len=64, use_mtp=False)
+    m = NeuroSleepLLMv13(cfg).train()
+    xb = torch.randint(10, 200, (2, 24))
+    loss_sel, met = m.forward_pretrain(xb, fast_causal=True, selective_ratio=0.65)
+    assert "sel_lm" in met and "outlier_frac" in met and abs(met["sel_lm"] - met["lm"]) > 1e-4
+    loss_sel.backward()
+
+    ema = ModelEMAV13(m, decay=0.9)
+    ema.update(m)
+    with torch.no_grad():
+        for p in m.parameters():
+            p.add_(1.0)
+    ema.update(m)
+    ema_sd = ema.state_dict_like(m)
+    raw_sd = m.state_dict()
+    diff_norm = float((ema_sd["embed.weight"].float() - raw_sd["embed.weight"].float()).abs().mean().item())
+    assert 0.05 < diff_norm < 0.99, f"EMA smoothing did not interpolate weights properly: diff={diff_norm}"
+
+    # 5. Post-hoc Temperature Scaling + Split Conformal Epistemic Calibration
+    # Simulate an overconfident uncalibrated head: high logits even on uncertain items
+    raw_logits = [6.0, 5.5, 4.8, 4.2, 3.5, 2.8, 2.2, 1.8, 1.2, 0.9, 0.5, 0.1, -0.2, -0.8, -1.5, -2.5, -3.5, -4.0]
+    labels =     [1,   1,   1,   1,   1,   1,   1,   0,   1,   0,   0,   0,    0,    0,    0,    0,    0,    0]
+    cal = calibrate_epistemic_conformal_v13(raw_logits, labels, alpha=0.05)
+    assert cal["ece_after"] <= cal["ece_before"] + 0.02, f"Calibration degraded ECE: {cal}"
+    assert 0.20 <= cal["conformal_threshold"] <= 0.85
+    p_hi = apply_epistemic_calibration_v13(5.0, cal)
+    p_lo = apply_epistemic_calibration_v13(-3.0, cal)
+    assert p_hi > 0.75 and p_lo < 0.25

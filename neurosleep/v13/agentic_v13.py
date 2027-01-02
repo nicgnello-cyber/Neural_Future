@@ -10,12 +10,15 @@ Runtime loop:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 import re
+from typing import Any
 
 import torch
 
 from neurosleep.v13.llm_v13 import NeuroSleepLLMv13
 from neurosleep.v13.python_sandbox_v13 import run_python_sandbox_v13
+from neurosleep.v13.stats_corpus_v13 import apply_epistemic_calibration_v13
 from neurosleep.v13.tokenizer_v13 import (
     ABSTAIN_ID,
     END_ID,
@@ -71,11 +74,13 @@ class AgenticSolverV13:
         tok: TokenizerV13,
         device: str | torch.device = "cpu",
         n_latent: int = 0,
+        calibration: dict[str, Any] | None = None,
     ):
         self.model = model
         self.tok = tok
         self.device = torch.device(device)
         self.n_latent = n_latent
+        self.calibration = calibration
 
     @torch.no_grad()
     def solve(
@@ -86,8 +91,8 @@ class AgenticSolverV13:
         max_new_per_turn: int = 1536,
         temperature: float = 0.0,
         repetition_penalty: float = 1.08,
-        epistemic_abstain_threshold: float = 0.35,
-        self_doubt_threshold: float = 0.58,
+        epistemic_abstain_threshold: float | None = None,
+        self_doubt_threshold: float | None = None,
         enable_self_doubt_recheck: bool = False,
         think_more: bool = False,
         _in_recheck: bool = False,
@@ -96,6 +101,15 @@ class AgenticSolverV13:
         clean_user = user_text.strip()
         if not clean_user:
             return SolveResultV13("", "", 0.0, True)
+
+        if epistemic_abstain_threshold is None:
+            epistemic_abstain_threshold = float(
+                self.calibration["conformal_threshold"] if self.calibration and "conformal_threshold" in self.calibration else 0.35
+            )
+        if self_doubt_threshold is None:
+            self_doubt_threshold = float(
+                self.calibration["self_doubt_threshold"] if self.calibration and "self_doubt_threshold" in self.calibration else 0.58
+            )
 
         if think_more and not _in_recheck:
             return self._solve_think_more(
@@ -141,7 +155,10 @@ class AgenticSolverV13:
                 device=self.device,
             )
             if turn == 0:
-                last_ep = float(gen["epistemic_prob"])
+                if "epistemic_logit" in gen and self.calibration:
+                    last_ep = apply_epistemic_calibration_v13(float(gen["epistemic_logit"]), self.calibration)
+                else:
+                    last_ep = float(gen["epistemic_prob"])
             tok_ids = gen["token_ids"]
             decoded_full = self.tok.decode(tok_ids, skip_special=False).strip()
 
@@ -247,21 +264,38 @@ class AgenticSolverV13:
                 )
             )
 
-        # Signature for majority consensus: prefer final verified sandbox `<OBS>` if present, else normalized answer
+        # Signature for Bayesian Self-Consistency: prefer final verified sandbox `<OBS>` if present, else normalized answer
         sigs: list[str] = []
+        log_weights: list[float] = []
         for c in cands:
             ok_obs = [tc.output.strip() for tc in c.tool_calls if tc.ok and tc.output.strip()]
-            sigs.append(ok_obs[-1] if ok_obs else re.sub(r"\s+", " ", c.answer.lower().strip())[:80])
-
-        best_idx = 0
-        best_score = -1e9
-        for i, c in enumerate(cands):
+            sig = ok_obs[-1] if ok_obs else re.sub(r"\s+", " ", c.answer.lower().strip())[:80]
+            sigs.append(sig)
             has_ok_py = any(tc.ok for tc in c.tool_calls)
             has_err_py = any(not tc.ok for tc in c.tool_calls)
-            votes = sum(1 for s in sigs if s == sigs[i] and s)
-            score = (3.0 if has_ok_py else 0.0) - (1.5 if has_err_py else 0.0) + 1.5 * votes + (0.2 if c.thought else 0.0)
-            if score > best_score:
-                best_score = score
+            lw = (
+                (2.2 if has_ok_py else 0.0)
+                - (2.0 if has_err_py else 0.0)
+                + (0.4 if (c.tool_calls and not has_err_py) else 0.0)
+                + (0.4 if c.thought else 0.0)
+                + 1.0 * float(c.epistemic_prob)
+            )
+            log_weights.append(lw)
+
+        # Posterior mass aggregation across identical answer clusters (Bayesian confidence-weighted majority vote!)
+        max_lw = max(log_weights) if log_weights else 0.0
+        cluster_mass: dict[str, float] = {}
+        for sig, lw in zip(sigs, log_weights):
+            key = sig or "__empty__"
+            cluster_mass[key] = cluster_mass.get(key, 0.0) + math.exp(lw - max_lw)
+        winning_sig = max(cluster_mass.items(), key=lambda kv: kv[1])[0]
+
+        best_idx = 0
+        best_lw = -1e9
+        for i, (sig, lw) in enumerate(zip(sigs, log_weights)):
+            key = sig or "__empty__"
+            if key == winning_sig and lw > best_lw:
+                best_lw = lw
                 best_idx = i
         winner = cands[best_idx]
         winner.self_checked = True

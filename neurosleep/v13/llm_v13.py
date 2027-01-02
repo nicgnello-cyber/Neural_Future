@@ -401,16 +401,53 @@ class NeuroSleepLLMv13(nn.Module):
         w_dtype = w.dtype if w is not None else h_last.dtype
         return self.epistemic_head(h_last.to(w_dtype)).squeeze(-1).float()
 
-    def forward_pretrain(self, x_seq: torch.Tensor, fast_causal: bool = False) -> tuple[torch.Tensor, dict[str, float]]:
-        """Packed causal LM pretraining with optional FlashAttention-2 `fast_causal` AND DeepSeek-V3 `MTP-2` (`t+2`)!"""
+    def forward_pretrain(
+        self,
+        x_seq: torch.Tensor,
+        fast_causal: bool = False,
+        selective_ratio: float = 1.0,
+        ref_token_losses: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        """Packed causal LM pretraining with optional FlashAttention-2 `fast_causal`, DeepSeek-V3 `MTP-2`,
+        AND statistical Goldilocks/RHO-1 Selective Token Weighting (`selective_ratio < 1.0`)!
+        """
         inp = x_seq[:, :-1]
         tgt = x_seq[:, 1:]
         mask = None if fast_causal else self._build_doc_causal_mask(inp)
         h, _ = self.forward_hidden(input_ids=inp, attn_mask=mask)
         logits = self.lm_head(h)
-        lm_loss = F.cross_entropy(logits.float().reshape(-1, logits.size(-1)), tgt.reshape(-1), ignore_index=PAD_ID)
+        flat_tgt = tgt.reshape(-1)
+        valid = flat_tgt != PAD_ID
+        ce_tok = F.cross_entropy(logits.float().reshape(-1, logits.size(-1)), flat_tgt, reduction="none")
+        raw_lm = (ce_tok * valid.float()).sum() / valid.float().sum().clamp(min=1.0)
+        metrics: dict[str, float] = {"lm": float(raw_lm.item())}
+
+        if selective_ratio < 0.999 and self.training and int(valid.sum().item()) > 16:
+            with torch.no_grad():
+                ce_det = ce_tok.detach()
+                val_ce = ce_det[valid]
+                mu = val_ce.mean()
+                std = val_ce.std().clamp(min=1e-4)
+                z = (ce_det - mu) / std
+                is_outlier = z > 3.5
+                if ref_token_losses is not None:
+                    score = ce_det - ref_token_losses.detach().reshape(-1)
+                else:
+                    score = ce_det
+                clean_mask = valid & (~is_outlier)
+                pool = score[clean_mask] if int(clean_mask.sum().item()) > 8 else score[valid]
+                q_thr = torch.quantile(pool.float(), max(0.0, min(0.95, 1.0 - selective_ratio)))
+                # Informative tokens = 1.0, trivial grammar tokens = 0.15 (soft attenuation!), extreme noise outliers = 0.25
+                w = torch.where(score >= q_thr, torch.ones_like(ce_det), torch.full_like(ce_det, 0.15))
+                w = torch.where(is_outlier, torch.full_like(ce_det, 0.25), w)
+                w = w * valid.float()
+                metrics["outlier_frac"] = float((is_outlier & valid).float().sum().item() / valid.float().sum().clamp(min=1.0).item())
+            lm_loss = (ce_tok * w).sum() / w.sum().clamp(min=1.0)
+            metrics["sel_lm"] = float(lm_loss.item())
+        else:
+            lm_loss = raw_lm
+
         total = lm_loss
-        metrics: dict[str, float] = {"lm": float(lm_loss.item())}
 
         if self.mtp_head is not None and inp.size(1) > 2:
             # Predict token `t+2` conditioned on `h[t]` and `embed(tgt[t])`!
@@ -516,7 +553,8 @@ class NeuroSleepLLMv13(nn.Module):
         p_t = torch.tensor([prompt_ids], dtype=torch.long, device=dev)
         h, kvs = self.forward_hidden(input_ids=p_t, pos_offset=0)
         cur_h = h[:, -1:, :]
-        ep_prob = float(torch.sigmoid(self._epistemic_logit(cur_h.squeeze(1))).item())
+        ep_logit = float(self._epistemic_logit(cur_h.squeeze(1)).item())
+        ep_prob = float(torch.sigmoid(torch.tensor(ep_logit)).item())
         pos = p_t.size(1)
 
         for _ in range(n_latent):
@@ -555,4 +593,4 @@ class NeuroSleepLLMv13(nn.Module):
             cur_h, kvs = self.forward_hidden(input_ids=nxt_t, past_kvs=kvs, pos_offset=pos)
             pos += 1
 
-        return {"token_ids": out_ids, "epistemic_prob": ep_prob}
+        return {"token_ids": out_ids, "epistemic_prob": ep_prob, "epistemic_logit": ep_logit}
